@@ -13,54 +13,78 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 
-static CREATING_WINDOW: AtomicBool = AtomicBool::new(false);
-
 struct AppState {
     manager: Arc<GatewayManager>,
 }
 
 #[tauri::command]
-fn get_overview(state: State<'_, AppState>, check_service: bool) -> GatewayOverview {
-    state.manager.get_overview(check_service)
+async fn get_overview(state: State<'_, AppState>, check_service: bool) -> Result<GatewayOverview, String> {
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || mgr.get_overview(check_service))
+        .await
+        .map_err(|e| format!("task join error: {e}"))
 }
 
 #[tauri::command]
-fn start_gateway(app: AppHandle, state: State<'_, AppState>) -> Result<GatewayOverview, String> {
-    state.manager.start_managed(&app)
+async fn start_gateway(app: AppHandle, state: State<'_, AppState>) -> Result<GatewayOverview, String> {
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || mgr.start_managed(&app))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
-fn stop_gateway(app: AppHandle, state: State<'_, AppState>) -> Result<GatewayOverview, String> {
-    state.manager.stop_managed(Some(&app))?;
-    Ok(state.manager.get_overview(false))
+async fn stop_gateway(app: AppHandle, state: State<'_, AppState>) -> Result<GatewayOverview, String> {
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.stop_managed(Some(&app))?;
+        Ok(mgr.get_overview(false))
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
-fn restart_gateway(app: AppHandle, state: State<'_, AppState>) -> Result<GatewayOverview, String> {
-    state.manager.restart_managed(&app)
+async fn restart_gateway(app: AppHandle, state: State<'_, AppState>) -> Result<GatewayOverview, String> {
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || mgr.restart_managed(&app))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
-fn takeover_external_gateway(
+async fn takeover_external_gateway(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<GatewayOverview, String> {
-    state.manager.takeover_external_instance(&app)
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || mgr.takeover_external_instance(&app))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
-fn create_pairing_session(state: State<'_, AppState>) -> Result<PairingSessionInfo, String> {
-    state.manager.create_pairing_session()
+async fn create_pairing_session(state: State<'_, AppState>) -> Result<PairingSessionInfo, String> {
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || mgr.create_pairing_session())
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
-fn list_devices(state: State<'_, AppState>) -> Result<Vec<PairedDeviceView>, String> {
-    state.manager.list_devices()
+async fn list_devices(state: State<'_, AppState>) -> Result<Vec<PairedDeviceView>, String> {
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || mgr.list_devices())
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
-fn revoke_device(state: State<'_, AppState>, device_id: String) -> Result<(), String> {
-    state.manager.revoke_device(&device_id)
+async fn revoke_device(state: State<'_, AppState>, device_id: String) -> Result<(), String> {
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || mgr.revoke_device(&device_id))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -117,13 +141,14 @@ fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn check_mgy_update(state: State<'_, AppState>) -> Result<UpdateCheckView, String> {
-    state.manager.check_mgy_update()
+async fn check_mgy_update(state: State<'_, AppState>) -> Result<UpdateCheckView, String> {
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || mgr.check_mgy_update())
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
 }
 
-/// 在非事件循环线程安全创建或聚焦主窗口。
-/// Windows 上若在托盘回调等主事件循环内同步调用 WebviewWindowBuilder::build()，
-/// 会阻塞 WebView2 COM 回调导致窗口无法显示，因此新建窗口统一放到后台线程执行。
+/// 在主 UI 线程显示或按需重建主窗口（Win32 窗口必须归属于跑消息循环的主线程）。
 fn ensure_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -132,50 +157,26 @@ fn ensure_main_window(app: &AppHandle) {
         return;
     }
 
-    if CREATING_WINDOW
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Multigravity Desktop")
+        .inner_size(980.0, 680.0)
+        .min_inner_size(820.0, 540.0)
+        .resizable(true)
+        .center();
 
-    let handle = app.clone();
-    std::thread::spawn(move || {
-        let result = (|| -> Result<(), String> {
-            if let Some(win) = handle.get_webview_window("main") {
-                let _ = win.unminimize();
-                let _ = win.show();
-                let _ = win.set_focus();
-                return Ok(());
-            }
-
-            let builder = WebviewWindowBuilder::new(
-                &handle,
-                "main",
-                WebviewUrl::App("index.html".into()),
-            )
-            .title("Multigravity Desktop")
-            .inner_size(980.0, 680.0)
-            .min_inner_size(820.0, 540.0)
-            .resizable(true)
-            .center();
-
-            let win = builder.build().map_err(|e| format!("build main window failed: {e}"))?;
-            if let Some(icon) = handle.default_window_icon() {
+    match builder.build() {
+        Ok(win) => {
+            if let Some(icon) = app.default_window_icon() {
                 let _ = win.set_icon(icon.clone());
             }
             let _ = win.show();
             let _ = win.set_focus();
-            Ok(())
-        })();
-
-        CREATING_WINDOW.store(false, Ordering::SeqCst);
-
-        if let Err(err) = result {
-            let log_path = std::env::temp_dir().join("multigravity-desktop-error.log");
-            let _ = std::fs::write(log_path, err);
         }
-    });
+        Err(err) => {
+            let log_path = std::env::temp_dir().join("multigravity-desktop-error.log");
+            let _ = std::fs::write(log_path, format!("build main window failed: {err}"));
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -257,7 +258,10 @@ mod single_instance {
                 if wait != 0 {
                     break;
                 }
-                super::ensure_main_window(&app);
+                let h = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    super::ensure_main_window(&h);
+                });
             }
         });
     }
