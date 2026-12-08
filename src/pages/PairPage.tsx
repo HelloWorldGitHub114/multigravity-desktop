@@ -152,16 +152,18 @@ export function PairPage({ overview, onStartGateway }: Props) {
             </button>
           </div>
 
-          <div>
+          <div style={{ minWidth: 0 }}>
             <div className="section">
-              <div className="section-header">
+              <div className="section-header" style={{ marginBottom: 4 }}>
                 <h2 className="section-title">一次性配对码</h2>
-                <span className="section-hint">打开手机 App 扫描左侧二维码，或手动输入下方配对码</span>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                <div className="pair-code-box mono">
-                  <span>{session.code}</span>
-                </div>
+              <div className="section-hint" style={{ marginBottom: 10 }}>
+                打开手机 App 扫描左侧二维码，或手动复制下方配对码完成配对
+              </div>
+              <div className="pair-code-box mono">
+                <span>{session.code}</span>
+              </div>
+              <div className="pair-actions">
                 <button
                   className="btn"
                   onClick={() => copyVal("code", session.code)}
@@ -186,18 +188,27 @@ export function PairPage({ overview, onStartGateway }: Props) {
               <div className="panel">
                 {session.endpoints.length === 0 ? (
                   <div className="kv-row">
-                    <span className="kv-key">本机地址</span>
-                    <span className="kv-val mono">{overview.workbench_url}</span>
+                    <div className="kv-left">
+                      <span className="kv-key">本机地址</span>
+                      <span className="kv-val mono" title={overview.workbench_url}>
+                        {overview.workbench_url}
+                      </span>
+                    </div>
                   </div>
                 ) : (
                   session.endpoints.map((ep) => (
                     <div className="kv-row" key={`${ep.type}-${ep.url}`}>
                       <div className="kv-left">
-                        <span className="pill pill-muted">{ep.type}</span>
-                        <span className="kv-val mono">{ep.url}</span>
+                        <span className="pill pill-muted" style={{ flexShrink: 0 }}>
+                          {ep.type}
+                        </span>
+                        <span className="kv-val mono" title={ep.url}>
+                          {ep.url}
+                        </span>
                       </div>
                       <button
                         className="btn btn-sm btn-ghost"
+                        style={{ flexShrink: 0 }}
                         onClick={() => copyVal(ep.url, ep.url)}
                       >
                         {copiedKey === ep.url ? <Check size={13} /> : <Copy size={13} />}

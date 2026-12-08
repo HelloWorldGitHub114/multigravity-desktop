@@ -120,7 +120,10 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
                 <tr key={dev.id}>
                   <td>
                     <div style={{ fontWeight: 500 }}>{dev.name}</div>
-                    <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    <div
+                      className="mono"
+                      style={{ fontSize: 11, color: "var(--text-muted)", wordBreak: "break-all" }}
+                    >
                       {dev.id}
                     </div>
                   </td>

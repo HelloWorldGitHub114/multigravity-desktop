@@ -198,10 +198,10 @@ export function OverviewPage({
         <div className="panel">
           <div className="kv-row">
             <div className="kv-left">
-              <span className="pill pill-blue">本机</span>
-              <span className="kv-val mono">{overview.workbench_url}</span>
+              <span className="pill pill-blue" style={{ flexShrink: 0 }}>本机</span>
+              <span className="kv-val mono" title={overview.workbench_url}>{overview.workbench_url}</span>
             </div>
-            <div style={{ display: "flex", gap: 6 }}>
+            <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
               <button
                 className="btn btn-sm btn-ghost"
                 onClick={() => copyText("local", overview.workbench_url)}
@@ -223,13 +223,13 @@ export function OverviewPage({
           {overview.endpoints.map((ep) => (
             <div className="kv-row" key={`${ep.type}-${ep.url}`}>
               <div className="kv-left">
-                <span className={`pill ${ep.type === "relay" ? "pill-ok" : "pill-muted"}`}>
+                <span className={`pill ${ep.type === "relay" ? "pill-ok" : "pill-muted"}`} style={{ flexShrink: 0 }}>
                   <Radio size={11} />
                   {ep.type}
                 </span>
-                <span className="kv-val mono">{ep.url}</span>
+                <span className="kv-val mono" title={ep.url}>{ep.url}</span>
               </div>
-              <div style={{ display: "flex", gap: 6 }}>
+              <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
                 <button
                   className="btn btn-sm btn-ghost"
                   onClick={() => copyText(ep.url, ep.url)}
@@ -263,11 +263,12 @@ export function OverviewPage({
             <div className="kv-left">
               <FolderOpen size={14} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
               <span className="kv-key">mgy 程序路径</span>
-              <span className="kv-val mono">{overview.mgy_path || "未配置"}</span>
+              <span className="kv-val mono" title={overview.mgy_path || "未配置"}>{overview.mgy_path || "未配置"}</span>
             </div>
             {overview.mgy_path && (
               <button
                 className="btn btn-sm btn-ghost"
+                style={{ flexShrink: 0 }}
                 onClick={() => copyText("mgy_path", overview.mgy_path)}
               >
                 {copiedKey === "mgy_path" ? <Check size={13} /> : <Copy size={13} />}
@@ -278,10 +279,11 @@ export function OverviewPage({
             <div className="kv-left">
               <FolderOpen size={14} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
               <span className="kv-key">数据目录</span>
-              <span className="kv-val mono">{overview.data_dir}</span>
+              <span className="kv-val mono" title={overview.data_dir}>{overview.data_dir}</span>
             </div>
             <button
               className="btn btn-sm btn-ghost"
+              style={{ flexShrink: 0 }}
               onClick={() => copyText("data_dir", overview.data_dir)}
             >
               {copiedKey === "data_dir" ? <Check size={13} /> : <Copy size={13} />}
@@ -291,10 +293,11 @@ export function OverviewPage({
             <div className="kv-left">
               <FolderOpen size={14} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
               <span className="kv-key">配置文件</span>
-              <span className="kv-val mono">{overview.env_path}</span>
+              <span className="kv-val mono" title={overview.env_path}>{overview.env_path}</span>
             </div>
             <button
               className="btn btn-sm btn-ghost"
+              style={{ flexShrink: 0 }}
               onClick={() => copyText("env_path", overview.env_path)}
             >
               {copiedKey === "env_path" ? <Check size={13} /> : <Copy size={13} />}
