@@ -13,6 +13,8 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 
+static CREATING_WINDOW: AtomicBool = AtomicBool::new(false);
+
 struct AppState {
     manager: Arc<GatewayManager>,
 }
@@ -119,7 +121,9 @@ fn check_mgy_update(state: State<'_, AppState>) -> Result<UpdateCheckView, Strin
     state.manager.check_mgy_update()
 }
 
-/// 显示已有主窗口，或按需重新创建（关闭窗口时直接销毁 WebView 释放内存，平时仅保留轻量托盘）
+/// 在非事件循环线程安全创建或聚焦主窗口。
+/// Windows 上若在托盘回调等主事件循环内同步调用 WebviewWindowBuilder::build()，
+/// 会阻塞 WebView2 COM 回调导致窗口无法显示，因此新建窗口统一放到后台线程执行。
 fn ensure_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -128,24 +132,147 @@ fn ensure_main_window(app: &AppHandle) {
         return;
     }
 
-    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("Multigravity Desktop")
-        .inner_size(980.0, 680.0)
-        .min_inner_size(820.0, 540.0)
-        .resizable(true)
-        .center();
+    if CREATING_WINDOW
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
 
-    if let Ok(win) = builder.build() {
-        if let Some(icon) = app.default_window_icon() {
-            let _ = win.set_icon(icon.clone());
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let result = (|| -> Result<(), String> {
+            if let Some(win) = handle.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+                return Ok(());
+            }
+
+            let builder = WebviewWindowBuilder::new(
+                &handle,
+                "main",
+                WebviewUrl::App("index.html".into()),
+            )
+            .title("Multigravity Desktop")
+            .inner_size(980.0, 680.0)
+            .min_inner_size(820.0, 540.0)
+            .resizable(true)
+            .center();
+
+            let win = builder.build().map_err(|e| format!("build main window failed: {e}"))?;
+            if let Some(icon) = handle.default_window_icon() {
+                let _ = win.set_icon(icon.clone());
+            }
+            let _ = win.show();
+            let _ = win.set_focus();
+            Ok(())
+        })();
+
+        CREATING_WINDOW.store(false, Ordering::SeqCst);
+
+        if let Err(err) = result {
+            let log_path = std::env::temp_dir().join("multigravity-desktop-error.log");
+            let _ = std::fs::write(log_path, err);
         }
-        let _ = win.show();
-        let _ = win.set_focus();
+    });
+}
+
+#[cfg(windows)]
+mod single_instance {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use tauri::AppHandle;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject,
+        EVENT_MODIFY_STATE, INFINITE,
+    };
+
+    const MUTEX_NAME: &str = "Local\\MultigravityDesktop_SingleInstance_v1";
+    const EVENT_NAME: &str = "Local\\MultigravityDesktop_ShowMain_v1";
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub struct InstanceGuard {
+        mutex: HANDLE,
+        event: HANDLE,
+    }
+
+    unsafe impl Send for InstanceGuard {}
+    unsafe impl Sync for InstanceGuard {}
+
+    impl Drop for InstanceGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.event.is_null() && self.event != INVALID_HANDLE_VALUE {
+                    CloseHandle(self.event);
+                }
+                if !self.mutex.is_null() && self.mutex != INVALID_HANDLE_VALUE {
+                    CloseHandle(self.mutex);
+                }
+            }
+        }
+    }
+
+    /// 尝试获取单实例锁。若已有实例在运行，触发唤醒事件并返回 None，由调用方直接退出。
+    pub fn acquire_or_signal_existing() -> Option<InstanceGuard> {
+        unsafe {
+            let mutex_w = to_wide(MUTEX_NAME);
+            let mutex = CreateMutexW(std::ptr::null(), 0, mutex_w.as_ptr());
+            if mutex.is_null() {
+                return None;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(mutex);
+                let event_w = to_wide(EVENT_NAME);
+                let existing_ev = OpenEventW(EVENT_MODIFY_STATE, 0, event_w.as_ptr());
+                if !existing_ev.is_null() {
+                    SetEvent(existing_ev);
+                    CloseHandle(existing_ev);
+                }
+                return None;
+            }
+
+            let event_w = to_wide(EVENT_NAME);
+            let event = CreateEventW(std::ptr::null(), 0, 0, event_w.as_ptr());
+            Some(InstanceGuard { mutex, event })
+        }
+    }
+
+    /// 启动零占用后台监听线程，收到第二次启动信号时立即重新拉起主窗口。
+    pub fn start_wakeup_listener(guard: &InstanceGuard, app: AppHandle) {
+        let raw_event = guard.event as usize;
+        if raw_event == 0 {
+            return;
+        }
+        std::thread::spawn(move || {
+            let ev = raw_event as HANDLE;
+            loop {
+                let wait = unsafe { WaitForSingleObject(ev, INFINITE) };
+                if wait != 0 {
+                    break;
+                }
+                super::ensure_main_window(&app);
+            }
+        });
     }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    let _instance_guard = match single_instance::acquire_or_signal_existing() {
+        Some(guard) => Arc::new(guard),
+        None => return,
+    };
+    #[cfg(windows)]
+    let setup_guard = Arc::clone(&_instance_guard);
+
     let manager = Arc::new(GatewayManager::new());
     let tray_mgr = Arc::clone(&manager);
     let startup_mgr = Arc::clone(&manager);
@@ -235,6 +362,10 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
             tray_builder.build(app)?;
+
+            // 监听单实例唤醒信号（用户再次双击 exe 时直接弹出主窗口，避免多开冲突）
+            #[cfg(windows)]
+            single_instance::start_wakeup_listener(&setup_guard, app.handle().clone());
 
             // 非静默启动时按需创建主窗口；开机 --minimized 启动则全程不拉起 WebView2
             if !minimized_launch {
