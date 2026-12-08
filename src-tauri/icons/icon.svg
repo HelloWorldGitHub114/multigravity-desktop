@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- Clean flat multi-color geometric emblem: rounded tile + orbital gateway ring + bright beacon -->
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="#1E3A8A"/>
+  <rect x="14" y="14" width="100" height="100" rx="22" fill="#2563EB"/>
+  <!-- Diagonal crisp sky-cyan orbital band -->
+  <path d="M28 84 L56 34 L72 34 L100 84 L83 84 L64 49 L45 84 Z" fill="#FFFFFF"/>
+  <!-- Lower cyan bridge bar completing geometric 'M' / orbital relay motif -->
+  <rect x="46" y="76" width="36" height="11" rx="5.5" fill="#38BDF8"/>
+  <!-- Top-right live status beacon in emerald -->
+  <circle cx="94" cy="34" r="10" fill="#1E3A8A"/>
+  <circle cx="94" cy="34" r="7" fill="#10B981"/>
+</svg>

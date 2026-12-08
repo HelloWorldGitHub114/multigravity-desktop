@@ -1,0 +1,44 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import type {
+  AppPreferences,
+  EnvSettings,
+  EnvSettingsPatch,
+  GatewayOverview,
+  LogEntry,
+  PairedDeviceView,
+  PairingSessionInfo,
+  UpdateCheckView,
+} from "./types";
+
+export const desktopApi = {
+  getOverview: (checkService = false) =>
+    invoke<GatewayOverview>("get_overview", { checkService }),
+  startGateway: () => invoke<GatewayOverview>("start_gateway"),
+  stopGateway: () => invoke<GatewayOverview>("stop_gateway"),
+  restartGateway: () => invoke<GatewayOverview>("restart_gateway"),
+  takeoverExternalGateway: () =>
+    invoke<GatewayOverview>("takeover_external_gateway"),
+  createPairingSession: () =>
+    invoke<PairingSessionInfo>("create_pairing_session"),
+  listDevices: () => invoke<PairedDeviceView[]>("list_devices"),
+  revokeDevice: (deviceId: string) =>
+    invoke<void>("revoke_device", { deviceId }),
+  getLogs: () => invoke<LogEntry[]>("get_logs"),
+  clearLogs: () => invoke<void>("clear_logs"),
+  exportLogs: () => invoke<string>("export_logs"),
+  getEnvSettings: () => invoke<EnvSettings>("get_env_settings"),
+  saveEnvSettings: (patch: EnvSettingsPatch) =>
+    invoke<EnvSettings>("save_env_settings_cmd", { patch }),
+  getAppPreferences: () => invoke<AppPreferences>("get_app_preferences"),
+  saveAppPreferences: (prefs: AppPreferences) =>
+    invoke<AppPreferences>("save_app_preferences_cmd", { prefs }),
+  getAutostartEnabled: () => invoke<boolean>("get_autostart_enabled"),
+  setAutostartEnabled: (enabled: boolean) =>
+    invoke<boolean>("set_autostart_enabled", { enabled }),
+  checkMgyUpdate: () => invoke<UpdateCheckView>("check_mgy_update"),
+  openExternalUrl: (url: string) => openUrl(url),
+  onLog: (cb: (entry: LogEntry) => void): Promise<UnlistenFn> =>
+    listen<LogEntry>("mgy-log", (ev) => cb(ev.payload)),
+};
