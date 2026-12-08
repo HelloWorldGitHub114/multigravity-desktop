@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Check, Download, RefreshCw, Save } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Check, Download, RefreshCw } from "lucide-react";
 import { desktopApi } from "../lib/api";
 import type {
   AppPreferences,
@@ -14,15 +14,27 @@ interface Props {
   onRestart: () => void;
 }
 
+type SaveState = "idle" | "saving" | "saved";
+
 export function SettingsPage({ overview, onSaved, onRestart }: Props) {
   const [env, setEnv] = useState<EnvSettings | null>(null);
+  const [portInput, setPortInput] = useState<string>("58900");
   const [prefs, setPrefs] = useState<AppPreferences | null>(null);
   const [autostart, setAutostart] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [envSaveState, setEnvSaveState] = useState<SaveState>("idle");
+  const [envDirtyRestart, setEnvDirtyRestart] = useState(false);
+  const [prefsSaveState, setPrefsSaveState] = useState<SaveState>("idle");
   const [error, setError] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckView | null>(null);
+
+  // 串行写入队列，防止连续切换多个开关时发生并发覆盖
+  const envSavingRef = useRef(false);
+  const pendingEnvRef = useRef<EnvSettings | null>(null);
+  const envTimerRef = useRef<number | null>(null);
+  const prefsTimerRef = useRef<number | null>(null);
+  const envLatestRef = useRef<EnvSettings | null>(null);
+  const prefsLatestRef = useRef<AppPreferences | null>(null);
 
   useEffect(() => {
     void Promise.all([
@@ -31,10 +43,116 @@ export function SettingsPage({ overview, onSaved, onRestart }: Props) {
       desktopApi.getAutostartEnabled(),
     ]).then(([e, p, auto]) => {
       setEnv(e);
+      envLatestRef.current = e;
+      setPortInput(String(e.port));
       setPrefs(p);
+      prefsLatestRef.current = p;
       setAutostart(auto);
     });
+
+    return () => {
+      if (envTimerRef.current !== null) window.clearTimeout(envTimerRef.current);
+      if (prefsTimerRef.current !== null) window.clearTimeout(prefsTimerRef.current);
+    };
   }, []);
+
+  const flushEnvSave = useCallback(
+    async (target: EnvSettings) => {
+      pendingEnvRef.current = target;
+      if (envSavingRef.current) return;
+
+      envSavingRef.current = true;
+      setEnvSaveState("saving");
+      setError(null);
+      try {
+        while (pendingEnvRef.current) {
+          const current = pendingEnvRef.current;
+          pendingEnvRef.current = null;
+          await desktopApi.saveEnvSettings({
+            port: current.port,
+            host: current.host,
+            enable_ipv6: current.enable_ipv6,
+            trust_lan: current.trust_lan,
+            log_level: current.log_level,
+            quota_alert_enabled: current.quota_alert_enabled,
+            apns_enabled: current.apns_enabled,
+            live_activity_push_enabled: current.live_activity_push_enabled,
+          });
+        }
+        setEnvSaveState("saved");
+        setEnvDirtyRestart(true);
+        onSaved();
+      } catch (e) {
+        setError(String(e));
+        setEnvSaveState("idle");
+      } finally {
+        envSavingRef.current = false;
+      }
+    },
+    [onSaved],
+  );
+
+  const commitEnv = useCallback(
+    (next: EnvSettings, debounceMs = 0) => {
+      setEnv(next);
+      envLatestRef.current = next;
+      if (envTimerRef.current !== null) {
+        window.clearTimeout(envTimerRef.current);
+        envTimerRef.current = null;
+      }
+      if (debounceMs > 0) {
+        envTimerRef.current = window.setTimeout(() => {
+          envTimerRef.current = null;
+          if (envLatestRef.current) {
+            void flushEnvSave(envLatestRef.current);
+          }
+        }, debounceMs);
+      } else {
+        void flushEnvSave(next);
+      }
+    },
+    [flushEnvSave],
+  );
+
+  const savePrefsNow = useCallback(
+    async (next: AppPreferences) => {
+      setPrefsSaveState("saving");
+      setError(null);
+      try {
+        const saved = await desktopApi.saveAppPreferences(next);
+        setPrefs(saved);
+        prefsLatestRef.current = saved;
+        setPrefsSaveState("saved");
+        onSaved();
+      } catch (e) {
+        setError(String(e));
+        setPrefsSaveState("idle");
+      }
+    },
+    [onSaved],
+  );
+
+  const commitPrefs = useCallback(
+    (next: AppPreferences, debounceMs = 0) => {
+      setPrefs(next);
+      prefsLatestRef.current = next;
+      if (prefsTimerRef.current !== null) {
+        window.clearTimeout(prefsTimerRef.current);
+        prefsTimerRef.current = null;
+      }
+      if (debounceMs > 0) {
+        prefsTimerRef.current = window.setTimeout(() => {
+          prefsTimerRef.current = null;
+          if (prefsLatestRef.current) {
+            void savePrefsNow(prefsLatestRef.current);
+          }
+        }, debounceMs);
+      } else {
+        void savePrefsNow(next);
+      }
+    },
+    [savePrefsNow],
+  );
 
   const handleToggleAutostart = async (next: boolean) => {
     setError(null);
@@ -46,40 +164,25 @@ export function SettingsPage({ overview, onSaved, onRestart }: Props) {
     }
   };
 
-  const handleSavePrefs = async (next: AppPreferences) => {
-    setError(null);
-    try {
-      const saved = await desktopApi.saveAppPreferences(next);
-      setPrefs(saved);
-      onSaved();
-    } catch (e) {
-      setError(String(e));
+  const handlePortChange = (raw: string) => {
+    setPortInput(raw);
+    if (!env) return;
+    const parsed = Number(raw);
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+      commitEnv({ ...env, port: parsed }, 450);
     }
   };
 
-  const handleSaveEnv = async () => {
+  const handlePortBlur = () => {
     if (!env) return;
-    setSaving(true);
-    setError(null);
-    setSavedNotice(null);
-    try {
-      const updated = await desktopApi.saveEnvSettings({
-        port: Number(env.port) || 58900,
-        host: env.host,
-        enable_ipv6: env.enable_ipv6,
-        trust_lan: env.trust_lan,
-        log_level: env.log_level,
-        quota_alert_enabled: env.quota_alert_enabled,
-        apns_enabled: env.apns_enabled,
-        live_activity_push_enabled: env.live_activity_push_enabled,
-      });
-      setEnv(updated);
-      setSavedNotice("配置已原子写入 .env（保留原有注释与其他自定义项），重启网关后生效。");
-      onSaved();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setSaving(false);
+    const parsed = Number(portInput);
+    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+      if (parsed !== env.port || envTimerRef.current !== null) {
+        commitEnv({ ...env, port: parsed }, 0);
+      }
+    } else {
+      // 非法输入回退为当前生效端口
+      setPortInput(String(env.port));
     }
   };
 
@@ -106,34 +209,28 @@ export function SettingsPage({ overview, onSaved, onRestart }: Props) {
         <div className="banner banner-danger">
           <div className="banner-body">
             <div>
-              <div className="banner-title">操作失败</div>
+              <div className="banner-title">保存失败</div>
               <div className="banner-desc">{error}</div>
             </div>
           </div>
         </div>
       )}
 
-      {savedNotice && (
-        <div className="banner banner-ok">
-          <div className="banner-body">
-            <Check size={16} style={{ color: "var(--ok)", flexShrink: 0, marginTop: 2 }} />
-            <div>
-              <div className="banner-title">已保存</div>
-              <div className="banner-desc">{savedNotice}</div>
-            </div>
-          </div>
-          {overview?.ownership === "running_managed" && (
-            <button className="btn btn-sm" onClick={onRestart}>
-              <RefreshCw size={13} />
-              立即重启生效
-            </button>
-          )}
-        </div>
-      )}
-
       <div className="section">
         <div className="section-header">
           <h2 className="section-title">桌面端与 mgy 托管</h2>
+          {prefsSaveState !== "idle" && (
+            <span className="section-hint" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              {prefsSaveState === "saving" ? (
+                "正在自动保存..."
+              ) : (
+                <>
+                  <Check size={13} style={{ color: "var(--ok)" }} />
+                  已自动保存
+                </>
+              )}
+            </span>
+          )}
         </div>
         <div className="panel">
           <div className="form-row">
@@ -164,7 +261,7 @@ export function SettingsPage({ overview, onSaved, onRestart }: Props) {
                   type="checkbox"
                   checked={prefs.auto_start_gateway_on_launch}
                   onChange={(e) =>
-                    void handleSavePrefs({
+                    commitPrefs({
                       ...prefs,
                       auto_start_gateway_on_launch: e.target.checked,
                     })
@@ -178,25 +275,22 @@ export function SettingsPage({ overview, onSaved, onRestart }: Props) {
           <div className="form-row">
             <div>
               <div className="form-label">官方 mgy.exe 路径</div>
-              <div className="form-desc">留空则自动探测同目录、PATH 与常见安装路径</div>
+              <div className="form-desc">留空则自动探测同目录、PATH 与常见安装路径（修改后自动保存）</div>
             </div>
-            <div style={{ display: "flex", gap: 8 }}>
-              <input
-                className="input mono"
-                style={{ flex: 1 }}
-                placeholder={overview?.mgy_path || "例如 E:\\Tools\\Multigravity\\mgy.exe"}
-                value={prefs.mgy_path ?? ""}
-                onChange={(e) =>
-                  setPrefs({ ...prefs, mgy_path: e.target.value || null })
+            <input
+              className="input mono"
+              style={{ width: "100%" }}
+              placeholder={overview?.mgy_path || "例如 E:\\Tools\\Multigravity\\mgy.exe"}
+              value={prefs.mgy_path ?? ""}
+              onChange={(e) =>
+                commitPrefs({ ...prefs, mgy_path: e.target.value || null }, 500)
+              }
+              onBlur={() => {
+                if (prefsTimerRef.current !== null && prefsLatestRef.current) {
+                  commitPrefs(prefsLatestRef.current, 0);
                 }
-              />
-              <button
-                className="btn btn-sm"
-                onClick={() => void handleSavePrefs(prefs)}
-              >
-                应用
-              </button>
-            </div>
+              }}
+            />
           </div>
 
           <div className="form-row">
@@ -246,7 +340,33 @@ export function SettingsPage({ overview, onSaved, onRestart }: Props) {
       <div className="section">
         <div className="section-header">
           <h2 className="section-title">网关常用配置（.env）</h2>
-          <span className="section-hint mono">{env.env_path}</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            {envSaveState !== "idle" && (
+              <span className="section-hint" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                {envSaveState === "saving" ? (
+                  "正在自动保存..."
+                ) : (
+                  <>
+                    <Check size={13} style={{ color: "var(--ok)" }} />
+                    已自动保存，重启网关后生效
+                  </>
+                )}
+              </span>
+            )}
+            {envDirtyRestart && overview?.ownership === "running_managed" && (
+              <button
+                className="btn btn-sm"
+                onClick={() => {
+                  setEnvDirtyRestart(false);
+                  onRestart();
+                }}
+              >
+                <RefreshCw size={13} />
+                重启网关生效
+              </button>
+            )}
+            <span className="section-hint mono">{env.env_path}</span>
+          </div>
         </div>
         <div className="panel">
           <div className="form-row">
@@ -260,10 +380,9 @@ export function SettingsPage({ overview, onSaved, onRestart }: Props) {
               max={65535}
               className="input mono"
               style={{ width: 140 }}
-              value={env.port}
-              onChange={(e) =>
-                setEnv({ ...env, port: Number(e.target.value) || 58900 })
-              }
+              value={portInput}
+              onChange={(e) => handlePortChange(e.target.value)}
+              onBlur={handlePortBlur}
             />
           </div>
 
@@ -277,7 +396,12 @@ export function SettingsPage({ overview, onSaved, onRestart }: Props) {
               style={{ width: 220 }}
               placeholder="留空为全网卡"
               value={env.host}
-              onChange={(e) => setEnv({ ...env, host: e.target.value })}
+              onChange={(e) => commitEnv({ ...env, host: e.target.value }, 450)}
+              onBlur={() => {
+                if (envTimerRef.current !== null && envLatestRef.current) {
+                  commitEnv(envLatestRef.current, 0);
+                }
+              }}
             />
           </div>
 
@@ -290,7 +414,7 @@ export function SettingsPage({ overview, onSaved, onRestart }: Props) {
               <input
                 type="checkbox"
                 checked={env.enable_ipv6}
-                onChange={(e) => setEnv({ ...env, enable_ipv6: e.target.checked })}
+                onChange={(e) => commitEnv({ ...env, enable_ipv6: e.target.checked })}
               />
               <span className="toggle-track" />
             </label>
@@ -305,7 +429,7 @@ export function SettingsPage({ overview, onSaved, onRestart }: Props) {
               <input
                 type="checkbox"
                 checked={env.trust_lan}
-                onChange={(e) => setEnv({ ...env, trust_lan: e.target.checked })}
+                onChange={(e) => commitEnv({ ...env, trust_lan: e.target.checked })}
               />
               <span className="toggle-track" />
             </label>
@@ -320,7 +444,7 @@ export function SettingsPage({ overview, onSaved, onRestart }: Props) {
               className="input"
               style={{ width: 140 }}
               value={env.log_level}
-              onChange={(e) => setEnv({ ...env, log_level: e.target.value })}
+              onChange={(e) => commitEnv({ ...env, log_level: e.target.value })}
             >
               <option value="debug">debug</option>
               <option value="info">info</option>
@@ -339,7 +463,7 @@ export function SettingsPage({ overview, onSaved, onRestart }: Props) {
                 type="checkbox"
                 checked={env.quota_alert_enabled}
                 onChange={(e) =>
-                  setEnv({ ...env, quota_alert_enabled: e.target.checked })
+                  commitEnv({ ...env, quota_alert_enabled: e.target.checked })
                 }
               />
               <span className="toggle-track" />
@@ -358,7 +482,7 @@ export function SettingsPage({ overview, onSaved, onRestart }: Props) {
                     type="checkbox"
                     checked={env.apns_enabled}
                     onChange={(e) =>
-                      setEnv({ ...env, apns_enabled: e.target.checked })
+                      commitEnv({ ...env, apns_enabled: e.target.checked })
                     }
                   />
                   <span className="toggle-track" />
@@ -371,7 +495,7 @@ export function SettingsPage({ overview, onSaved, onRestart }: Props) {
                     type="checkbox"
                     checked={env.live_activity_push_enabled}
                     onChange={(e) =>
-                      setEnv({
+                      commitEnv({
                         ...env,
                         live_activity_push_enabled: e.target.checked,
                       })
@@ -386,16 +510,8 @@ export function SettingsPage({ overview, onSaved, onRestart }: Props) {
 
           <div className="kv-row" style={{ background: "var(--bg-subtle)" }}>
             <span className="section-hint">
-              保存时仅更新以上常用项，原文件中的注释与其他配置将原样保留。
+              所有修改均会自动原子写入 .env，并保留原文件中的注释与其他自定义项。
             </span>
-            <button
-              className="btn btn-primary btn-sm"
-              disabled={saving}
-              onClick={() => void handleSaveEnv()}
-            >
-              <Save size={13} />
-              {saving ? "保存中..." : "保存配置"}
-            </button>
           </div>
         </div>
       </div>
