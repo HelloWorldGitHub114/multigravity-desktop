@@ -9,6 +9,7 @@ export interface GatewayOverview {
   mgy_version: string;
   install_source: string;
   capabilities: string[];
+  v1_ready: boolean;
   ownership: "running_managed" | "running_external" | "stopped";
   managed_pid: number | null;
   gateway_online: boolean;
@@ -30,6 +31,8 @@ export interface GatewayOverview {
   env_path: string;
   service_installed: boolean;
   service_running: boolean;
+  service_backend: string;
+  service_name: string;
   warnings: string[];
 }
 
@@ -37,8 +40,32 @@ export interface PairingSessionInfo {
   code: string;
   uri: string;
   expires_at: string;
+  expires_in_seconds: number;
   session_id: string | null;
   endpoints: EndpointInfo[];
+  supports_wait: boolean;
+}
+
+export interface PairedDeviceSummary {
+  device_id: string;
+  device_name: string;
+  platform: string;
+  paired_at: string;
+  e2ee_ready: boolean;
+}
+
+export type PairWaitStatus =
+  | "paired"
+  | "expired"
+  | "timeout"
+  | "failed"
+  | "gateway_offline"
+  | "cancelled";
+
+export interface PairWaitResult {
+  status: PairWaitStatus;
+  device: PairedDeviceSummary | null;
+  message: string;
 }
 
 export interface PairedDeviceView {
@@ -47,7 +74,21 @@ export interface PairedDeviceView {
   platform: string;
   created_at: string;
   last_seen_at: string;
+  last_seen_ip: string;
   e2ee_ready: boolean;
+}
+
+export interface DevicesListView {
+  source: "online" | "offline";
+  devices: PairedDeviceView[];
+  warnings: string[];
+}
+
+export interface ServiceUninstallView {
+  backend: string;
+  name: string;
+  removed: boolean;
+  was_installed: boolean;
 }
 
 export interface LogEntry {
@@ -81,8 +122,29 @@ export interface AppPreferences {
 export interface UpdateCheckView {
   current_version: string;
   latest_version: string;
+  tag: string;
+  release_tag: string;
+  channel: string;
+  up_to_date: boolean;
   update_available: boolean;
   install_source: string;
+  upgrade_command: string;
   release_url: string;
+  message: string;
+}
+
+export interface UpdateApplyView {
+  updated: boolean;
+  up_to_date: boolean;
+  current_version: string;
+  latest_version: string;
+  checksum_verified: boolean;
+  install_source: string;
+  upgrade_command: string;
+  gateway_running: boolean;
+  running_version: string;
+  service_installed: boolean;
+  restart_required: boolean;
+  error_code: string | null;
   message: string;
 }

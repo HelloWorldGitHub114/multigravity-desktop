@@ -8,6 +8,7 @@ import {
   Lock,
   Radio,
   RefreshCw,
+  Server,
 } from "lucide-react";
 import { desktopApi } from "../lib/api";
 import type { GatewayOverview } from "../lib/types";
@@ -17,6 +18,7 @@ interface Props {
   busy: boolean;
   onRefresh: () => void;
   onTakeover: () => void;
+  onUninstallService: () => void;
   onGoToSettings: () => void;
 }
 
@@ -25,10 +27,12 @@ export function OverviewPage({
   busy,
   onRefresh,
   onTakeover,
+  onUninstallService,
   onGoToSettings,
 }: Props) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [confirmTakeover, setConfirmTakeover] = useState(false);
+  const [confirmUninstall, setConfirmUninstall] = useState(false);
 
   const copyText = async (key: string, text: string) => {
     try {
@@ -48,6 +52,8 @@ export function OverviewPage({
     );
   }
 
+  const supportsStopV1 = overview.capabilities.includes("stop.v1");
+
   return (
     <div>
       {!overview.mgy_found && (
@@ -55,14 +61,31 @@ export function OverviewPage({
           <div className="banner-body">
             <AlertTriangle size={18} style={{ color: "var(--danger)", flexShrink: 0, marginTop: 1 }} />
             <div>
-              <div className="banner-title">未找到官方 mgy.exe</div>
+              <div className="banner-title">未找到官方 mgy 可执行文件</div>
               <div className="banner-desc">
-                请先在「设置」中指定本机 mgy.exe 路径，或从官方 Releases 下载后放入程序同目录。
+                请先在「设置」中指定本机 mgy 路径，或从官方 Releases 下载后放入程序同目录。
               </div>
             </div>
           </div>
           <button className="btn btn-sm" onClick={onGoToSettings}>
             前往设置
+          </button>
+        </div>
+      )}
+
+      {overview.mgy_found && !overview.v1_ready && (
+        <div className="banner banner-warn">
+          <div className="banner-body">
+            <AlertTriangle size={18} style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }} />
+            <div>
+              <div className="banner-title">当前 mgy 版本较旧</div>
+              <div className="banner-desc">
+                建议升级官方 mgy，以获得扫码自动回执、离线设备管理、优雅停止与一键更新等完整能力。
+              </div>
+            </div>
+          </div>
+          <button className="btn btn-sm" onClick={onGoToSettings}>
+            检查更新
           </button>
         </div>
       )}
@@ -74,11 +97,11 @@ export function OverviewPage({
             <div>
               <div className="banner-title">检测到外部 mgy 实例正在运行</div>
               <div className="banner-desc">
-                当前端口 {overview.listen_port} 由外部进程{overview.service_running ? "（后台服务）" : ""}占用。为避免双进程冲突，本桌面端暂不重复拉起；你可以先停止外部实例再切换由本桌面端托管。
+                当前端口 {overview.listen_port} 由外部进程{overview.service_running ? "（后台服务）" : ""}占用。为避免双进程冲突，本桌面端暂不重复拉起；你可以先优雅停止外部实例再切换由本桌面端托管。
               </div>
             </div>
           </div>
-          <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
+          <div style={{ display: "flex", gap: 8, flexShrink: 0, flexWrap: "wrap" }}>
             {!confirmTakeover ? (
               <button
                 className="btn btn-sm"
@@ -256,6 +279,7 @@ export function OverviewPage({
           <span className="section-hint">
             安装来源：{overview.install_source}
             {overview.managed_pid ? ` · PID ${overview.managed_pid}` : ""}
+            {overview.v1_ready ? " · CLI v1" : ""}
           </span>
         </div>
         <div className="panel">
@@ -303,6 +327,53 @@ export function OverviewPage({
               {copiedKey === "env_path" ? <Check size={13} /> : <Copy size={13} />}
             </button>
           </div>
+          {overview.service_installed && (
+            <div className="kv-row">
+              <div className="kv-left">
+                <Server size={14} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                <span className="kv-key">系统后台服务</span>
+                <span className="kv-val">
+                  {overview.service_name || "mgy"}
+                  {overview.service_backend ? `（${overview.service_backend}）` : ""}
+                  {" · "}
+                  {overview.service_running ? "运行中" : "已安装"}
+                </span>
+              </div>
+              {supportsStopV1 && (
+                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                  {!confirmUninstall ? (
+                    <button
+                      className="btn btn-sm btn-ghost"
+                      style={{ color: "var(--danger)" }}
+                      disabled={busy}
+                      onClick={() => setConfirmUninstall(true)}
+                    >
+                      卸载后台服务
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        className="btn btn-sm btn-danger"
+                        disabled={busy}
+                        onClick={() => {
+                          setConfirmUninstall(false);
+                          onUninstallService();
+                        }}
+                      >
+                        确认卸载
+                      </button>
+                      <button
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => setConfirmUninstall(false)}
+                      >
+                        取消
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

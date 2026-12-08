@@ -3,8 +3,9 @@ mod mgy;
 
 use env_config::{load_env_settings, save_env_settings, EnvSettings, EnvSettingsPatch};
 use mgy::{
-    get_windows_autostart, set_windows_autostart, AppPreferences, GatewayManager, GatewayOverview,
-    LogEntry, PairedDeviceView, PairingSessionInfo, UpdateCheckView,
+    get_windows_autostart, set_windows_autostart, AppPreferences, DevicesListView, GatewayManager,
+    GatewayOverview, LogEntry, PairWaitResult, PairingSessionInfo, ServiceUninstallView,
+    UpdateApplyView, UpdateCheckView,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,7 +19,10 @@ struct AppState {
 }
 
 #[tauri::command]
-async fn get_overview(state: State<'_, AppState>, check_service: bool) -> Result<GatewayOverview, String> {
+async fn get_overview(
+    state: State<'_, AppState>,
+    check_service: bool,
+) -> Result<GatewayOverview, String> {
     let mgr = Arc::clone(&state.manager);
     tauri::async_runtime::spawn_blocking(move || mgr.get_overview(check_service))
         .await
@@ -26,7 +30,10 @@ async fn get_overview(state: State<'_, AppState>, check_service: bool) -> Result
 }
 
 #[tauri::command]
-async fn start_gateway(app: AppHandle, state: State<'_, AppState>) -> Result<GatewayOverview, String> {
+async fn start_gateway(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<GatewayOverview, String> {
     let mgr = Arc::clone(&state.manager);
     tauri::async_runtime::spawn_blocking(move || mgr.start_managed(&app))
         .await
@@ -34,7 +41,10 @@ async fn start_gateway(app: AppHandle, state: State<'_, AppState>) -> Result<Gat
 }
 
 #[tauri::command]
-async fn stop_gateway(app: AppHandle, state: State<'_, AppState>) -> Result<GatewayOverview, String> {
+async fn stop_gateway(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<GatewayOverview, String> {
     let mgr = Arc::clone(&state.manager);
     tauri::async_runtime::spawn_blocking(move || {
         mgr.stop_managed(Some(&app))?;
@@ -45,7 +55,10 @@ async fn stop_gateway(app: AppHandle, state: State<'_, AppState>) -> Result<Gate
 }
 
 #[tauri::command]
-async fn restart_gateway(app: AppHandle, state: State<'_, AppState>) -> Result<GatewayOverview, String> {
+async fn restart_gateway(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<GatewayOverview, String> {
     let mgr = Arc::clone(&state.manager);
     tauri::async_runtime::spawn_blocking(move || mgr.restart_managed(&app))
         .await
@@ -64,6 +77,17 @@ async fn takeover_external_gateway(
 }
 
 #[tauri::command]
+async fn uninstall_os_service(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ServiceUninstallView, String> {
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || mgr.uninstall_os_service(&app))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
 async fn create_pairing_session(state: State<'_, AppState>) -> Result<PairingSessionInfo, String> {
     let mgr = Arc::clone(&state.manager);
     tauri::async_runtime::spawn_blocking(move || mgr.create_pairing_session())
@@ -72,7 +96,24 @@ async fn create_pairing_session(state: State<'_, AppState>) -> Result<PairingSes
 }
 
 #[tauri::command]
-async fn list_devices(state: State<'_, AppState>) -> Result<Vec<PairedDeviceView>, String> {
+async fn wait_pairing_session(
+    state: State<'_, AppState>,
+    session_id: String,
+    timeout_sec: u32,
+) -> Result<PairWaitResult, String> {
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || mgr.wait_pairing_session(&session_id, timeout_sec))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+fn cancel_pair_wait(state: State<'_, AppState>) {
+    state.manager.cancel_pair_wait();
+}
+
+#[tauri::command]
+async fn list_devices(state: State<'_, AppState>) -> Result<DevicesListView, String> {
     let mgr = Arc::clone(&state.manager);
     tauri::async_runtime::spawn_blocking(move || mgr.list_devices())
         .await
@@ -83,6 +124,14 @@ async fn list_devices(state: State<'_, AppState>) -> Result<Vec<PairedDeviceView
 async fn revoke_device(state: State<'_, AppState>, device_id: String) -> Result<(), String> {
     let mgr = Arc::clone(&state.manager);
     tauri::async_runtime::spawn_blocking(move || mgr.revoke_device(&device_id))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn revoke_all_devices(state: State<'_, AppState>) -> Result<usize, String> {
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || mgr.revoke_all_devices())
         .await
         .map_err(|e| format!("task join error: {e}"))?
 }
@@ -144,6 +193,17 @@ fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
 async fn check_mgy_update(state: State<'_, AppState>) -> Result<UpdateCheckView, String> {
     let mgr = Arc::clone(&state.manager);
     tauri::async_runtime::spawn_blocking(move || mgr.check_mgy_update())
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn apply_mgy_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateApplyView, String> {
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || mgr.apply_mgy_update(&app))
         .await
         .map_err(|e| format!("task join error: {e}"))?
 }
@@ -297,7 +357,8 @@ pub fn run() {
             let item_stop = MenuItem::with_id(app, "stop", "停止网关", true, None::<&str>)?;
             let item_restart = MenuItem::with_id(app, "restart", "重启网关", true, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
-            let item_quit = MenuItem::with_id(app, "quit", "退出 Multigravity Desktop", true, None::<&str>)?;
+            let item_quit =
+                MenuItem::with_id(app, "quit", "退出 Multigravity Desktop", true, None::<&str>)?;
 
             let menu = Menu::with_items(
                 app,
@@ -355,6 +416,7 @@ pub fn run() {
                         }
                         "quit" => {
                             tray_allow_exit.store(true, Ordering::SeqCst);
+                            mgr.cancel_pair_wait();
                             let _ = mgr.stop_managed(Some(app));
                             app.exit(0);
                         }
@@ -392,9 +454,13 @@ pub fn run() {
             stop_gateway,
             restart_gateway,
             takeover_external_gateway,
+            uninstall_os_service,
             create_pairing_session,
+            wait_pairing_session,
+            cancel_pair_wait,
             list_devices,
             revoke_device,
+            revoke_all_devices,
             get_logs,
             clear_logs,
             export_logs,
@@ -405,6 +471,7 @@ pub fn run() {
             get_autostart_enabled,
             set_autostart_enabled,
             check_mgy_update,
+            apply_mgy_update,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Multigravity Desktop");

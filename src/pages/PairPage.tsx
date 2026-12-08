@@ -1,27 +1,72 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
-import { Check, Clock, Copy, QrCode, RefreshCw } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Clock,
+  Copy,
+  QrCode,
+  RefreshCw,
+  ShieldCheck,
+} from "lucide-react";
 import { desktopApi } from "../lib/api";
-import type { GatewayOverview, PairingSessionInfo } from "../lib/types";
+import type {
+  GatewayOverview,
+  PairingSessionInfo,
+  PairWaitResult,
+  PairWaitStatus,
+} from "../lib/types";
 
 interface Props {
   overview: GatewayOverview | null;
   onStartGateway: () => void;
+  onPaired: () => void;
 }
 
-export function PairPage({ overview, onStartGateway }: Props) {
+export function PairPage({ overview, onStartGateway, onPaired }: Props) {
   const [session, setSession] = useState<PairingSessionInfo | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [remainingSec, setRemainingSec] = useState<number>(0);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [waitStatus, setWaitStatus] = useState<"idle" | "waiting" | PairWaitStatus>("idle");
+  const [waitResult, setWaitResult] = useState<PairWaitResult | null>(null);
+
+  // 递增代际号，确保切换页面或重新生成配对码后丢弃旧等待结果的回写
+  const waitSeqRef = useRef(0);
+  const onPairedRef = useRef(onPaired);
+  onPairedRef.current = onPaired;
+
+  useEffect(() => {
+    return () => {
+      waitSeqRef.current += 1;
+      void desktopApi.cancelPairWait().catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!overview?.gateway_online) {
+      waitSeqRef.current += 1;
+      void desktopApi.cancelPairWait().catch(() => {});
+    }
+  }, [overview?.gateway_online]);
 
   const issueCode = async () => {
+    waitSeqRef.current += 1;
+    const mySeq = waitSeqRef.current;
+
     setLoading(true);
     setError(null);
+    setWaitStatus("idle");
+    setWaitResult(null);
+
     try {
+      await desktopApi.cancelPairWait().catch(() => {});
       const s = await desktopApi.createPairingSession();
+      if (waitSeqRef.current !== mySeq) return;
+
       setSession(s);
       const dataUrl = await QRCode.toDataURL(s.uri, {
         width: 448,
@@ -29,22 +74,54 @@ export function PairPage({ overview, onStartGateway }: Props) {
         errorCorrectionLevel: "M",
         color: { dark: "#0f172a", light: "#ffffff" },
       });
+      if (waitSeqRef.current !== mySeq) return;
+
       setQrDataUrl(dataUrl);
       const expMs = Date.parse(s.expires_at);
+      let initialSec = s.expires_in_seconds > 0 ? s.expires_in_seconds : 300;
       if (!Number.isNaN(expMs)) {
-        setRemainingSec(Math.max(0, Math.floor((expMs - Date.now()) / 1000)));
-      } else {
-        setRemainingSec(300);
+        const diff = Math.max(0, Math.floor((expMs - Date.now()) / 1000));
+        if (diff > 0) initialSec = diff;
+      }
+      setRemainingSec(initialSec);
+
+      // 两步式等待：支持 pair.v1 时后台自动监听手机扫码回执，不阻塞二维码展示
+      if (s.supports_wait && s.session_id) {
+        const waitTimeout = Math.max(15, Math.min(300, initialSec));
+        setWaitStatus("waiting");
+        void desktopApi
+          .waitPairingSession(s.session_id, waitTimeout)
+          .then((res) => {
+            if (waitSeqRef.current !== mySeq || res.status === "cancelled") return;
+            setWaitResult(res);
+            setWaitStatus(res.status);
+            if (res.status === "paired") {
+              onPairedRef.current();
+            }
+          })
+          .catch((e) => {
+            if (waitSeqRef.current !== mySeq) return;
+            setWaitResult({
+              status: "failed",
+              device: null,
+              message: String(e),
+            });
+            setWaitStatus("failed");
+          });
       }
     } catch (e) {
-      setError(String(e));
+      if (waitSeqRef.current === mySeq) {
+        setError(String(e));
+      }
     } finally {
-      setLoading(false);
+      if (waitSeqRef.current === mySeq) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    if (!session) return;
+    if (!session || waitStatus === "paired") return;
     const timer = window.setInterval(() => {
       const expMs = Date.parse(session.expires_at);
       if (!Number.isNaN(expMs)) {
@@ -54,7 +131,7 @@ export function PairPage({ overview, onStartGateway }: Props) {
       }
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [session]);
+  }, [session, waitStatus]);
 
   const copyVal = async (key: string, val: string) => {
     try {
@@ -89,6 +166,12 @@ export function PairPage({ overview, onStartGateway }: Props) {
     );
   }
 
+  const isExpiredOrDone =
+    waitStatus === "paired" ||
+    waitStatus === "expired" ||
+    waitStatus === "timeout" ||
+    remainingSec === 0;
+
   return (
     <div>
       {error && (
@@ -102,6 +185,61 @@ export function PairPage({ overview, onStartGateway }: Props) {
         </div>
       )}
 
+      {waitStatus === "paired" && waitResult && (
+        <div className="banner banner-ok">
+          <div className="banner-body">
+            <CheckCircle2 size={18} style={{ color: "var(--ok)", flexShrink: 0, marginTop: 1 }} />
+            <div>
+              <div className="banner-title" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span>
+                  配对成功：{waitResult.device?.device_name || "新设备"}
+                  {waitResult.device?.platform ? `（${waitResult.device.platform}）` : ""}
+                </span>
+                {waitResult.device?.e2ee_ready && (
+                  <span className="pill pill-ok">
+                    <ShieldCheck size={11} />
+                    E2EE
+                  </span>
+                )}
+              </div>
+              <div className="banner-desc">
+                {waitResult.message}，设备列表与数量已自动同步。
+              </div>
+            </div>
+          </div>
+          <button className="btn btn-sm" disabled={loading} onClick={() => void issueCode()}>
+            配对下一台
+          </button>
+        </div>
+      )}
+
+      {(waitStatus === "expired" || waitStatus === "timeout") && waitResult && (
+        <div className="banner banner-warn">
+          <div className="banner-body">
+            <AlertTriangle size={18} style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }} />
+            <div>
+              <div className="banner-title">当前配对码已失效</div>
+              <div className="banner-desc">{waitResult.message}</div>
+            </div>
+          </div>
+          <button className="btn btn-sm" disabled={loading} onClick={() => void issueCode()}>
+            重新生成
+          </button>
+        </div>
+      )}
+
+      {(waitStatus === "failed" || waitStatus === "gateway_offline") && waitResult && (
+        <div className="banner banner-danger">
+          <div className="banner-body">
+            <AlertTriangle size={18} style={{ color: "var(--danger)", flexShrink: 0, marginTop: 1 }} />
+            <div>
+              <div className="banner-title">等待配对中断</div>
+              <div className="banner-desc">{waitResult.message}</div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {!session ? (
         <div className="panel">
           <div className="empty-state">
@@ -110,7 +248,7 @@ export function PairPage({ overview, onStartGateway }: Props) {
             <div className="empty-desc">
               使用 Multigravity 手机 App 扫码即可自动完成配对与端到端加密握手。每个配对码默认有效 5 分钟，仅驻留内存，不会写入运行日志。
             </div>
-            <button className="btn btn-primary" disabled={loading} onClick={issueCode}>
+            <button className="btn btn-primary" disabled={loading} onClick={() => void issueCode()}>
               <QrCode size={15} />
               {loading ? "正在生成..." : "立即生成配对二维码"}
             </button>
@@ -124,7 +262,7 @@ export function PairPage({ overview, onStartGateway }: Props) {
                 className="qr-img"
                 src={qrDataUrl}
                 alt="Multigravity 配对二维码"
-                style={{ opacity: remainingSec === 0 ? 0.25 : 1 }}
+                style={{ opacity: isExpiredOrDone ? 0.25 : 1 }}
               />
             ) : null}
             <div
@@ -133,19 +271,40 @@ export function PairPage({ overview, onStartGateway }: Props) {
                 alignItems: "center",
                 gap: 6,
                 fontSize: 13,
-                color: remainingSec === 0 ? "var(--danger)" : "var(--text-secondary)",
+                color:
+                  waitStatus === "paired"
+                    ? "var(--ok)"
+                    : remainingSec === 0
+                      ? "var(--danger)"
+                      : "var(--text-secondary)",
                 fontWeight: 500,
               }}
               className="tabular"
             >
-              <Clock size={14} />
-              {remainingSec > 0 ? `有效期剩余 ${formatCountdown(remainingSec)}` : "当前配对码已过期"}
+              {waitStatus === "paired" ? (
+                <>
+                  <CheckCircle2 size={14} />
+                  手机已确认配对
+                </>
+              ) : (
+                <>
+                  <Clock size={14} />
+                  {remainingSec > 0
+                    ? `有效期剩余 ${formatCountdown(remainingSec)}`
+                    : "当前配对码已过期"}
+                </>
+              )}
             </div>
+            {waitStatus === "waiting" && remainingSec > 0 && (
+              <span className="pill pill-blue" style={{ textTransform: "none" }}>
+                正在等待手机扫码确认...
+              </span>
+            )}
             <button
               className="btn btn-sm"
               style={{ width: "100%" }}
               disabled={loading}
-              onClick={issueCode}
+              onClick={() => void issueCode()}
             >
               <RefreshCw size={13} />
               {loading ? "正在刷新..." : "重新生成新配对码"}

@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -18,6 +19,16 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_LOG_LINES: usize = 2000;
+
+const REQUIRED_V1_CAPS: &[&str] = &[
+    "envelope.v1",
+    "version.v1",
+    "status.v1",
+    "stop.v1",
+    "pair.v1",
+    "devices.v1",
+    "update.v1",
+];
 
 /// 应用持久化配置（存放在可执行文件同目录便携路径或数据目录，避免向 C 盘散落杂项）
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -50,6 +61,7 @@ pub struct GatewayOverview {
     pub mgy_version: String,
     pub install_source: String,
     pub capabilities: Vec<String>,
+    pub v1_ready: bool,
     /// "running_managed" | "running_external" | "stopped"
     pub ownership: String,
     pub managed_pid: Option<u32>,
@@ -72,6 +84,8 @@ pub struct GatewayOverview {
     pub env_path: String,
     pub service_installed: bool,
     pub service_running: bool,
+    pub service_backend: String,
+    pub service_name: String,
     pub warnings: Vec<String>,
 }
 
@@ -80,8 +94,27 @@ pub struct PairingSessionInfo {
     pub code: String,
     pub uri: String,
     pub expires_at: String,
+    pub expires_in_seconds: u64,
     pub session_id: Option<String>,
     pub endpoints: Vec<EndpointInfo>,
+    pub supports_wait: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairedDeviceSummary {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub paired_at: String,
+    pub e2ee_ready: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairWaitResult {
+    /// "paired" | "expired" | "timeout" | "failed" | "gateway_offline" | "cancelled"
+    pub status: String,
+    pub device: Option<PairedDeviceSummary>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,17 +124,64 @@ pub struct PairedDeviceView {
     pub platform: String,
     pub created_at: String,
     pub last_seen_at: String,
+    pub last_seen_ip: String,
     pub e2ee_ready: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevicesListView {
+    /// "online" | "offline"
+    pub source: String,
+    pub devices: Vec<PairedDeviceView>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceUninstallView {
+    pub backend: String,
+    pub name: String,
+    pub removed: bool,
+    pub was_installed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateCheckView {
     pub current_version: String,
     pub latest_version: String,
+    pub tag: String,
+    pub release_tag: String,
+    pub channel: String,
+    pub up_to_date: bool,
     pub update_available: bool,
     pub install_source: String,
+    pub upgrade_command: String,
     pub release_url: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateApplyView {
+    pub updated: bool,
+    pub up_to_date: bool,
+    pub current_version: String,
+    pub latest_version: String,
+    pub checksum_verified: bool,
+    pub install_source: String,
+    pub upgrade_command: String,
+    pub gateway_running: bool,
+    pub running_version: String,
+    pub service_installed: bool,
+    pub restart_required: bool,
+    pub error_code: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+struct CliJsonError {
+    code: String,
+    message: String,
+    retry_after_seconds: Option<u64>,
+    details: Option<Value>,
 }
 
 struct ManagedProcess {
@@ -109,6 +189,11 @@ struct ManagedProcess {
     pid: u32,
     #[cfg(windows)]
     _job: Option<WinJobGuard>,
+}
+
+struct ActivePairWait {
+    gen: u64,
+    child: Child,
 }
 
 #[cfg(windows)]
@@ -168,6 +253,8 @@ fn attach_kill_on_close_job(child: &Child) -> Option<WinJobGuard> {
 pub struct GatewayManager {
     prefs: Mutex<AppPreferences>,
     managed: Mutex<Option<ManagedProcess>>,
+    active_pair_wait: Mutex<Option<ActivePairWait>>,
+    pair_wait_gen: AtomicU64,
     logs: Arc<Mutex<VecDeque<LogEntry>>>,
     next_log_seq: Arc<Mutex<u64>>,
 }
@@ -178,6 +265,8 @@ impl GatewayManager {
         Self {
             prefs: Mutex::new(prefs),
             managed: Mutex::new(None),
+            active_pair_wait: Mutex::new(None),
+            pair_wait_gen: AtomicU64::new(1),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
             next_log_seq: Arc::new(Mutex::new(1)),
         }
@@ -253,7 +342,14 @@ impl GatewayManager {
     pub fn export_sanitized_logs(&self) -> String {
         let ring = self.logs.lock().unwrap();
         ring.iter()
-            .map(|e| format!("{} [{}] {}", e.timestamp, e.level.to_uppercase(), sanitize_log_line(&e.message)))
+            .map(|e| {
+                format!(
+                    "{} [{}] {}",
+                    e.timestamp,
+                    e.level.to_uppercase(),
+                    sanitize_log_line(&e.message)
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -277,39 +373,41 @@ impl GatewayManager {
         None
     }
 
-    /// 探测 mgy.exe 版本与 v1 --json 能力列表
-    fn probe_binary_meta(&self, mgy_bin: &Path) -> (String, String, Vec<String>) {
-        // 优先走冻结的 v1 契约 `mgy version --json`
-        if let Some(out) = run_hidden_command(mgy_bin, &["version", "--json"], None) {
-            if let Ok(v) = serde_json::from_str::<Value>(out.trim()) {
-                if v.get("ok").and_then(Value::as_bool) == Some(true) {
-                    if let Some(data) = v.get("data") {
-                        let ver = data
-                            .get("version")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let src = data
-                            .get("install_source")
-                            .and_then(Value::as_str)
-                            .unwrap_or("standalone")
-                            .to_string();
-                        let caps = data
-                            .get("capabilities")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(String::from)
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
-                        return (ver, src, caps);
-                    }
-                }
-            }
+    /// 取消当前正在后台阻塞等待扫码的 `mgy pair --wait-session` 子进程
+    pub fn cancel_pair_wait(&self) {
+        let mut guard = self.active_pair_wait.lock().unwrap();
+        if let Some(mut active) = guard.take() {
+            let _ = active.child.kill();
+            let _ = active.child.wait();
         }
-        // 兼容尚未合入 PR #1 的正式版 `mgy version`
+    }
+
+    /// 探测 mgy 版本、安装来源与官方 v1 --json 能力列表
+    fn probe_binary_meta(&self, mgy_bin: &Path) -> (String, String, Vec<String>) {
+        if let Ok(data) = run_mgy_json(mgy_bin, &["version"], None) {
+            let ver = data
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let src = data
+                .get("install_source")
+                .and_then(Value::as_str)
+                .unwrap_or("standalone")
+                .to_string();
+            let caps = data
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            return (ver, src, caps);
+        }
+        // 兼容尚未升级至 v1 --json 契约的旧版 mgy
         let ver = run_hidden_command(mgy_bin, &["version"], None)
             .map(|s| {
                 s.trim()
@@ -334,8 +432,18 @@ impl GatewayManager {
                 let (ver, src, caps) = self.probe_binary_meta(bin);
                 (bin.to_string_lossy().to_string(), true, ver, src, caps)
             }
-            None => (String::new(), false, String::new(), "unknown".to_string(), Vec::new()),
+            None => (
+                String::new(),
+                false,
+                String::new(),
+                "unknown".to_string(),
+                Vec::new(),
+            ),
         };
+
+        let v1_ready = REQUIRED_V1_CAPS
+            .iter()
+            .all(|req| capabilities.iter().any(|c| c == req));
 
         let mut overview = GatewayOverview {
             mgy_path: mgy_path_str,
@@ -343,6 +451,7 @@ impl GatewayManager {
             mgy_version,
             install_source,
             capabilities: capabilities.clone(),
+            v1_ready,
             ownership: if managed_pid.is_some() {
                 "running_managed".to_string()
             } else {
@@ -368,33 +477,29 @@ impl GatewayManager {
             env_path,
             service_installed: false,
             service_running: false,
+            service_backend: String::new(),
+            service_name: String::new(),
             warnings: Vec::new(),
         };
 
-        // 优先走官方 `mgy status --json` 契约（当 mgy 已具备 status.v1 能力时）
+        // 优先走官方 `mgy status --json`（高频轮询自动附加 --no-service）
         if let Some(bin) = &mgy_bin {
-            if capabilities.iter().any(|c| c == "status.v1") {
-                let mut args = vec!["status", "--json"];
+            if has_cap(&capabilities, "status.v1") {
+                let mut args = vec!["status"];
                 if !check_service {
                     args.push("--no-service");
                 }
-                if let Some(raw) = run_hidden_command(bin, &args, Some(&data_dir)) {
-                    if let Ok(v) = serde_json::from_str::<Value>(raw.trim()) {
-                        if v.get("ok").and_then(Value::as_bool) == Some(true) {
-                            if let Some(d) = v.get("data") {
-                                apply_cli_status_json(&mut overview, d);
-                                if overview.gateway_online && managed_pid.is_none() {
-                                    overview.ownership = "running_external".to_string();
-                                }
-                                return overview;
-                            }
-                        }
+                if let Ok(d) = run_mgy_json(bin, &args, Some(&data_dir)) {
+                    apply_cli_status_json(&mut overview, &d);
+                    if overview.gateway_online && managed_pid.is_none() {
+                        overview.ownership = "running_external".to_string();
                     }
+                    return overview;
                 }
             }
         }
 
-        // 开发期平滑回退：直接做无凭据身份校验后再查本机回环接口
+        // 旧版 mgy 兼容回退：做无凭据身份校验后再查本机回环接口
         self.populate_overview_via_loopback(&mut overview, &data_dir);
         if overview.gateway_online && managed_pid.is_none() {
             overview.ownership = "running_external".to_string();
@@ -454,7 +559,6 @@ impl GatewayManager {
         let token = read_admin_token(data_dir);
         let auth_header = token.as_deref().map(|t| format!("Bearer {t}"));
 
-        // /gateway/status
         let mut req = agent.get(&format!("{base}/gateway/status"));
         if let Some(ref h) = auth_header {
             req = req.set("Authorization", h);
@@ -493,7 +597,6 @@ impl GatewayManager {
             }
         }
 
-        // /api/v1/auth/endpoints
         let mut ep_req = agent.get(&format!("{base}/api/v1/auth/endpoints"));
         if let Some(ref h) = auth_header {
             ep_req = ep_req.set("Authorization", h);
@@ -501,20 +604,11 @@ impl GatewayManager {
         if let Ok(resp) = ep_req.call() {
             if let Ok(ej) = resp.into_json::<Value>() {
                 if let Some(arr) = ej.get("endpoints").and_then(Value::as_array) {
-                    overview.endpoints = arr
-                        .iter()
-                        .filter_map(|item| {
-                            Some(EndpointInfo {
-                                endpoint_type: item.get("type")?.as_str()?.to_string(),
-                                url: item.get("url")?.as_str()?.to_string(),
-                            })
-                        })
-                        .collect();
+                    overview.endpoints = parse_endpoints(arr);
                 }
             }
         }
 
-        // /api/v1/devices
         let mut dev_req = agent.get(&format!("{base}/api/v1/devices"));
         if let Some(ref h) = auth_header {
             dev_req = dev_req.set("Authorization", h);
@@ -536,17 +630,22 @@ impl GatewayManager {
 
         let current = self.get_overview(true);
         if current.ownership == "running_external" {
-            return Err("检测到本机已有外部 mgy 实例正在运行，请先点击「停止外部实例并切换托管」后再启动。".to_string());
+            return Err(
+                "检测到本机已有外部 mgy 实例正在运行，请先点击「停止外部实例并托管」后再启动。"
+                    .to_string(),
+            );
         }
 
         let Some(mgy_bin) = self.resolve_mgy_binary() else {
-            return Err("未找到 mgy.exe，请在「设置」页面指定官方 mgy.exe 路径。".to_string());
+            return Err("未找到官方 mgy 程序，请在「设置」页面指定路径。".to_string());
         };
         let data_dir = self.active_data_dir();
 
         let mut cmd = Command::new(&mgy_bin);
         cmd.arg("run")
             .arg("-qr=false")
+            .arg("--data-dir")
+            .arg(&data_dir)
             .env("MULTIGRAVITY_DATA_DIR", &data_dir)
             .env("MGY_DISABLE_REMOTE_UPDATE", "1")
             .stdin(Stdio::null())
@@ -563,7 +662,7 @@ impl GatewayManager {
 
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("启动 mgy.exe 失败: {e}"))?;
+            .map_err(|e| format!("启动 mgy 失败: {e}"))?;
         let pid = child.id();
 
         #[cfg(windows)]
@@ -588,7 +687,6 @@ impl GatewayManager {
             &format!("已启动受管 mgy 进程 (PID {pid})，路径: {}", mgy_bin.display()),
         );
 
-        // 后台线程实时读取 stdout / stderr 推送到日志页
         if let Some(out) = stdout {
             let logs = Arc::clone(&self.logs);
             let seq = Arc::clone(&self.next_log_seq);
@@ -602,11 +700,13 @@ impl GatewayManager {
             thread::spawn(move || pump_pipe(err, "stderr", logs, seq, handle));
         }
 
-        // 等待最多 6 秒直到本机 /healthz 就绪
         for _ in 0..20 {
             thread::sleep(Duration::from_millis(300));
             if self.poll_managed_pid().is_none() {
-                return Err("mgy 进程启动后意外退出，请查看「实时日志」排查端口冲突或配置错误。".to_string());
+                return Err(
+                    "mgy 进程启动后意外退出，请查看「实时日志」排查端口冲突或配置错误。"
+                        .to_string(),
+                );
             }
             let st = self.get_overview(false);
             if st.gateway_online {
@@ -617,22 +717,30 @@ impl GatewayManager {
         Ok(self.get_overview(false))
     }
 
-    /// 停止当前受管子进程（具备 stop.v1 时优先调用优雅 `mgy stop --json`，否则终止受管句柄）
+    /// 优雅停止当前受管子进程（具备 stop.v1 时通过 `mgy stop --no-service --json` 走四重校验停机）
     pub fn stop_managed(&self, app: Option<&AppHandle>) -> Result<(), String> {
+        self.cancel_pair_wait();
+
         let data_dir = self.active_data_dir();
         if let Some(bin) = self.resolve_mgy_binary() {
             let (_, _, caps) = self.probe_binary_meta(&bin);
-            if caps.iter().any(|c| c == "stop.v1") {
-                let _ = run_hidden_command(&bin, &["stop", "--json"], Some(&data_dir));
+            if has_cap(&caps, "stop.v1") {
+                if let Err(err) = run_mgy_json(&bin, &["stop", "--no-service"], Some(&data_dir)) {
+                    // 若仍持有受管句柄，下面会回退回收；记录一条提示便于排查
+                    self.push_log(
+                        app,
+                        "desktop",
+                        &format!("优雅停机返回提示 ({}): {}", err.code, err.message),
+                    );
+                }
             }
         }
 
         let mut guard = self.managed.lock().unwrap();
         if let Some(mut proc) = guard.take() {
             let pid = proc.pid;
-            // 给优雅停机最多 2 秒缓冲
             let mut exited = false;
-            for _ in 0..10 {
+            for _ in 0..15 {
                 if let Ok(Some(_)) = proc.child.try_wait() {
                     exited = true;
                     break;
@@ -654,20 +762,46 @@ impl GatewayManager {
         self.start_managed(app)
     }
 
-    /// 经用户明确确认后，一键停止外部冲突 mgy 实例（若存在后台 service 则一并停用），随后切回桌面端托管
+    /// 经用户确认后，使用官方 `mgy stop --json` 优雅停止外部实例（含自动防后台服务拉复活），再切回桌面端托管
     pub fn takeover_external_instance(&self, app: &AppHandle) -> Result<GatewayOverview, String> {
+        self.cancel_pair_wait();
         let data_dir = self.active_data_dir();
-        if let Some(bin) = self.resolve_mgy_binary() {
-            let (_, _, caps) = self.probe_binary_meta(&bin);
-            if caps.iter().any(|c| c == "stop.v1") {
-                let _ = run_hidden_command(&bin, &["stop", "--json"], Some(&data_dir));
-            } else {
-                // 尝试优雅停止可能存在的后台服务
-                let _ = run_hidden_command(&bin, &["service", "stop"], Some(&data_dir));
+        let Some(bin) = self.resolve_mgy_binary() else {
+            return Err("未找到官方 mgy 程序，无法停止外部实例。".to_string());
+        };
+        let (_, _, caps) = self.probe_binary_meta(&bin);
+
+        if has_cap(&caps, "stop.v1") {
+            match run_mgy_json(&bin, &["stop"], Some(&data_dir)) {
+                Ok(data) => {
+                    let svc_stopped = data
+                        .get("service_stopped")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if svc_stopped {
+                        self.push_log(
+                            Some(app),
+                            "desktop",
+                            "已通过 mgy stop --json 优雅停止外部后台服务与网关，正在切换为桌面端托管...",
+                        );
+                    } else {
+                        self.push_log(
+                            Some(app),
+                            "desktop",
+                            "已通过 mgy stop --json 优雅停止外部 mgy 实例，正在切换为桌面端托管...",
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(300));
+                    return self.start_managed(app);
+                }
+                Err(err) => {
+                    return Err(format_cli_error_message("停止外部实例", &err));
+                }
             }
         }
 
-        // 若外部独立 mgy.exe 仍在占用端口，按用户确认清理外部 mgy 进程
+        // 旧版 mgy 兼容回退
+        let _ = run_hidden_command(&bin, &["service", "stop"], Some(&data_dir));
         #[cfg(windows)]
         {
             let _ = Command::new("taskkill")
@@ -686,43 +820,113 @@ impl GatewayManager {
                 .status();
         }
 
-        self.push_log(Some(app), "desktop", "已停止外部 mgy 实例，正在切换为桌面端托管...");
+        self.push_log(
+            Some(app),
+            "desktop",
+            "已停止外部 mgy 实例，正在切换为桌面端托管...",
+        );
         thread::sleep(Duration::from_millis(700));
         self.start_managed(app)
     }
 
-    /// 签发一次性配对二维码会话（仅驻内存，不写日志）
+    /// 通过官方 `mgy service uninstall --json` 停止并移除系统后台服务
+    pub fn uninstall_os_service(&self, app: &AppHandle) -> Result<ServiceUninstallView, String> {
+        let Some(bin) = self.resolve_mgy_binary() else {
+            return Err("未找到官方 mgy 程序。".to_string());
+        };
+        let (_, _, caps) = self.probe_binary_meta(&bin);
+        if !has_cap(&caps, "stop.v1") {
+            return Err("当前 mgy 版本不支持 `mgy service uninstall --json`，请先升级 mgy。".to_string());
+        }
+        let data_dir = self.active_data_dir();
+        let data = run_mgy_json(&bin, &["service", "uninstall"], Some(&data_dir))
+            .map_err(|e| format_cli_error_message("卸载后台服务", &e))?;
+
+        let view = ServiceUninstallView {
+            backend: data
+                .get("backend")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            name: data
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            removed: data
+                .get("removed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            was_installed: data
+                .get("was_installed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        };
+        if view.removed {
+            self.push_log(
+                Some(app),
+                "desktop",
+                &format!("已卸载系统后台服务 {} ({})", view.name, view.backend),
+            );
+        }
+        Ok(view)
+    }
+
+    /// 签发一次性配对二维码会话（pair.v1 模式下自动向网关请求静默模式，零日志泄露）
     pub fn create_pairing_session(&self) -> Result<PairingSessionInfo, String> {
+        self.cancel_pair_wait();
+
         let overview = self.get_overview(false);
         if !overview.gateway_online {
             return Err("网关当前未运行，请先启动网关再生成配对二维码。".to_string());
         }
         let data_dir = self.active_data_dir();
 
-        // 若支持 pair.v1 契约则优先走 CLI --json
         if let Some(bin) = self.resolve_mgy_binary() {
-            if overview.capabilities.iter().any(|c| c == "pair.v1") {
-                if let Some(raw) = run_hidden_command(&bin, &["pair", "--json"], Some(&data_dir)) {
-                    if let Ok(v) = serde_json::from_str::<Value>(raw.trim()) {
-                        if v.get("ok").and_then(Value::as_bool) == Some(true) {
-                            if let Some(d) = v.get("data") {
-                                return Ok(PairingSessionInfo {
-                                    code: d.get("code").and_then(Value::as_str).unwrap_or("").to_string(),
-                                    uri: d.get("uri").and_then(Value::as_str).unwrap_or("").to_string(),
-                                    expires_at: d.get("expires_at").and_then(Value::as_str).unwrap_or("").to_string(),
-                                    session_id: d.get("session_id").and_then(Value::as_str).map(String::from),
-                                    endpoints: overview.endpoints,
-                                });
-                            }
-                        } else if let Some(msg) = v.pointer("/error/message").and_then(Value::as_str) {
-                            return Err(msg.to_string());
-                        }
-                    }
-                }
+            if has_cap(&overview.capabilities, "pair.v1") {
+                let d = run_mgy_json(&bin, &["pair"], Some(&data_dir))
+                    .map_err(|e| format_cli_error_message("生成配对码", &e))?;
+                let endpoints = d
+                    .get("endpoints")
+                    .and_then(Value::as_array)
+                    .map(|arr| parse_endpoints(arr))
+                    .filter(|list| !list.is_empty())
+                    .unwrap_or(overview.endpoints);
+                let session_id = d
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                let expires_in = d
+                    .get("expires_in_seconds")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(300);
+                return Ok(PairingSessionInfo {
+                    code: d
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    uri: d
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    expires_at: d
+                        .get("expires_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    expires_in_seconds: expires_in,
+                    supports_wait: session_id.is_some(),
+                    session_id,
+                    endpoints,
+                });
             }
         }
 
-        // 回退走本机回环 POST /api/v1/auth/session
+        // 旧版 mgy 回退走本机回环 POST /api/v1/auth/session
         let base = format!("http://{}:{}", overview.listen_host, overview.listen_port);
         let token = read_admin_token(&data_dir);
         let agent = ureq::AgentBuilder::new()
@@ -738,11 +942,28 @@ impl GatewayManager {
                     .into_json::<Value>()
                     .map_err(|e| format!("解析配对响应失败: {e}"))?;
                 Ok(PairingSessionInfo {
-                    code: v.get("code").and_then(Value::as_str).unwrap_or("").to_string(),
-                    uri: v.get("uri").and_then(Value::as_str).unwrap_or("").to_string(),
-                    expires_at: v.get("expires_at").and_then(Value::as_str).unwrap_or("").to_string(),
-                    session_id: v.get("session_id").and_then(Value::as_str).map(String::from),
+                    code: v
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    uri: v
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    expires_at: v
+                        .get("expires_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    expires_in_seconds: 300,
+                    session_id: v
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .map(String::from),
                     endpoints: overview.endpoints,
+                    supports_wait: false,
                 })
             }
             Err(ureq::Error::Status(429, _)) => {
@@ -755,12 +976,225 @@ impl GatewayManager {
         }
     }
 
-    pub fn list_devices(&self) -> Result<Vec<PairedDeviceView>, String> {
+    /// 两步式配对第二步：后台阻塞等待 `mgy pair --wait-session <id> --timeout <sec> --json`
+    /// 可随时被 `cancel_pair_wait`、刷新二维码或退出程序秒级中止，不留孤儿进程。
+    pub fn wait_pairing_session(
+        &self,
+        session_id: &str,
+        timeout_sec: u32,
+    ) -> Result<PairWaitResult, String> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return Err("缺少配对会话 ID".to_string());
+        }
+        let Some(bin) = self.resolve_mgy_binary() else {
+            return Err("未找到官方 mgy 程序".to_string());
+        };
+        let clamped_timeout = timeout_sec.clamp(1, 300);
+        let data_dir = self.active_data_dir();
+
+        // 先停止旧的等待子进程
+        self.cancel_pair_wait();
+
+        let mut cmd = Command::new(&bin);
+        cmd.arg("pair")
+            .arg("--wait-session")
+            .arg(sid)
+            .arg("--timeout")
+            .arg(clamped_timeout.to_string())
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("--json")
+            .env("MULTIGRAVITY_DATA_DIR", &data_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("启动配对等待进程失败: {e}"))?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "无法读取配对等待输出流".to_string())?;
+
+        let my_gen = self.pair_wait_gen.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut guard = self.active_pair_wait.lock().unwrap();
+            *guard = Some(ActivePairWait { gen: my_gen, child });
+        }
+
+        // 不持锁阻塞读取直到子进程输出完毕或被 cancel_pair_wait 终止
+        let mut raw = String::new();
+        let _ = stdout.read_to_string(&mut raw);
+
+        // 回收子进程并判断是否被外部取消
+        let was_cancelled = {
+            let mut guard = self.active_pair_wait.lock().unwrap();
+            match guard.as_mut() {
+                Some(active) if active.gen == my_gen => {
+                    let mut owned = guard.take().unwrap();
+                    let _ = owned.child.wait();
+                    false
+                }
+                _ => true,
+            }
+        };
+
+        if raw.trim().is_empty() {
+            if was_cancelled {
+                return Ok(PairWaitResult {
+                    status: "cancelled".to_string(),
+                    device: None,
+                    message: String::new(),
+                });
+            }
+            return Ok(PairWaitResult {
+                status: "gateway_offline".to_string(),
+                device: None,
+                message: "等待扫码连接已断开".to_string(),
+            });
+        }
+
+        match parse_cli_json_envelope(&raw) {
+            Ok(data) => {
+                let device = data.get("device").map(|dev| PairedDeviceSummary {
+                    device_id: dev
+                        .get("device_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    device_name: dev
+                        .get("device_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("移动设备")
+                        .to_string(),
+                    platform: dev
+                        .get("platform")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_string(),
+                    paired_at: dev
+                        .get("paired_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    e2ee_ready: dev
+                        .get("e2ee_ready")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                });
+                let dev_name = device
+                    .as_ref()
+                    .map(|d| d.device_name.as_str())
+                    .unwrap_or("新设备");
+                Ok(PairWaitResult {
+                    status: "paired".to_string(),
+                    message: format!("配对成功：{dev_name} 已接入网关"),
+                    device,
+                })
+            }
+            Err(err) => {
+                if was_cancelled {
+                    return Ok(PairWaitResult {
+                        status: "cancelled".to_string(),
+                        device: None,
+                        message: String::new(),
+                    });
+                }
+                let expired = err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("expired"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let detail_status = err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+
+                if err.code == "timeout" {
+                    if expired {
+                        return Ok(PairWaitResult {
+                            status: "expired".to_string(),
+                            device: None,
+                            message: "当前配对码已过期，请点击重新生成".to_string(),
+                        });
+                    }
+                    return Ok(PairWaitResult {
+                        status: "timeout".to_string(),
+                        device: None,
+                        message: "等待扫码超时，配对码仍在有效期内".to_string(),
+                    });
+                }
+                if err.code == "gateway_offline" {
+                    return Ok(PairWaitResult {
+                        status: "gateway_offline".to_string(),
+                        device: None,
+                        message: "网关已停止，等待扫码结束".to_string(),
+                    });
+                }
+                if detail_status == "failed" {
+                    return Ok(PairWaitResult {
+                        status: "failed".to_string(),
+                        device: None,
+                        message: "手机已扫码但网关保存设备凭据失败，请重新生成二维码重试"
+                            .to_string(),
+                    });
+                }
+                Err(format_cli_error_message("等待扫码配对", &err))
+            }
+        }
+    }
+
+    /// 列出已配对设备（支持 devices.v1 在线与离线双模式，脱敏字段）
+    pub fn list_devices(&self) -> Result<DevicesListView, String> {
+        let data_dir = self.active_data_dir();
+
+        if let Some(bin) = self.resolve_mgy_binary() {
+            let (_, _, caps) = self.probe_binary_meta(&bin);
+            if has_cap(&caps, "devices.v1") {
+                let d = run_mgy_json(&bin, &["list"], Some(&data_dir))
+                    .map_err(|e| format_cli_error_message("获取设备列表", &e))?;
+                let source = d
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("offline")
+                    .to_string();
+                let devices = d
+                    .get("devices")
+                    .and_then(Value::as_array)
+                    .map(|arr| parse_paired_devices(arr))
+                    .unwrap_or_default();
+                let warnings = d
+                    .get("warnings")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return Ok(DevicesListView {
+                    source,
+                    devices,
+                    warnings,
+                });
+            }
+        }
+
+        // 旧版 mgy 兼容回退
         let overview = self.get_overview(false);
         if !overview.gateway_online {
             return Err("网关当前未运行，请先启动网关查看在线已配对设备。".to_string());
         }
-        let data_dir = self.active_data_dir();
         let base = format!("http://{}:{}", overview.listen_host, overview.listen_port);
         let token = read_admin_token(&data_dir);
         let agent = ureq::AgentBuilder::new()
@@ -775,56 +1209,35 @@ impl GatewayManager {
             .into_json::<Vec<Value>>()
             .map_err(|e| format!("解析设备列表失败: {e}"))?;
 
-        let devices = arr
-            .into_iter()
-            .map(|d| PairedDeviceView {
-                id: d
-                    .get("id")
-                    .or_else(|| d.get("device_id"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                name: d
-                    .get("name")
-                    .or_else(|| d.get("device_name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("未命名设备")
-                    .to_string(),
-                platform: d
-                    .get("platform")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-                    .to_string(),
-                created_at: d
-                    .get("created_at")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                last_seen_at: d
-                    .get("last_seen_at")
-                    .or_else(|| d.get("last_used_at"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                e2ee_ready: d
-                    .get("e2ee_ready")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            })
-            .collect();
-        Ok(devices)
+        Ok(DevicesListView {
+            source: "online".to_string(),
+            devices: parse_paired_devices(&arr),
+            warnings: Vec::new(),
+        })
     }
 
+    /// 吊销单台设备授权（支持 devices.v1 在线与离线安全持锁吊销）
     pub fn revoke_device(&self, device_id: &str) -> Result<(), String> {
         let clean = device_id.trim();
         if clean.is_empty() {
             return Err("设备 ID 不能为空".to_string());
         }
+        let data_dir = self.active_data_dir();
+
+        if let Some(bin) = self.resolve_mgy_binary() {
+            let (_, _, caps) = self.probe_binary_meta(&bin);
+            if has_cap(&caps, "devices.v1") {
+                run_mgy_json(&bin, &["clear", clean], Some(&data_dir))
+                    .map_err(|e| format_cli_error_message("吊销设备授权", &e))?;
+                return Ok(());
+            }
+        }
+
+        // 旧版 mgy 兼容回退
         let overview = self.get_overview(false);
         if !overview.gateway_online {
             return Err("网关未运行，无法执行在线吊销。".to_string());
         }
-        let data_dir = self.active_data_dir();
         let base = format!("http://{}:{}", overview.listen_host, overview.listen_port);
         let token = read_admin_token(&data_dir);
         let agent = ureq::AgentBuilder::new()
@@ -838,24 +1251,439 @@ impl GatewayManager {
         Ok(())
     }
 
+    /// 清空全部已配对设备授权（通过官方 `mgy clear --all --yes --json`）
+    pub fn revoke_all_devices(&self) -> Result<usize, String> {
+        let data_dir = self.active_data_dir();
+        let Some(bin) = self.resolve_mgy_binary() else {
+            return Err("未找到官方 mgy 程序。".to_string());
+        };
+        let (_, _, caps) = self.probe_binary_meta(&bin);
+        if !has_cap(&caps, "devices.v1") {
+            return Err("当前 mgy 版本不支持批量 JSON 吊销，请先升级 mgy。".to_string());
+        }
+        let d = run_mgy_json(&bin, &["clear", "--all", "--yes"], Some(&data_dir))
+            .map_err(|e| format_cli_error_message("清空全部设备授权", &e))?;
+        Ok(d.get("cleared_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize)
+    }
+
+    /// 检查官方 mgy 更新（update.v1 模式下走纯结构化 `mgy update --check --json`）
     pub fn check_mgy_update(&self) -> Result<UpdateCheckView, String> {
         let Some(bin) = self.resolve_mgy_binary() else {
-            return Err("未找到 mgy.exe，无法检查更新。".to_string());
+            return Err("未找到官方 mgy 程序，无法检查更新。".to_string());
         };
-        let (cur_ver, install_source, _) = self.probe_binary_meta(&bin);
+        let (cur_ver, fallback_source, caps) = self.probe_binary_meta(&bin);
         let data_dir = self.active_data_dir();
+
+        if has_cap(&caps, "update.v1") {
+            let d = run_mgy_json(&bin, &["update", "--check"], Some(&data_dir))
+                .map_err(|e| format_cli_error_message("检查更新", &e))?;
+            let current_version = d
+                .get("current_version")
+                .and_then(Value::as_str)
+                .unwrap_or(&cur_ver)
+                .to_string();
+            let latest_version = d
+                .get("latest_version")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let tag = d
+                .get("tag")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let release_tag = d
+                .get("release_tag")
+                .and_then(Value::as_str)
+                .unwrap_or(&tag)
+                .to_string();
+            let channel = d
+                .get("channel")
+                .and_then(Value::as_str)
+                .unwrap_or("stable")
+                .to_string();
+            let up_to_date = d
+                .get("up_to_date")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let install_source = d
+                .get("install_source")
+                .and_then(Value::as_str)
+                .unwrap_or(&fallback_source)
+                .to_string();
+            let upgrade_command = d
+                .get("upgrade_command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            let message = if up_to_date {
+                format!("当前已是最新版本 v{current_version}")
+            } else if install_source == "winget" || install_source == "homebrew" {
+                format!(
+                    "发现新版本 v{latest_version}（当前 v{current_version}）。当前由 {install_source} 管理，建议执行 `{upgrade_command}` 升级。"
+                )
+            } else {
+                format!("发现新版本 v{latest_version}（当前 v{current_version}），可直接点击下方按钮一键更新。")
+            };
+
+            return Ok(UpdateCheckView {
+                current_version,
+                latest_version,
+                tag,
+                release_tag,
+                channel,
+                up_to_date,
+                update_available: !up_to_date,
+                install_source,
+                upgrade_command,
+                release_url: "https://github.com/GHSaiMo/antigravity-mobile/releases/latest"
+                    .to_string(),
+                message,
+            });
+        }
+
+        // 旧版 mgy 兼容回退
         let out = run_hidden_command(&bin, &["update", "--check"], Some(&data_dir))
             .unwrap_or_else(|| "未能获取更新信息，请检查网络连接。".to_string());
-
-        let update_available = out.contains("发现新版本") || out.to_ascii_lowercase().contains("new version");
+        let update_available =
+            out.contains("发现新版本") || out.to_ascii_lowercase().contains("new version");
         Ok(UpdateCheckView {
             current_version: cur_ver,
             latest_version: String::new(),
+            tag: String::new(),
+            release_tag: String::new(),
+            channel: "stable".to_string(),
+            up_to_date: !update_available,
             update_available,
-            install_source,
-            release_url: "https://github.com/GHSaiMo/antigravity-mobile/releases/latest".to_string(),
+            install_source: fallback_source,
+            upgrade_command: "mgy update".to_string(),
+            release_url: "https://github.com/GHSaiMo/antigravity-mobile/releases/latest"
+                .to_string(),
             message: out.trim().to_string(),
         })
+    }
+
+    /// 通过官方 `mgy update --json` 执行静默更新，清晰反馈 package_managed / binary_locked / restart_required
+    pub fn apply_mgy_update(&self, app: &AppHandle) -> Result<UpdateApplyView, String> {
+        let Some(bin) = self.resolve_mgy_binary() else {
+            return Err("未找到官方 mgy 程序，无法执行更新。".to_string());
+        };
+        let (cur_ver, fallback_source, caps) = self.probe_binary_meta(&bin);
+        if !has_cap(&caps, "update.v1") {
+            return Err("当前 mgy 版本不支持 `--json` 一键更新，请先手动升级一次 mgy。".to_string());
+        }
+        let data_dir = self.active_data_dir();
+
+        match run_mgy_json(&bin, &["update"], Some(&data_dir)) {
+            Ok(d) => {
+                let updated = d.get("updated").and_then(Value::as_bool).unwrap_or(false);
+                let up_to_date = d
+                    .get("up_to_date")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let current_version = d
+                    .get("current_version")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&cur_ver)
+                    .to_string();
+                let latest_version = d
+                    .get("latest_version")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let checksum_verified = d
+                    .get("checksum_verified")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let install_source = d
+                    .get("install_source")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&fallback_source)
+                    .to_string();
+                let upgrade_command = d
+                    .get("upgrade_command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let gateway_running = d
+                    .get("gateway_running")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let running_version = d
+                    .get("running_version")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let service_installed = d
+                    .get("service_installed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let restart_required = d
+                    .get("restart_required")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(updated && gateway_running);
+
+                let message = if updated {
+                    if restart_required {
+                        format!(
+                            "已将 mgy 更新至 v{latest_version}（SHA-256 校验{}），重启网关后即可生效。",
+                            if checksum_verified { "通过" } else { "已完成" }
+                        )
+                    } else {
+                        format!("已将 mgy 更新至 v{latest_version}。")
+                    }
+                } else {
+                    format!("当前已是最新版本 v{current_version}，无需更新。")
+                };
+
+                if updated {
+                    self.push_log(
+                        Some(app),
+                        "desktop",
+                        &format!("mgy 已更新: v{current_version} -> v{latest_version}"),
+                    );
+                }
+
+                Ok(UpdateApplyView {
+                    updated,
+                    up_to_date,
+                    current_version,
+                    latest_version,
+                    checksum_verified,
+                    install_source,
+                    upgrade_command,
+                    gateway_running,
+                    running_version,
+                    service_installed,
+                    restart_required,
+                    error_code: None,
+                    message,
+                })
+            }
+            Err(err) => {
+                let install_source = err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("install_source"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(&fallback_source)
+                    .to_string();
+                let upgrade_command = err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("upgrade_command"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let message = format_cli_error_message("更新 mgy", &err);
+                Ok(UpdateApplyView {
+                    updated: false,
+                    up_to_date: false,
+                    current_version: cur_ver,
+                    latest_version: String::new(),
+                    checksum_verified: false,
+                    install_source,
+                    upgrade_command,
+                    gateway_running: false,
+                    running_version: String::new(),
+                    service_installed: false,
+                    restart_required: false,
+                    error_code: Some(err.code),
+                    message,
+                })
+            }
+        }
+    }
+}
+
+fn has_cap(caps: &[String], target: &str) -> bool {
+    caps.iter().any(|c| c == target)
+}
+
+fn parse_endpoints(arr: &[Value]) -> Vec<EndpointInfo> {
+    arr.iter()
+        .filter_map(|item| {
+            Some(EndpointInfo {
+                endpoint_type: item.get("type")?.as_str()?.to_string(),
+                url: item.get("url")?.as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn parse_paired_devices(arr: &[Value]) -> Vec<PairedDeviceView> {
+    arr.iter()
+        .map(|d| PairedDeviceView {
+            id: d
+                .get("device_id")
+                .or_else(|| d.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            name: d
+                .get("device_name")
+                .or_else(|| d.get("name"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("未命名设备")
+                .to_string(),
+            platform: d
+                .get("platform")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+            created_at: d
+                .get("created_at")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            last_seen_at: d
+                .get("last_seen_at")
+                .or_else(|| d.get("last_used_at"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            last_seen_ip: d
+                .get("last_seen_ip")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            e2ee_ready: d
+                .get("e2ee_ready")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+        .collect()
+}
+
+/// 调用官方 `mgy <args...> [--data-dir <dir>] --json` 并按 v1 信封解析结果
+fn run_mgy_json(
+    bin: &Path,
+    args: &[&str],
+    data_dir: Option<&Path>,
+) -> Result<Value, CliJsonError> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    if let Some(dir) = data_dir {
+        cmd.arg("--data-dir")
+            .arg(dir)
+            .env("MULTIGRAVITY_DATA_DIR", dir);
+    }
+    cmd.arg("--json").stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = cmd.output().map_err(|e| CliJsonError {
+        code: "internal_error".to_string(),
+        message: format!("无法启动 mgy 进程: {e}"),
+        retry_after_seconds: None,
+        details: None,
+    })?;
+
+    let raw = String::from_utf8_lossy(&output.stdout).to_string();
+    if raw.trim().is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(CliJsonError {
+            code: "internal_error".to_string(),
+            message: if stderr.is_empty() {
+                "mgy 未返回有效的 JSON 输出".to_string()
+            } else {
+                stderr
+            },
+            retry_after_seconds: None,
+            details: None,
+        });
+    }
+    parse_cli_json_envelope(&raw)
+}
+
+fn parse_cli_json_envelope(raw: &str) -> Result<Value, CliJsonError> {
+    let line = raw
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let v: Value = serde_json::from_str(line).map_err(|e| CliJsonError {
+        code: "internal_error".to_string(),
+        message: format!("解析 mgy JSON 输出失败: {e}"),
+        retry_after_seconds: None,
+        details: None,
+    })?;
+
+    if v.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok(v.get("data").cloned().unwrap_or(Value::Null));
+    }
+
+    let err_obj = v.get("error");
+    let code = err_obj
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or("internal_error")
+        .to_string();
+    let message = err_obj
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("操作失败")
+        .to_string();
+    let retry_after_seconds = err_obj
+        .and_then(|e| e.get("retry_after_seconds"))
+        .and_then(Value::as_u64);
+    let details = err_obj.and_then(|e| e.get("details")).cloned();
+
+    Err(CliJsonError {
+        code,
+        message,
+        retry_after_seconds,
+        details,
+    })
+}
+
+fn format_cli_error_message(action: &str, err: &CliJsonError) -> String {
+    match err.code.as_str() {
+        "gateway_offline" => format!("{action}失败：本地网关当前未运行，请先启动网关。"),
+        "unauthorized" => {
+            format!("{action}失败：管理员令牌校验未通过，请检查数据目录中的 admin_token。")
+        }
+        "not_found" => format!("{action}失败：目标设备或配对会话不存在（可能已被移除或过期）。"),
+        "rate_limited" => {
+            let sec = err.retry_after_seconds.unwrap_or(60);
+            format!("{action}过于频繁，请等待 {sec} 秒后重试。")
+        }
+        "package_managed" => {
+            let src = err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("install_source"))
+                .and_then(Value::as_str)
+                .unwrap_or("包管理器");
+            let cmd = err
+                .details
+                .as_ref()
+                .and_then(|d| d.get("upgrade_command"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if cmd.is_empty() {
+                format!("当前 mgy 由 {src} 管理，请使用对应包管理器升级。")
+            } else {
+                format!("当前 mgy 由 {src} 管理，请在终端执行 `{cmd}` 完成升级。")
+            }
+        }
+        "binary_locked" => {
+            "目标 mgy.exe 正在被运行中的旧进程占用，请先点击「停止」关闭网关后再更新。".to_string()
+        }
+        "elevation_required" => {
+            format!("{action}需要管理员权限（当前目标由系统高权限服务或受保护目录托管）。")
+        }
+        "conflict" => format!("{action}受阻（冲突）：{}", err.message),
+        "timeout" => format!("{action}超时，请稍后重试。"),
+        "network_error" => format!("{action}失败：网络或代理连接异常，请检查网络设置后重试。"),
+        _ => format!("{action}失败：{}", err.message),
     }
 }
 
@@ -953,7 +1781,9 @@ fn apply_cli_status_json(overview: &mut GatewayOverview, d: &Value) {
             overview.listen_port = p as u16;
         }
         if let Some(u) = listen.get("probe_url").and_then(Value::as_str) {
-            overview.workbench_url = format!("{}/", u.trim_end_matches('/'));
+            if !u.trim().is_empty() {
+                overview.workbench_url = format!("{}/", u.trim_end_matches('/'));
+            }
         }
     }
     if let Some(up) = d.get("upstream") {
@@ -974,20 +1804,28 @@ fn apply_cli_status_json(overview: &mut GatewayOverview, d: &Value) {
             .unwrap_or("")
             .to_string();
     }
-    if let Some(svc) = d.get("service") {
-        overview.service_installed = svc.get("installed").and_then(Value::as_bool).unwrap_or(false);
-        overview.service_running = svc.get("running").and_then(Value::as_bool).unwrap_or(false);
+    if let Some(svc) = d.get("service").filter(|v| !v.is_null()) {
+        overview.service_installed = svc
+            .get("installed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        overview.service_running = svc
+            .get("running")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        overview.service_backend = svc
+            .get("backend")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        overview.service_name = svc
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
     }
     if let Some(arr) = d.get("endpoints").and_then(Value::as_array) {
-        overview.endpoints = arr
-            .iter()
-            .filter_map(|item| {
-                Some(EndpointInfo {
-                    endpoint_type: item.get("type")?.as_str()?.to_string(),
-                    url: item.get("url")?.as_str()?.to_string(),
-                })
-            })
-            .collect();
+        overview.endpoints = parse_endpoints(arr);
     }
     overview.paired_device_count = d
         .get("paired_device_count")
@@ -1062,7 +1900,15 @@ fn detect_install_source_from_path(path: &Path) -> String {
 pub fn discover_mgy_binary() -> Option<PathBuf> {
     let bin_name = if cfg!(windows) { "mgy.exe" } else { "mgy" };
 
-    // 1. 优先检查应用同目录便携 mgy
+    // 1. 环境变量显式指定
+    if let Ok(env_bin) = std::env::var("MULTIGRAVITY_MGY_PATH") {
+        let pb = PathBuf::from(env_bin.trim());
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+
+    // 2. 应用同目录便携 mgy
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let local = dir.join(bin_name);
@@ -1072,7 +1918,7 @@ pub fn discover_mgy_binary() -> Option<PathBuf> {
         }
     }
 
-    // 2. 检查 PATH 环境变量
+    // 3. 系统 PATH
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(bin_name);
@@ -1082,7 +1928,7 @@ pub fn discover_mgy_binary() -> Option<PathBuf> {
         }
     }
 
-    // 3. 常见安装路径兜底
+    // 4. 跨平台通用默认安装路径
     let mut fallbacks: Vec<PathBuf> = Vec::new();
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         let h = PathBuf::from(home);
@@ -1098,7 +1944,11 @@ pub fn discover_mgy_binary() -> Option<PathBuf> {
                     .join(bin_name),
             );
         }
-        fallbacks.push(PathBuf::from(r"E:\Tools\Multigravity\mgy.exe"));
+    }
+    #[cfg(not(windows))]
+    {
+        fallbacks.push(PathBuf::from("/opt/homebrew/bin").join(bin_name));
+        fallbacks.push(PathBuf::from("/usr/local/bin").join(bin_name));
     }
     fallbacks.into_iter().find(|p| p.is_file())
 }
@@ -1107,7 +1957,7 @@ fn app_prefs_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let portable = dir.join("multigravity-desktop.json");
-            // 开发期 target/debug 不放便携文件，正式发布目录存在可写权限时优先便携存储
+            // 开发期 target/debug 或 target/release 下统一读写数据目录，独立发布目录优先便携存储
             if !dir.to_string_lossy().contains("target") {
                 return portable;
             }
@@ -1209,4 +2059,36 @@ pub fn set_windows_autostart(enabled: bool) -> Result<bool, String> {
 #[cfg(not(windows))]
 pub fn set_windows_autostart(_enabled: bool) -> Result<bool, String> {
     Err("当前平台暂未接入系统登录项管理".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_v1_ok_and_error_envelopes() {
+        let ok_raw = r#"{"schema_version":1,"command":"version","ok":true,"data":{"version":"1.3.4","capabilities":["envelope.v1"]}}"#;
+        let data = parse_cli_json_envelope(ok_raw).expect("ok envelope");
+        assert_eq!(data.get("version").and_then(Value::as_str), Some("1.3.4"));
+
+        let rl_raw = r#"{"schema_version":1,"command":"pair","ok":false,"error":{"code":"rate_limited","message":"too many","retry_after_seconds":45}}"#;
+        let err = parse_cli_json_envelope(rl_raw).expect_err("rate_limited");
+        assert_eq!(err.code, "rate_limited");
+        assert_eq!(err.retry_after_seconds, Some(45));
+        assert!(format_cli_error_message("生成配对码", &err).contains("45 秒"));
+
+        let pm_raw = r#"{"schema_version":1,"command":"update","ok":false,"error":{"code":"package_managed","message":"winget","retry_after_seconds":null,"details":{"install_source":"winget","upgrade_command":"winget upgrade GHSaiMo.Multigravity"}}}"#;
+        let pm_err = parse_cli_json_envelope(pm_raw).expect_err("package_managed");
+        let msg = format_cli_error_message("更新 mgy", &pm_err);
+        assert!(msg.contains("winget upgrade GHSaiMo.Multigravity"));
+    }
+
+    #[test]
+    fn redacts_sensitive_log_markers() {
+        let line = "GET /api/v1/auth?code=secret123&pk=pub456 Authorization: Bearer tok_xyz";
+        let sanitized = sanitize_log_line(line);
+        assert!(!sanitized.contains("secret123"));
+        assert!(!sanitized.contains("pub456"));
+        assert!(!sanitized.contains("tok_xyz"));
+    }
 }

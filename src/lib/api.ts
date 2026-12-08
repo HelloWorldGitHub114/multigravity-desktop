@@ -3,12 +3,15 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   AppPreferences,
+  DevicesListView,
   EnvSettings,
   EnvSettingsPatch,
   GatewayOverview,
   LogEntry,
-  PairedDeviceView,
   PairingSessionInfo,
+  PairWaitResult,
+  ServiceUninstallView,
+  UpdateApplyView,
   UpdateCheckView,
 } from "./types";
 
@@ -20,11 +23,17 @@ export const desktopApi = {
   restartGateway: () => invoke<GatewayOverview>("restart_gateway"),
   takeoverExternalGateway: () =>
     invoke<GatewayOverview>("takeover_external_gateway"),
+  uninstallOsService: () =>
+    invoke<ServiceUninstallView>("uninstall_os_service"),
   createPairingSession: () =>
     invoke<PairingSessionInfo>("create_pairing_session"),
-  listDevices: () => invoke<PairedDeviceView[]>("list_devices"),
+  waitPairingSession: (sessionId: string, timeoutSec: number) =>
+    invoke<PairWaitResult>("wait_pairing_session", { sessionId, timeoutSec }),
+  cancelPairWait: () => invoke<void>("cancel_pair_wait"),
+  listDevices: () => invoke<DevicesListView>("list_devices"),
   revokeDevice: (deviceId: string) =>
     invoke<void>("revoke_device", { deviceId }),
+  revokeAllDevices: () => invoke<number>("revoke_all_devices"),
   getLogs: () => invoke<LogEntry[]>("get_logs"),
   clearLogs: () => invoke<void>("clear_logs"),
   exportLogs: () => invoke<string>("export_logs"),
@@ -38,6 +47,7 @@ export const desktopApi = {
   setAutostartEnabled: (enabled: boolean) =>
     invoke<boolean>("set_autostart_enabled", { enabled }),
   checkMgyUpdate: () => invoke<UpdateCheckView>("check_mgy_update"),
+  applyMgyUpdate: () => invoke<UpdateApplyView>("apply_mgy_update"),
   openExternalUrl: (url: string) => openUrl(url),
   onLog: (cb: (entry: LogEntry) => void): Promise<UnlistenFn> =>
     listen<LogEntry>("mgy-log", (ev) => cb(ev.payload)),

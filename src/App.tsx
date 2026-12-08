@@ -109,6 +109,20 @@ export function App() {
     }
   };
 
+  const handleUninstallService = async () => {
+    setBusy(true);
+    setActionError(null);
+    try {
+      await desktopApi.uninstallOsService();
+      await refreshOverview(true);
+    } catch (e) {
+      setActionError(String(e));
+      await refreshOverview(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleClearLogs = async () => {
     await desktopApi.clearLogs();
     setLogs([]);
@@ -265,6 +279,7 @@ export function App() {
               busy={busy}
               onRefresh={() => void refreshOverview(true)}
               onTakeover={() => void runAction(desktopApi.takeoverExternalGateway)}
+              onUninstallService={() => void handleUninstallService()}
               onGoToSettings={() => setTab("settings")}
             />
           )}
@@ -272,6 +287,7 @@ export function App() {
             <PairPage
               overview={overview}
               onStartGateway={() => void runAction(desktopApi.startGateway)}
+              onPaired={() => void refreshOverview(false)}
             />
           )}
           {tab === "devices" && (
@@ -287,6 +303,7 @@ export function App() {
               overview={overview}
               onSaved={() => void refreshOverview(false)}
               onRestart={() => void runAction(desktopApi.restartGateway)}
+              onStopGateway={() => void runAction(desktopApi.stopGateway)}
             />
           )}
         </div>

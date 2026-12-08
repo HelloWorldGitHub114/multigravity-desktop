@@ -11,31 +11,41 @@ interface Props {
 
 export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
   const [devices, setDevices] = useState<PairedDeviceView[]>([]);
+  const [listSource, setListSource] = useState<"online" | "offline" | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [clearingAll, setClearingAll] = useState(false);
+
+  const supportsDevicesV1 = Boolean(
+    overview?.mgy_found && overview?.capabilities.includes("devices.v1"),
+  );
+  const canLoad = Boolean(overview?.gateway_online || supportsDevicesV1);
 
   const load = useCallback(async () => {
-    if (!overview?.gateway_online) {
+    if (!canLoad) {
       setDevices([]);
+      setListSource(null);
       return;
     }
     setLoading(true);
     setError(null);
     try {
-      const list = await desktopApi.listDevices();
-      setDevices(list);
+      const res = await desktopApi.listDevices();
+      setDevices(res.devices);
+      setListSource(res.source);
     } catch (e) {
       setError(String(e));
     } finally {
       setLoading(false);
     }
-  }, [overview?.gateway_online]);
+  }, [canLoad]);
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, overview?.gateway_online]);
 
   const handleRevoke = async (id: string) => {
     setRevokingId(id);
@@ -52,6 +62,22 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
     }
   };
 
+  const handleClearAll = async () => {
+    setClearingAll(true);
+    setError(null);
+    try {
+      await desktopApi.revokeAllDevices();
+      setConfirmClearAll(false);
+      setConfirmId(null);
+      await load();
+      onDevicesChanged();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setClearingAll(false);
+    }
+  };
+
   const formatTime = (iso: string) => {
     if (!iso) return "—";
     const ms = Date.parse(iso);
@@ -59,7 +85,7 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
     return new Date(ms).toLocaleString("zh-CN", { hour12: false });
   };
 
-  if (!overview?.gateway_online) {
+  if (!canLoad) {
     return (
       <div className="panel">
         <div className="empty-state">
@@ -85,11 +111,55 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
       )}
 
       <div className="section-header">
-        <h2 className="section-title tabular">已授权设备（{devices.length}）</h2>
-        <button className="btn btn-sm" disabled={loading} onClick={() => void load()}>
-          <RefreshCw size={13} />
-          刷新列表
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <h2 className="section-title tabular">已授权设备（{devices.length}）</h2>
+          {listSource === "online" && (
+            <span className="pill pill-ok" style={{ textTransform: "none" }}>
+              在线同步
+            </span>
+          )}
+          {listSource === "offline" && (
+            <span className="pill pill-warn" style={{ textTransform: "none" }}>
+              离线读取
+            </span>
+          )}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          {devices.length > 0 && supportsDevicesV1 && (
+            confirmClearAll ? (
+              <>
+                <button
+                  className="btn btn-sm btn-danger"
+                  disabled={clearingAll}
+                  onClick={() => void handleClearAll()}
+                >
+                  {clearingAll ? "正在清空..." : "确认清空全部"}
+                </button>
+                <button
+                  className="btn btn-sm btn-ghost"
+                  disabled={clearingAll}
+                  onClick={() => setConfirmClearAll(false)}
+                >
+                  取消
+                </button>
+              </>
+            ) : (
+              <button
+                className="btn btn-sm btn-ghost"
+                style={{ color: "var(--danger)" }}
+                disabled={loading}
+                onClick={() => setConfirmClearAll(true)}
+              >
+                <Trash2 size={13} />
+                清空全部
+              </button>
+            )
+          )}
+          <button className="btn btn-sm" disabled={loading} onClick={() => void load()}>
+            <RefreshCw size={13} />
+            刷新列表
+          </button>
+        </div>
       </div>
 
       <div className="panel">
@@ -141,7 +211,12 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
                     )}
                   </td>
                   <td className="tabular" style={{ color: "var(--text-secondary)" }}>
-                    {formatTime(dev.last_seen_at || dev.created_at)}
+                    <div>{formatTime(dev.last_seen_at || dev.created_at)}</div>
+                    {dev.last_seen_ip && (
+                      <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {dev.last_seen_ip}
+                      </div>
+                    )}
                   </td>
                   <td style={{ textAlign: "right" }}>
                     {confirmId === dev.id ? (

@@ -536,6 +536,11 @@ select:focus-visible {
   color: var(--ok);
 }
 
+.pill-warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
 .pill-muted {
   background: var(--bg-hover);
   color: var(--text-secondary);
