@@ -31,6 +31,10 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_Registry",
 ] }
 
+[features]
+# 发布构建启用后将 ../dist 静态资源嵌入可执行文件，不再尝试连接开发服务器 devUrl
+custom-protocol = ["tauri/custom-protocol"]
+
 [profile.release]
 panic = "abort"
 codegen-units = 1
