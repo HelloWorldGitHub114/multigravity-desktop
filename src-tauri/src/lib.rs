@@ -6,10 +6,11 @@ use mgy::{
     get_windows_autostart, set_windows_autostart, AppPreferences, GatewayManager, GatewayOverview,
     LogEntry, PairedDeviceView, PairingSessionInfo, UpdateCheckView,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 
 struct AppState {
@@ -118,9 +119,26 @@ fn check_mgy_update(state: State<'_, AppState>) -> Result<UpdateCheckView, Strin
     state.manager.check_mgy_update()
 }
 
-fn show_main_window(app: &AppHandle) {
+/// 显示已有主窗口，或按需重新创建（关闭窗口时直接销毁 WebView 释放内存，平时仅保留轻量托盘）
+fn ensure_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return;
+    }
+
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Multigravity Desktop")
+        .inner_size(980.0, 680.0)
+        .min_inner_size(820.0, 540.0)
+        .resizable(true)
+        .center();
+
+    if let Ok(win) = builder.build() {
+        if let Some(icon) = app.default_window_icon() {
+            let _ = win.set_icon(icon.clone());
+        }
         let _ = win.show();
         let _ = win.set_focus();
     }
@@ -131,9 +149,12 @@ pub fn run() {
     let manager = Arc::new(GatewayManager::new());
     let tray_mgr = Arc::clone(&manager);
     let startup_mgr = Arc::clone(&manager);
+    let allow_exit = Arc::new(AtomicBool::new(false));
+    let tray_allow_exit = Arc::clone(&allow_exit);
+    let run_allow_exit = Arc::clone(&allow_exit);
     let minimized_launch = std::env::args().any(|a| a == "--minimized");
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(AppState { manager })
         .setup(move |app| {
@@ -172,13 +193,13 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        show_main_window(tray.app_handle());
+                        ensure_main_window(tray.app_handle());
                     }
                 })
                 .on_menu_event(move |app, event| {
                     let mgr = Arc::clone(&tray_mgr);
                     match event.id.as_ref() {
-                        "open" => show_main_window(app),
+                        "open" => ensure_main_window(app),
                         "workbench" => {
                             let url = mgr.get_overview(false).workbench_url;
                             let _ = app.opener().open_url(url, None::<&str>);
@@ -202,6 +223,7 @@ pub fn run() {
                             });
                         }
                         "quit" => {
+                            tray_allow_exit.store(true, Ordering::SeqCst);
                             let _ = mgr.stop_managed(Some(app));
                             app.exit(0);
                         }
@@ -214,11 +236,9 @@ pub fn run() {
             }
             tray_builder.build(app)?;
 
-            // 开机静默启动模式直接隐藏进托盘
-            if minimized_launch {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.hide();
-                }
+            // 非静默启动时按需创建主窗口；开机 --minimized 启动则全程不拉起 WebView2
+            if !minimized_launch {
+                ensure_main_window(app.handle());
             }
 
             // 如开启“随桌面端自动启动网关”，后台尝试拉起受管 mgy
@@ -230,13 +250,6 @@ pub fn run() {
             }
 
             Ok(())
-        })
-        .on_window_event(|window, event| {
-            // 点右上角关闭默认最小化进系统托盘，避免误关断网
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
-            }
         })
         .invoke_handler(tauri::generate_handler![
             get_overview,
@@ -258,6 +271,15 @@ pub fn run() {
             set_autostart_enabled,
             check_mgy_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Multigravity Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building Multigravity Desktop");
+
+    app.run(move |_app_handle, event| {
+        // 最后一个窗口被关闭销毁时，仅当显式通过托盘点击退出才结束进程，否则保持后台托盘常驻
+        if let RunEvent::ExitRequested { api, code, .. } = event {
+            if code.is_none() && !run_allow_exit.load(Ordering::SeqCst) {
+                api.prevent_exit();
+            }
+        }
+    });
 }
