@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   Check,
+  ChevronRight,
   Copy,
   ExternalLink,
   FolderOpen,
@@ -44,6 +45,17 @@ function formatEndpointTypeLabel(epType: string): string {
       return "本机";
     default:
       return epType;
+  }
+}
+
+function endpointPillClass(epType: string): string {
+  switch (epType.toLowerCase()) {
+    case "relay":
+      return "pill-ok";
+    case "lan":
+      return "pill-indigo";
+    default:
+      return "pill-muted";
   }
 }
 
@@ -188,7 +200,7 @@ export function OverviewPage({
                 className={`dot ${
                   overview.gateway_online
                     ? overview.ownership === "running_managed"
-                      ? "dot-ok"
+                      ? "dot-ok dot-live"
                       : "dot-warn"
                     : "dot-off"
                 }`}
@@ -213,7 +225,7 @@ export function OverviewPage({
               <span
                 className={`dot ${
                   overview.upstream_state === "connected"
-                    ? "dot-ok"
+                    ? "dot-ok dot-live"
                     : overview.gateway_online
                       ? "dot-warn"
                       : "dot-off"
@@ -258,9 +270,12 @@ export function OverviewPage({
           >
             <div className="status-label">已配对设备</div>
             <div className="status-value tabular">
-              {overview.paired_device_count !== null
-                ? `${overview.paired_device_count} 台`
-                : "—"}
+              <span>
+                {overview.paired_device_count !== null
+                  ? `${overview.paired_device_count} 台`
+                  : "—"}
+              </span>
+              <ChevronRight size={14} className="status-arrow" />
             </div>
             <div className="status-sub">管理授权设备</div>
           </button>
@@ -274,7 +289,7 @@ export function OverviewPage({
         <div className="panel">
           <div className="kv-row">
             <div className="kv-left">
-              <span className="pill pill-muted" style={{ flexShrink: 0 }}>本机</span>
+              <span className="pill pill-accent" style={{ flexShrink: 0 }}>本机</span>
               <span className="kv-val mono" title={overview.workbench_url}>{overview.workbench_url}</span>
             </div>
             <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
@@ -299,7 +314,7 @@ export function OverviewPage({
           {overview.endpoints.map((ep) => (
             <div className="kv-row" key={`${ep.type}-${ep.url}`}>
               <div className="kv-left">
-                <span className="pill pill-muted" style={{ flexShrink: 0 }}>
+                <span className={`pill ${endpointPillClass(ep.type)}`} style={{ flexShrink: 0 }}>
                   {formatEndpointTypeLabel(ep.type)}
                 </span>
                 <span className="kv-val mono" title={ep.url}>{ep.url}</span>
