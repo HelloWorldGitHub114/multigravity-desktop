@@ -1,61 +1,74 @@
 :root {
   color-scheme: light;
-  /* 温润瓷白底 + 柔和中性侧栏 + 纯白立体浮层，拉开清晰层级 */
-  --bg-canvas: #f3f5f9;
+  /* 明亮通透的日光工作室配色：纯净纯白主画布 + 轻盈暖象牙侧栏，彻底告别灰蒙蒙 */
+  --bg-canvas: #ffffff;
   --bg-card: #ffffff;
-  --bg-sidebar: #eaeef5;
-  --bg-subtle: #f6f8fb;
-  --bg-hover: rgba(15, 23, 42, 0.045);
+  --bg-card-soft: #fafaf9;
+  --bg-sidebar: #f7f7f5;
+  --bg-subtle: #f5f5f4;
+  --bg-hover: rgba(24, 24, 27, 0.045);
   --bg-active: #ffffff;
 
-  --border: rgba(15, 23, 42, 0.075);
-  --border-strong: rgba(15, 23, 42, 0.13);
-  --border-sidebar: rgba(15, 23, 42, 0.08);
+  --border: rgba(24, 24, 27, 0.08);
+  --border-strong: rgba(24, 24, 27, 0.14);
+  --border-sidebar: rgba(24, 24, 27, 0.075);
 
-  --text-primary: #0f172a;
-  --text-secondary: #475569;
-  --text-muted: #64748b;
+  /* 高对比墨黑字色，清晰锐利不发灰 */
+  --text-primary: #111113;
+  --text-secondary: #52525b;
+  --text-muted: #71717a;
 
-  /* 现代平实钴蓝主色（无复古高光渐变），与彩虹 M 徽标呼应 */
-  --accent: #2563eb;
-  --accent-hover: #1d4ed8;
-  --accent-active: #1e40af;
-  --accent-tint: rgba(37, 99, 235, 0.1);
-  --accent-text: #1d4ed8;
+  /* 从官方彩虹 M 图标提取的四组清透语义色 */
+  --accent: #0ea5e9;
+  --accent-hover: #0284c7;
+  --accent-tint: #e0f2fe;
+  --accent-text: #0369a1;
 
-  --indigo-tint: rgba(99, 102, 241, 0.11);
+  --indigo-tint: #e0e7ff;
   --indigo-text: #4338ca;
+
+  --rose-tint: #ffe4e6;
+  --rose-text: #e11d48;
 
   --ok: #10b981;
   --ok-text: #047857;
-  --ok-bg: rgba(16, 185, 129, 0.11);
-  --ok-wash: rgba(16, 185, 129, 0.065);
+  --ok-bg: #d1fae5;
+  --ok-bg-soft: #ecfdf5;
+  --ok-border: rgba(16, 185, 129, 0.28);
   --ok-glow: rgba(16, 185, 129, 0.42);
 
-  --warn: #d97706;
+  --warn: #f59e0b;
   --warn-text: #b45309;
-  --warn-bg: rgba(245, 158, 11, 0.11);
-  --warn-border: rgba(217, 119, 6, 0.24);
+  --warn-bg: #fef3c7;
+  --warn-bg-soft: #fffbeb;
+  --warn-border: rgba(245, 158, 11, 0.3);
 
-  --danger: #dc2626;
-  --danger-hover: #b91c1c;
-  --danger-bg: rgba(239, 68, 68, 0.085);
-  --danger-border: rgba(220, 38, 38, 0.22);
+  --danger: #e11d48;
+  --danger-hover: #be123c;
+  --danger-bg: #fff1f2;
+  --danger-border: rgba(225, 29, 72, 0.22);
 
-  /* 单层清晰浮雕投影，拒绝灰线死板边框 */
-  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.045), 0 6px 18px -6px rgba(15, 23, 42, 0.07);
-  --shadow-card-hover: 0 2px 6px rgba(15, 23, 42, 0.06), 0 10px 24px -8px rgba(37, 99, 235, 0.12);
-  --shadow-nav-pill: 0 1px 3px rgba(15, 23, 42, 0.07), 0 2px 6px -1px rgba(15, 23, 42, 0.05);
-  --shadow-btn: 0 1px 2px rgba(15, 23, 42, 0.05);
-  --shadow-primary: 0 1px 2px rgba(37, 99, 235, 0.28), 0 4px 12px -2px rgba(37, 99, 235, 0.26);
-  --shadow-primary-hover: 0 2px 4px rgba(37, 99, 235, 0.3), 0 6px 16px -2px rgba(37, 99, 235, 0.34);
+  /* 现代主按钮：缎面炭墨 + 翠绿点睛，克制高级无廉价蓝光 */
+  --cta-bg: #18181b;
+  --cta-hover: #27272a;
+  --cta-active: #09090b;
+  --cta-text: #ffffff;
+  --cta-spark: #34d399;
+  --cta-spark-hover: #4ade80;
 
-  --log-bg: #111622;
-  --log-text: #e2e8f0;
-  --log-muted: #7c8aa5;
-  --focus-ring: rgba(37, 99, 235, 0.34);
-  --scrollbar-thumb: rgba(15, 23, 42, 0.16);
-  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
+  /* 轻盈清澈的微浮雕投影 */
+  --shadow-card: 0 1px 2px rgba(24, 24, 27, 0.03), 0 4px 12px -4px rgba(24, 24, 27, 0.045);
+  --shadow-card-hover: 0 2px 6px rgba(24, 24, 27, 0.05), 0 10px 22px -8px rgba(24, 24, 27, 0.09);
+  --shadow-nav-pill: 0 1px 2px rgba(24, 24, 27, 0.06), 0 2px 6px -2px rgba(24, 24, 27, 0.05);
+  --shadow-btn: 0 1px 2px rgba(24, 24, 27, 0.04);
+  --shadow-cta: 0 1px 2px rgba(24, 24, 27, 0.16), 0 4px 10px -4px rgba(24, 24, 27, 0.22);
+
+  --log-bg: #111114;
+  --log-text: #e4e4e7;
+  --log-muted: #71717a;
+  --focus-ring: rgba(14, 165, 233, 0.35);
+  --scrollbar-thumb: rgba(24, 24, 27, 0.14);
+  --scrollbar-thumb-hover: rgba(24, 24, 27, 0.26);
 
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-glide: cubic-bezier(0.22, 1, 0.36, 1);
@@ -66,59 +79,72 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg-canvas: #0c1017;
-  --bg-card: #141a25;
-  --bg-sidebar: #10151f;
-  --bg-subtle: #192130;
-  --bg-hover: rgba(255, 255, 255, 0.055);
-  --bg-active: #1c2435;
+  /* 纯粹炭黑深色模式（无发闷藏青底），让彩虹 M 与状态色像宝石般通透 */
+  --bg-canvas: #0e0e11;
+  --bg-card: #16161b;
+  --bg-card-soft: #141418;
+  --bg-sidebar: #131317;
+  --bg-subtle: #1d1d23;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --bg-active: #202027;
 
-  --border: rgba(255, 255, 255, 0.075);
-  --border-strong: rgba(255, 255, 255, 0.13);
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
   --border-sidebar: rgba(255, 255, 255, 0.07);
 
-  --text-primary: #f1f5f9;
-  --text-secondary: #a7b4c8;
-  --text-muted: #76849c;
+  --text-primary: #fafafa;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
 
-  --accent: #3b82f6;
-  --accent-hover: #2563eb;
-  --accent-active: #1d4ed8;
-  --accent-tint: rgba(59, 130, 246, 0.16);
-  --accent-text: #93c5fd;
+  --accent: #38bdf8;
+  --accent-hover: #7dd3fc;
+  --accent-tint: rgba(56, 189, 248, 0.16);
+  --accent-text: #7dd3fc;
 
-  --indigo-tint: rgba(129, 140, 248, 0.16);
+  --indigo-tint: rgba(129, 140, 248, 0.18);
   --indigo-text: #a5b4fc;
+
+  --rose-tint: rgba(251, 113, 133, 0.16);
+  --rose-text: #fda4af;
 
   --ok: #34d399;
   --ok-text: #34d399;
-  --ok-bg: rgba(16, 185, 129, 0.15);
-  --ok-wash: rgba(16, 185, 129, 0.08);
+  --ok-bg: rgba(16, 185, 129, 0.16);
+  --ok-bg-soft: rgba(16, 185, 129, 0.14);
+  --ok-border: rgba(52, 211, 153, 0.3);
   --ok-glow: rgba(52, 211, 153, 0.45);
 
   --warn: #fbbf24;
   --warn-text: #fcd34d;
-  --warn-bg: rgba(245, 158, 11, 0.14);
-  --warn-border: rgba(245, 158, 11, 0.28);
+  --warn-bg: rgba(245, 158, 11, 0.16);
+  --warn-bg-soft: rgba(245, 158, 11, 0.14);
+  --warn-border: rgba(251, 191, 36, 0.3);
 
-  --danger: #f87171;
-  --danger-hover: #ef4444;
-  --danger-bg: rgba(239, 68, 68, 0.14);
-  --danger-border: rgba(248, 113, 113, 0.26);
+  --danger: #fb7185;
+  --danger-hover: #f43f5e;
+  --danger-bg: rgba(244, 63, 94, 0.14);
+  --danger-border: rgba(251, 113, 133, 0.28);
 
-  --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.045);
-  --shadow-card-hover: 0 6px 20px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  --shadow-nav-pill: 0 2px 8px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  --shadow-btn: 0 1px 2px rgba(0, 0, 0, 0.24);
-  --shadow-primary: 0 1px 3px rgba(0, 0, 0, 0.35), 0 4px 14px -2px rgba(59, 130, 246, 0.36);
-  --shadow-primary-hover: 0 2px 6px rgba(0, 0, 0, 0.4), 0 6px 18px -2px rgba(59, 130, 246, 0.46);
+  /* 深色模式主按钮：纯白缎面胶囊 + 翠绿点睛 */
+  --cta-bg: #f4f4f5;
+  --cta-hover: #ffffff;
+  --cta-active: #e4e4e7;
+  --cta-text: #111113;
+  --cta-spark: #10b981;
+  --cta-spark-hover: #059669;
 
-  --log-bg: #090d14;
-  --log-text: #e2e8f0;
-  --log-muted: #64748b;
-  --focus-ring: rgba(96, 165, 250, 0.4);
-  --scrollbar-thumb: rgba(255, 255, 255, 0.14);
-  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.26);
+  --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  --shadow-card-hover: 0 6px 20px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --shadow-nav-pill: 0 2px 8px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --shadow-btn: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-cta: 0 2px 10px rgba(0, 0, 0, 0.36);
+
+  --log-bg: #09090b;
+  --log-text: #e4e4e7;
+  --log-muted: #71717a;
+  --focus-ring: rgba(56, 189, 248, 0.42);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.15);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
 }
 
 *,
@@ -146,7 +172,6 @@ body,
   color: var(--accent-text);
 }
 
-/* 精致克制的自定义滚动条，融入主题色板 */
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
@@ -282,7 +307,7 @@ select:focus-visible {
 /* App Shell */
 .app-shell {
   display: grid;
-  grid-template-columns: 208px minmax(0, 1fr);
+  grid-template-columns: 206px minmax(0, 1fr);
   height: 100vh;
   overflow: hidden;
 }
@@ -319,7 +344,6 @@ select:focus-visible {
   width: 30px;
   height: auto;
   display: block;
-  filter: drop-shadow(0 1px 2px rgba(15, 23, 42, 0.08));
 }
 
 .brand-status-dot {
@@ -363,11 +387,11 @@ select:focus-visible {
 }
 
 .dot-off {
-  background: var(--text-muted);
-  opacity: 0.55;
+  background: #f97316;
+  opacity: 0.82;
 }
 
-/* 导航栏 + 滑动胶囊指示器（无硬跳变，纯 GPU transform 位移） */
+/* 导航栏 + 滑动胶囊指示器 */
 .nav-list {
   position: relative;
   display: flex;
@@ -382,7 +406,7 @@ select:focus-visible {
   left: 0;
   right: 0;
   height: 36px;
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--bg-active);
   box-shadow: var(--shadow-nav-pill);
   border: 1px solid var(--border);
@@ -401,7 +425,7 @@ select:focus-visible {
   height: 36px;
   padding: 0 11px;
   border: none;
-  border-radius: 9px;
+  border-radius: 10px;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
@@ -413,8 +437,7 @@ select:focus-visible {
 
 .nav-item svg {
   flex-shrink: 0;
-  opacity: 0.78;
-  transition: opacity 180ms ease, color 180ms ease, transform 200ms var(--ease-out-expo);
+  transition: color 180ms ease, transform 200ms var(--ease-out-expo);
 }
 
 .nav-item:hover:not(.active) {
@@ -422,22 +445,34 @@ select:focus-visible {
   color: var(--text-primary);
 }
 
-.nav-item:hover:not(.active) svg {
-  opacity: 1;
-}
-
 .nav-item:active {
   transform: scale(0.98);
 }
 
 .nav-item.active {
-  color: var(--accent-text);
+  color: var(--text-primary);
   font-weight: 600;
 }
 
-.nav-item.active svg {
-  opacity: 1;
+/* 选中项图标亮起柔和对应的彩虹色，清晰生动且不杂乱 */
+.nav-item[data-tab="overview"].active svg {
+  color: var(--ok);
+}
+
+.nav-item[data-tab="pair"].active svg {
+  color: #6366f1;
+}
+
+.nav-item[data-tab="devices"].active svg {
   color: var(--accent);
+}
+
+.nav-item[data-tab="logs"].active svg {
+  color: #f59e0b;
+}
+
+.nav-item[data-tab="settings"].active svg {
+  color: #f43f5e;
 }
 
 .nav-dot {
@@ -445,8 +480,8 @@ select:focus-visible {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-tint);
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-bg);
 }
 
 .sidebar-footer {
@@ -484,7 +519,7 @@ select:focus-visible {
   justify-content: space-between;
   gap: 16px;
   flex-shrink: 0;
-  background: var(--bg-card);
+  background: var(--bg-canvas);
 }
 
 .topbar-title {
@@ -539,20 +574,20 @@ select:focus-visible {
   animation: pageEnterUp 240ms var(--ease-out-expo) both;
 }
 
-/* Buttons — 现代平实触感，拒绝复古高光渐变 */
+/* Buttons — 现代胶囊与克制触感 */
 .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
   height: 33px;
-  padding: 0 13px;
-  border-radius: 8px;
+  padding: 0 14px;
+  border-radius: 999px;
   border: 1px solid var(--border-strong);
   background: var(--bg-card);
   color: var(--text-primary);
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: 550;
   cursor: pointer;
   box-shadow: var(--shadow-btn);
   transition: background 150ms ease, border-color 150ms ease, color 150ms ease,
@@ -562,11 +597,11 @@ select:focus-visible {
 
 .btn:hover:not(:disabled) {
   background: var(--bg-subtle);
-  border-color: rgba(15, 23, 42, 0.2);
+  border-color: rgba(24, 24, 27, 0.22);
 }
 
 :root[data-theme="dark"] .btn:hover:not(:disabled) {
-  border-color: rgba(255, 255, 255, 0.2);
+  border-color: rgba(255, 255, 255, 0.22);
 }
 
 .btn:active:not(:disabled) {
@@ -574,27 +609,40 @@ select:focus-visible {
 }
 
 .btn:disabled {
-  opacity: 0.45;
+  opacity: 0.42;
   cursor: not-allowed;
   box-shadow: none;
 }
 
+/* 现代缎面墨黑胶囊主按钮（深色模式为纯白胶囊） */
 .btn-primary {
-  background: var(--accent);
+  background: var(--cta-bg);
   border-color: transparent;
-  color: #ffffff;
-  font-weight: 550;
-  box-shadow: var(--shadow-primary), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  color: var(--cta-text);
+  font-weight: 600;
+  padding: 0 16px;
+  box-shadow: var(--shadow-cta);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: var(--cta-hover);
   border-color: transparent;
-  box-shadow: var(--shadow-primary-hover), inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 
 .btn-primary:active:not(:disabled) {
-  background: var(--accent-active);
+  background: var(--cta-active);
+}
+
+.btn-start-icon {
+  color: var(--cta-spark);
+  fill: var(--cta-spark);
+  transition: transform 180ms var(--ease-out-expo), color 150ms ease, fill 150ms ease;
+}
+
+.btn-primary:hover:not(:disabled) .btn-start-icon {
+  color: var(--cta-spark-hover);
+  fill: var(--cta-spark-hover);
+  transform: scale(1.1);
 }
 
 .btn-danger {
@@ -605,15 +653,15 @@ select:focus-visible {
 }
 
 .btn-danger:hover:not(:disabled) {
-  background: rgba(220, 38, 38, 0.15);
-  border-color: rgba(220, 38, 38, 0.34);
+  background: rgba(225, 29, 72, 0.14);
+  border-color: rgba(225, 29, 72, 0.34);
 }
 
 .btn-danger-solid {
   color: #ffffff;
   border-color: transparent;
   background: var(--danger);
-  box-shadow: 0 1px 3px rgba(220, 38, 38, 0.26);
+  box-shadow: 0 1px 3px rgba(225, 29, 72, 0.24);
 }
 
 .btn-danger-solid:hover:not(:disabled) {
@@ -626,6 +674,7 @@ select:focus-visible {
   background: transparent;
   color: var(--text-secondary);
   box-shadow: none;
+  border-radius: 8px;
 }
 
 .btn-ghost:hover:not(:disabled) {
@@ -641,7 +690,7 @@ select:focus-visible {
   height: auto;
   color: var(--accent-text);
   font-size: 12.5px;
-  font-weight: 500;
+  font-weight: 550;
   cursor: pointer;
   white-space: nowrap;
   transition: opacity 140ms ease;
@@ -654,15 +703,15 @@ select:focus-visible {
 
 .btn-sm {
   height: 27px;
-  padding: 0 9px;
+  padding: 0 10px;
   font-size: 12px;
-  border-radius: 7px;
 }
 
 .btn-icon {
   width: 28px;
   height: 28px;
   padding: 0;
+  border-radius: 8px;
 }
 
 /* Banners */
@@ -674,14 +723,13 @@ select:focus-visible {
   padding: 12px 15px;
   border-radius: 12px;
   border: 1px solid var(--border);
-  margin-bottom: 18px;
+  margin-bottom: 16px;
   font-size: 13px;
-  box-shadow: var(--shadow-card);
   animation: bannerEnter 220ms var(--ease-out-expo) both;
 }
 
 .banner-warn {
-  background: var(--warn-bg);
+  background: var(--warn-bg-soft);
   border-color: var(--warn-border);
 }
 
@@ -691,8 +739,8 @@ select:focus-visible {
 }
 
 .banner-ok {
-  background: var(--ok-bg);
-  border-color: rgba(16, 185, 129, 0.26);
+  background: var(--ok-bg-soft);
+  border-color: var(--ok-border);
 }
 
 .banner-body {
@@ -733,10 +781,10 @@ select:focus-visible {
 
 .section-title {
   font-size: 13px;
-  font-weight: 600;
-  color: var(--text-secondary);
+  font-weight: 650;
+  color: var(--text-primary);
   margin: 0;
-  letter-spacing: -0.005em;
+  letter-spacing: -0.01em;
 }
 
 .section-hint {
@@ -754,7 +802,7 @@ select:focus-visible {
   overflow: hidden;
 }
 
-/* 四格独立浮雕状态卡：严格 4 列同排，有空气感与语义生命力 */
+/* 四格独立状态卡：呼应官方彩虹 M 徽标四色，明快清晰绝不发灰 */
 .status-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -764,8 +812,8 @@ select:focus-visible {
 .stat-card {
   position: relative;
   padding: 13px 14px;
-  border-radius: 12px;
-  background: var(--bg-card);
+  border-radius: 13px;
+  background: var(--bg-card-soft);
   border: 1px solid var(--border);
   box-shadow: var(--shadow-card);
   min-width: 0;
@@ -773,12 +821,13 @@ select:focus-visible {
   flex-direction: column;
   justify-content: flex-start;
   overflow: hidden;
-  transition: border-color 180ms ease, box-shadow 200ms ease, background 200ms ease;
+  transition: border-color 180ms ease, box-shadow 200ms ease, background 200ms ease,
+    transform 120ms var(--ease-out-expo);
 }
 
 .stat-card-live {
-  background: radial-gradient(circle at 100% 0%, var(--ok-wash) 0%, var(--bg-card) 64%);
-  border-color: rgba(16, 185, 129, 0.2);
+  background: var(--bg-card);
+  border-color: var(--ok-border);
 }
 
 .stat-card-clickable {
@@ -789,12 +838,17 @@ select:focus-visible {
 }
 
 .stat-card-clickable:hover {
-  border-color: rgba(37, 99, 235, 0.28);
+  background: var(--bg-card);
+  border-color: rgba(24, 24, 27, 0.16);
   box-shadow: var(--shadow-card-hover);
 }
 
+:root[data-theme="dark"] .stat-card-clickable:hover {
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
 .stat-card-clickable:active {
-  transform: scale(0.99);
+  transform: scale(0.985);
 }
 
 .stat-head {
@@ -807,19 +861,19 @@ select:focus-visible {
 
 .stat-label {
   font-size: 12px;
-  font-weight: 500;
-  color: var(--text-muted);
+  font-weight: 550;
+  color: var(--text-secondary);
 }
 
 .stat-icon {
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   border-radius: 8px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  transition: background 200ms ease, color 200ms ease, transform 200ms var(--ease-out-expo);
+  transition: transform 200ms var(--ease-out-expo);
 }
 
 .stat-icon-ok {
@@ -827,28 +881,33 @@ select:focus-visible {
   color: var(--ok-text);
 }
 
+.stat-icon-sky {
+  background: var(--accent-tint);
+  color: var(--accent-text);
+}
+
+.stat-icon-indigo {
+  background: var(--indigo-tint);
+  color: var(--indigo-text);
+}
+
+.stat-icon-rose {
+  background: var(--rose-tint);
+  color: var(--rose-text);
+}
+
 .stat-icon-warn {
   background: var(--warn-bg);
   color: var(--warn-text);
 }
 
-.stat-icon-accent {
-  background: var(--accent-tint);
-  color: var(--accent-text);
-}
-
-.stat-icon-muted {
-  background: var(--bg-hover);
-  color: var(--text-muted);
-}
-
-.stat-card-clickable:hover .stat-icon-accent {
-  transform: scale(1.06);
+.stat-card-clickable:hover .stat-icon {
+  transform: scale(1.07);
 }
 
 .stat-value {
   font-size: 15.5px;
-  font-weight: 650;
+  font-weight: 680;
   letter-spacing: -0.015em;
   display: flex;
   align-items: center;
@@ -865,10 +924,6 @@ select:focus-visible {
   color: var(--warn-text);
 }
 
-.stat-value-muted {
-  color: var(--text-secondary);
-}
-
 .stat-arrow {
   color: var(--text-muted);
   transition: transform 180ms var(--ease-out-expo), color 180ms ease;
@@ -876,7 +931,7 @@ select:focus-visible {
 
 .stat-card-clickable:hover .stat-arrow {
   transform: translateX(3px);
-  color: var(--accent-text);
+  color: var(--text-primary);
 }
 
 .stat-sub {
@@ -895,7 +950,7 @@ select:focus-visible {
   white-space: nowrap;
 }
 
-/* KV Rows & Icon Tiles */
+/* KV Rows & Clean Icon Tiles */
 .kv-row {
   display: flex;
   align-items: center;
@@ -907,7 +962,7 @@ select:focus-visible {
 }
 
 .kv-row:hover {
-  background: var(--bg-subtle);
+  background: var(--bg-card-soft);
 }
 
 .kv-row:last-child {
@@ -916,13 +971,14 @@ select:focus-visible {
 
 .kv-row-offline {
   justify-content: flex-start;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   font-size: 12.5px;
-  padding: 14px 15px;
+  padding: 13px 14px;
+  background: var(--bg-card-soft);
 }
 
 .kv-row-offline:hover {
-  background: transparent;
+  background: var(--bg-card-soft);
 }
 
 .kv-left {
@@ -938,18 +994,22 @@ select:focus-visible {
   height: 26px;
   border-radius: 7px;
   background: var(--bg-subtle);
-  border: 1px solid var(--border);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
 }
 
+.row-icon-tile-warm {
+  background: var(--warn-bg-soft);
+  color: var(--warn-text);
+}
+
 .kv-key {
   font-size: 12.5px;
   color: var(--text-secondary);
-  min-width: 84px;
+  min-width: 82px;
   flex-shrink: 0;
 }
 
@@ -996,7 +1056,7 @@ select:focus-visible {
 }
 
 .pill-muted {
-  background: var(--bg-hover);
+  background: var(--bg-subtle);
   color: var(--text-secondary);
 }
 
@@ -1041,7 +1101,7 @@ select:focus-visible {
   flex-direction: column;
   align-items: center;
   gap: 11px;
-  color: #0f172a;
+  color: #111113;
   box-shadow: var(--shadow-card);
 }
 
@@ -1061,9 +1121,8 @@ select:focus-visible {
   color: var(--text-primary);
   padding: 12px 16px;
   border-radius: 11px;
-  background: var(--bg-card);
+  background: var(--bg-card-soft);
   border: 1px solid var(--border);
-  box-shadow: var(--shadow-card);
   display: inline-flex;
   align-items: center;
   max-width: 100%;
@@ -1093,7 +1152,7 @@ select:focus-visible {
   font-weight: 600;
   color: var(--text-muted);
   padding: 10px 15px;
-  background: var(--bg-subtle);
+  background: var(--bg-card-soft);
   border-bottom: 1px solid var(--border);
 }
 
@@ -1109,7 +1168,7 @@ select:focus-visible {
 }
 
 .data-table tbody tr:hover {
-  background: var(--bg-subtle);
+  background: var(--bg-card-soft);
 }
 
 .data-table tr:last-child td {
@@ -1208,7 +1267,7 @@ select:focus-visible {
 }
 
 .log-lvl-error {
-  color: #f87171;
+  color: #fb7185;
 }
 
 /* Forms */
@@ -1223,7 +1282,7 @@ select:focus-visible {
 }
 
 .form-row:hover {
-  background: var(--bg-subtle);
+  background: var(--bg-card-soft);
 }
 
 .form-row > * {
@@ -1236,7 +1295,7 @@ select:focus-visible {
 
 .form-label {
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 550;
 }
 
 .form-desc {
@@ -1277,12 +1336,12 @@ select:focus-visible {
   height: 16px;
   border-radius: 50%;
   background: #ffffff;
-  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22);
+  box-shadow: 0 1px 3px rgba(24, 24, 27, 0.22);
   transition: transform 200ms var(--ease-glide);
 }
 
 .toggle input:checked + .toggle-track {
-  background: var(--accent);
+  background: var(--ok);
 }
 
 .toggle input:checked + .toggle-track::after {
@@ -1309,8 +1368,7 @@ select:focus-visible {
   height: 48px;
   border-radius: 14px;
   background: var(--bg-subtle);
-  border: 1px solid var(--border);
-  color: var(--text-muted);
+  color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1318,9 +1376,8 @@ select:focus-visible {
 }
 
 .empty-icon-badge-accent {
-  background: var(--accent-tint);
-  border-color: rgba(37, 99, 235, 0.16);
-  color: var(--accent);
+  background: var(--indigo-tint);
+  color: var(--indigo-text);
 }
 
 .empty-title {
@@ -1357,7 +1414,6 @@ select:focus-visible {
   }
 }
 
-/* 尊重系统减弱动态效果设置：去除空间位移与循环脉冲，保留清晰透明度与状态反馈 */
 @media (prefers-reduced-motion: reduce) {
   .dot-live {
     animation: none;

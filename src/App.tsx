@@ -347,6 +347,7 @@ export function App() {
             aria-hidden="true"
           />
           <button
+            data-tab="overview"
             className={`nav-item ${tab === "overview" ? "active" : ""}`}
             onClick={() => switchTab("overview")}
           >
@@ -354,6 +355,7 @@ export function App() {
             <span>运行总览</span>
           </button>
           <button
+            data-tab="pair"
             className={`nav-item ${tab === "pair" ? "active" : ""}`}
             onClick={() => switchTab("pair")}
           >
@@ -361,6 +363,7 @@ export function App() {
             <span>扫码配对</span>
           </button>
           <button
+            data-tab="devices"
             className={`nav-item ${tab === "devices" ? "active" : ""}`}
             onClick={() => switchTab("devices")}
           >
@@ -368,6 +371,7 @@ export function App() {
             <span>已配对设备</span>
           </button>
           <button
+            data-tab="logs"
             className={`nav-item ${tab === "logs" ? "active" : ""}`}
             onClick={() => switchTab("logs")}
           >
@@ -375,6 +379,7 @@ export function App() {
             <span>实时日志</span>
           </button>
           <button
+            data-tab="settings"
             className={`nav-item ${tab === "settings" ? "active" : ""}`}
             onClick={() => switchTab("settings")}
           >
@@ -446,7 +451,7 @@ export function App() {
                 {activeOp === "start" ? (
                   <Loader2 size={13} className="spin" />
                 ) : (
-                  <Play size={13} />
+                  <Play size={12} className="btn-start-icon" />
                 )}
                 {activeOp === "start" ? "正在启动…" : "启动网关"}
               </button>

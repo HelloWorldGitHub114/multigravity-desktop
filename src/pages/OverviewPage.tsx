@@ -224,15 +224,7 @@ export function OverviewPage({
           <div className={`stat-card ${isManagedOnline ? "stat-card-live" : ""}`}>
             <div className="stat-head">
               <span className="stat-label">本地网关</span>
-              <span
-                className={`stat-icon ${
-                  isManagedOnline
-                    ? "stat-icon-ok"
-                    : isExternalOnline
-                      ? "stat-icon-warn"
-                      : "stat-icon-muted"
-                }`}
-              >
+              <span className={`stat-icon ${isManagedOnline ? "stat-icon-ok" : "stat-icon-warn"}`}>
                 <Radio size={14} />
               </span>
             </div>
@@ -242,7 +234,7 @@ export function OverviewPage({
                   ? "stat-value-ok"
                   : isExternalOnline
                     ? "stat-value-warn"
-                    : "stat-value-muted"
+                    : ""
               }`}
             >
               <span
@@ -274,10 +266,10 @@ export function OverviewPage({
               <span
                 className={`stat-icon ${
                   isUpstreamConnected
-                    ? "stat-icon-ok"
+                    ? "stat-icon-sky"
                     : overview.gateway_online
                       ? "stat-icon-warn"
-                      : "stat-icon-muted"
+                      : "stat-icon-sky"
                 }`}
               >
                 <Cpu size={14} />
@@ -289,7 +281,7 @@ export function OverviewPage({
                   ? "stat-value-ok"
                   : overview.gateway_online
                     ? "stat-value-warn"
-                    : "stat-value-muted"
+                    : ""
               }`}
             >
               <span
@@ -333,11 +325,11 @@ export function OverviewPage({
           <div className="stat-card">
             <div className="stat-head">
               <span className="stat-label">安全</span>
-              <span className={`stat-icon ${overview.e2ee_enabled ? "stat-icon-ok" : "stat-icon-muted"}`}>
+              <span className={`stat-icon ${overview.e2ee_enabled ? "stat-icon-indigo" : "stat-icon-warn"}`}>
                 {overview.e2ee_enabled ? <ShieldCheck size={14} /> : <Lock size={14} />}
               </span>
             </div>
-            <div className={`stat-value ${overview.e2ee_enabled ? "stat-value-ok" : "stat-value-muted"}`}>
+            <div className={`stat-value ${overview.e2ee_enabled ? "stat-value-ok" : ""}`}>
               {overview.e2ee_enabled ? "E2EE 已启用" : "本地模式"}
             </div>
             <div className="stat-sub">
@@ -353,7 +345,7 @@ export function OverviewPage({
           >
             <div className="stat-head">
               <span className="stat-label">已配对设备</span>
-              <span className="stat-icon stat-icon-accent">
+              <span className="stat-icon stat-icon-rose">
                 <Smartphone size={14} />
               </span>
             </div>
@@ -378,7 +370,7 @@ export function OverviewPage({
           {!overview.gateway_online ? (
             <div className="kv-row kv-row-offline">
               <div className="kv-left">
-                <span className="row-icon-tile">
+                <span className="row-icon-tile row-icon-tile-warm">
                   <WifiOff size={13} />
                 </span>
                 <span>网关未运行，启动后将显示本机、局域网与中继访问地址</span>
