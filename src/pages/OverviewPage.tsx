@@ -4,10 +4,22 @@ import {
   Check,
   ChevronRight,
   Copy,
+  Cpu,
   ExternalLink,
+  FileCode2,
+  Folder,
   FolderOpen,
+  Globe,
+  Laptop,
   Lock,
+  Package,
+  Radio,
   Server,
+  ShieldCheck,
+  Smartphone,
+  Terminal,
+  Wifi,
+  WifiOff,
 } from "lucide-react";
 import { formatGatewayStatusLabel } from "../App";
 import { desktopApi } from "../lib/api";
@@ -59,6 +71,17 @@ function endpointPillClass(epType: string): string {
   }
 }
 
+function EndpointIcon({ epType }: { epType: string }) {
+  switch (epType.toLowerCase()) {
+    case "relay":
+      return <Globe size={11} />;
+    case "lan":
+      return <Wifi size={11} />;
+    default:
+      return <Laptop size={11} />;
+  }
+}
+
 export function OverviewPage({
   overview,
   busy,
@@ -96,14 +119,19 @@ export function OverviewPage({
 
   if (!overview) {
     return (
-      <div className="empty-state">
-        <div className="empty-title">正在读取本地网关状态…</div>
+      <div className="panel">
+        <div className="empty-state">
+          <div className="empty-title">正在读取本地网关状态…</div>
+        </div>
       </div>
     );
   }
 
   const supportsStopV1 = overview.capabilities.includes("stop.v1");
   const statusLabel = formatGatewayStatusLabel(overview);
+  const isManagedOnline = overview.gateway_online && overview.ownership === "running_managed";
+  const isExternalOnline = overview.gateway_online && overview.ownership === "running_external";
+  const isUpstreamConnected = overview.upstream_state === "connected";
   const gatewayMetaLine = [
     overview.running_version ? `v${overview.running_version}` : "",
     overview.gateway_name,
@@ -192,92 +220,152 @@ export function OverviewPage({
       )}
 
       <div className="section">
-        <div className="status-strip">
-          <div className="status-cell">
-            <div className="status-label">本地网关</div>
-            <div className="status-value">
+        <div className="status-grid">
+          <div className={`stat-card ${isManagedOnline ? "stat-card-live" : ""}`}>
+            <div className="stat-head">
+              <span className="stat-label">本地网关</span>
+              <span
+                className={`stat-icon ${
+                  isManagedOnline
+                    ? "stat-icon-ok"
+                    : isExternalOnline
+                      ? "stat-icon-warn"
+                      : "stat-icon-muted"
+                }`}
+              >
+                <Radio size={14} />
+              </span>
+            </div>
+            <div
+              className={`stat-value ${
+                isManagedOnline
+                  ? "stat-value-ok"
+                  : isExternalOnline
+                    ? "stat-value-warn"
+                    : "stat-value-muted"
+              }`}
+            >
               <span
                 className={`dot ${
-                  overview.gateway_online
-                    ? overview.ownership === "running_managed"
-                      ? "dot-ok dot-live"
-                      : "dot-warn"
-                    : "dot-off"
+                  isManagedOnline
+                    ? "dot-ok dot-live"
+                    : isExternalOnline
+                      ? "dot-warn"
+                      : "dot-off"
                 }`}
               />
               {statusLabel}
             </div>
-            <div className="status-sub">
-              <span className="status-sub-line" title={`${overview.listen_host}:${overview.listen_port}`}>
+            <div className="stat-sub">
+              <span className="stat-sub-line" title={`${overview.listen_host}:${overview.listen_port}`}>
                 {overview.listen_host}:{overview.listen_port}
               </span>
               {gatewayMetaLine && (
-                <span className="status-sub-line" title={gatewayMetaLine}>
+                <span className="stat-sub-line" title={gatewayMetaLine}>
                   {gatewayMetaLine}
                 </span>
               )}
             </div>
           </div>
 
-          <div className="status-cell">
-            <div className="status-label">Antigravity</div>
-            <div className="status-value">
+          <div className={`stat-card ${isUpstreamConnected ? "stat-card-live" : ""}`}>
+            <div className="stat-head">
+              <span className="stat-label">Antigravity</span>
+              <span
+                className={`stat-icon ${
+                  isUpstreamConnected
+                    ? "stat-icon-ok"
+                    : overview.gateway_online
+                      ? "stat-icon-warn"
+                      : "stat-icon-muted"
+                }`}
+              >
+                <Cpu size={14} />
+              </span>
+            </div>
+            <div
+              className={`stat-value ${
+                isUpstreamConnected
+                  ? "stat-value-ok"
+                  : overview.gateway_online
+                    ? "stat-value-warn"
+                    : "stat-value-muted"
+              }`}
+            >
               <span
                 className={`dot ${
-                  overview.upstream_state === "connected"
+                  isUpstreamConnected
                     ? "dot-ok dot-live"
                     : overview.gateway_online
                       ? "dot-warn"
                       : "dot-off"
                 }`}
               />
-              {overview.upstream_state === "connected"
+              {isUpstreamConnected
                 ? "已连接"
                 : overview.gateway_online
                   ? "未连接"
                   : "待启动"}
             </div>
-            <div className="status-sub">
-              {overview.upstream_state === "connected" ? (
+            <div className="stat-sub">
+              {isUpstreamConnected ? (
                 <>
-                  <span className="status-sub-line">v{overview.upstream_version || "?"}</span>
-                  <span className="status-sub-line">:{overview.upstream_port}</span>
+                  <span className="stat-sub-line">v{overview.upstream_version || "?"}</span>
+                  <span className="stat-sub-line">端口 {overview.upstream_port}</span>
                 </>
               ) : (
-                <span className="status-sub-line">
-                  {overview.upstream_reason || "请确认 Antigravity 已启动"}
+                <span
+                  className="stat-sub-line"
+                  title={
+                    overview.gateway_online
+                      ? overview.upstream_reason || "请确认 Antigravity 已启动"
+                      : "启动网关后自动检测"
+                  }
+                >
+                  {overview.gateway_online
+                    ? overview.upstream_reason || "请确认 Antigravity 已启动"
+                    : "启动网关后自动检测"}
                 </span>
               )}
             </div>
           </div>
 
-          <div className="status-cell">
-            <div className="status-label">安全</div>
-            <div className="status-value">
-              <Lock size={14} style={{ color: overview.e2ee_enabled ? "var(--ok)" : "var(--text-muted)" }} />
+          <div className="stat-card">
+            <div className="stat-head">
+              <span className="stat-label">安全</span>
+              <span className={`stat-icon ${overview.e2ee_enabled ? "stat-icon-ok" : "stat-icon-muted"}`}>
+                {overview.e2ee_enabled ? <ShieldCheck size={14} /> : <Lock size={14} />}
+              </span>
+            </div>
+            <div className={`stat-value ${overview.e2ee_enabled ? "stat-value-ok" : "stat-value-muted"}`}>
               {overview.e2ee_enabled ? "E2EE 已启用" : "本地模式"}
             </div>
-            <div className="status-sub">
+            <div className="stat-sub">
               {overview.trust_lan ? "局域网免配对" : "局域网强制配对"}
             </div>
           </div>
 
           <button
             type="button"
-            className="status-cell status-cell-clickable"
+            className="stat-card stat-card-clickable"
             onClick={onGoToDevices}
             title="查看与管理已配对设备"
           >
-            <div className="status-label">已配对设备</div>
-            <div className="status-value tabular">
+            <div className="stat-head">
+              <span className="stat-label">已配对设备</span>
+              <span className="stat-icon stat-icon-accent">
+                <Smartphone size={14} />
+              </span>
+            </div>
+            <div className="stat-value tabular">
               <span>
                 {overview.paired_device_count !== null
                   ? `${overview.paired_device_count} 台`
                   : "—"}
               </span>
-              <ChevronRight size={14} className="status-arrow" />
+              <ChevronRight size={15} className="stat-arrow" />
             </div>
-            <div className="status-sub">管理授权设备</div>
+            <div className="stat-sub">管理授权设备</div>
           </button>
         </div>
       </div>
@@ -287,56 +375,84 @@ export function OverviewPage({
           <h2 className="section-title">访问端点</h2>
         </div>
         <div className="panel">
-          <div className="kv-row">
-            <div className="kv-left">
-              <span className="pill pill-accent" style={{ flexShrink: 0 }}>本机</span>
-              <span className="kv-val mono" title={overview.workbench_url}>{overview.workbench_url}</span>
-            </div>
-            <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
-              <button
-                className="btn btn-sm btn-ghost"
-                onClick={() => copyText("local", overview.workbench_url)}
-              >
-                {copiedKey === "local" ? <Check size={13} /> : <Copy size={13} />}
-                {copiedKey === "local" ? "已复制" : "复制"}
-              </button>
-              <button
-                className="btn btn-sm btn-ghost"
-                disabled={!overview.gateway_online}
-                onClick={() => desktopApi.openExternalUrl(overview.workbench_url)}
-              >
-                <ExternalLink size={13} />
-                打开
-              </button>
-            </div>
-          </div>
-
-          {overview.endpoints.map((ep) => (
-            <div className="kv-row" key={`${ep.type}-${ep.url}`}>
+          {!overview.gateway_online ? (
+            <div className="kv-row kv-row-offline">
               <div className="kv-left">
-                <span className={`pill ${endpointPillClass(ep.type)}`} style={{ flexShrink: 0 }}>
-                  {formatEndpointTypeLabel(ep.type)}
+                <span className="row-icon-tile">
+                  <WifiOff size={13} />
                 </span>
-                <span className="kv-val mono" title={ep.url}>{ep.url}</span>
-              </div>
-              <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
-                <button
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => copyText(ep.url, ep.url)}
-                >
-                  {copiedKey === ep.url ? <Check size={13} /> : <Copy size={13} />}
-                  {copiedKey === ep.url ? "已复制" : "复制"}
-                </button>
-                <button
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => desktopApi.openExternalUrl(ep.url)}
-                >
-                  <ExternalLink size={13} />
-                  打开
-                </button>
+                <span>网关未运行，启动后将显示本机、局域网与中继访问地址</span>
               </div>
             </div>
-          ))}
+          ) : (
+            <>
+              <div className="kv-row">
+                <div className="kv-left">
+                  <span className="pill pill-accent" style={{ flexShrink: 0 }}>
+                    <Laptop size={11} />
+                    本机
+                  </span>
+                  <span className="kv-val mono" title={overview.workbench_url}>
+                    {overview.workbench_url}
+                  </span>
+                </div>
+                <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                  <button
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => copyText("local", overview.workbench_url)}
+                  >
+                    {copiedKey === "local" ? (
+                      <Check size={13} className="pop-in" style={{ color: "var(--ok)" }} />
+                    ) : (
+                      <Copy size={13} />
+                    )}
+                    {copiedKey === "local" ? "已复制" : "复制"}
+                  </button>
+                  <button
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => desktopApi.openExternalUrl(overview.workbench_url)}
+                  >
+                    <ExternalLink size={13} />
+                    打开
+                  </button>
+                </div>
+              </div>
+
+              {overview.endpoints.map((ep) => (
+                <div className="kv-row" key={`${ep.type}-${ep.url}`}>
+                  <div className="kv-left">
+                    <span className={`pill ${endpointPillClass(ep.type)}`} style={{ flexShrink: 0 }}>
+                      <EndpointIcon epType={ep.type} />
+                      {formatEndpointTypeLabel(ep.type)}
+                    </span>
+                    <span className="kv-val mono" title={ep.url}>
+                      {ep.url}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                    <button
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => copyText(ep.url, ep.url)}
+                    >
+                      {copiedKey === ep.url ? (
+                        <Check size={13} className="pop-in" style={{ color: "var(--ok)" }} />
+                      ) : (
+                        <Copy size={13} />
+                      )}
+                      {copiedKey === ep.url ? "已复制" : "复制"}
+                    </button>
+                    <button
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => desktopApi.openExternalUrl(ep.url)}
+                    >
+                      <ExternalLink size={13} />
+                      打开
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </>
+          )}
         </div>
       </div>
 
@@ -347,6 +463,9 @@ export function OverviewPage({
         <div className="panel">
           <div className="kv-row">
             <div className="kv-left">
+              <span className="row-icon-tile">
+                <Package size={13} />
+              </span>
               <span className="kv-key">安装方式</span>
               <span className="kv-val">
                 {formatInstallSourceLabel(overview.install_source)}
@@ -356,8 +475,13 @@ export function OverviewPage({
           </div>
           <div className="kv-row">
             <div className="kv-left">
+              <span className="row-icon-tile">
+                <Terminal size={13} />
+              </span>
               <span className="kv-key">mgy 程序</span>
-              <span className="kv-val mono" title={overview.mgy_path || "未配置"}>{overview.mgy_path || "未配置"}</span>
+              <span className="kv-val mono" title={overview.mgy_path || "未配置"}>
+                {overview.mgy_path || "未配置"}
+              </span>
             </div>
             {overview.mgy_path && (
               <div style={{ display: "flex", gap: 2, flexShrink: 0 }}>
@@ -373,15 +497,24 @@ export function OverviewPage({
                   title="复制路径"
                   onClick={() => copyText("mgy_path", overview.mgy_path)}
                 >
-                  {copiedKey === "mgy_path" ? <Check size={13} /> : <Copy size={13} />}
+                  {copiedKey === "mgy_path" ? (
+                    <Check size={13} className="pop-in" style={{ color: "var(--ok)" }} />
+                  ) : (
+                    <Copy size={13} />
+                  )}
                 </button>
               </div>
             )}
           </div>
           <div className="kv-row">
             <div className="kv-left">
+              <span className="row-icon-tile">
+                <Folder size={13} />
+              </span>
               <span className="kv-key">数据目录</span>
-              <span className="kv-val mono" title={overview.data_dir}>{overview.data_dir}</span>
+              <span className="kv-val mono" title={overview.data_dir}>
+                {overview.data_dir}
+              </span>
             </div>
             <div style={{ display: "flex", gap: 2, flexShrink: 0 }}>
               <button
@@ -396,14 +529,23 @@ export function OverviewPage({
                 title="复制路径"
                 onClick={() => copyText("data_dir", overview.data_dir)}
               >
-                {copiedKey === "data_dir" ? <Check size={13} /> : <Copy size={13} />}
+                {copiedKey === "data_dir" ? (
+                  <Check size={13} className="pop-in" style={{ color: "var(--ok)" }} />
+                ) : (
+                  <Copy size={13} />
+                )}
               </button>
             </div>
           </div>
           <div className="kv-row">
             <div className="kv-left">
+              <span className="row-icon-tile">
+                <FileCode2 size={13} />
+              </span>
               <span className="kv-key">配置文件</span>
-              <span className="kv-val mono" title={overview.env_path}>{overview.env_path}</span>
+              <span className="kv-val mono" title={overview.env_path}>
+                {overview.env_path}
+              </span>
             </div>
             <div style={{ display: "flex", gap: 2, flexShrink: 0 }}>
               <button
@@ -418,14 +560,20 @@ export function OverviewPage({
                 title="复制路径"
                 onClick={() => copyText("env_path", overview.env_path)}
               >
-                {copiedKey === "env_path" ? <Check size={13} /> : <Copy size={13} />}
+                {copiedKey === "env_path" ? (
+                  <Check size={13} className="pop-in" style={{ color: "var(--ok)" }} />
+                ) : (
+                  <Copy size={13} />
+                )}
               </button>
             </div>
           </div>
           {overview.service_installed && (
             <div className="kv-row">
               <div className="kv-left">
-                <Server size={14} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
+                <span className="row-icon-tile">
+                  <Server size={13} />
+                </span>
                 <span className="kv-key">系统后台服务</span>
                 <span className="kv-val">
                   {overview.service_name || "mgy"}

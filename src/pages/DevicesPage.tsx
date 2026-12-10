@@ -115,7 +115,9 @@ export function DevicesPage({
     return (
       <div className="panel">
         <div className="empty-state">
-          <Smartphone size={30} style={{ color: "var(--text-muted)" }} />
+          <div className="empty-icon-badge">
+            <Smartphone size={22} />
+          </div>
           <div className="empty-title">
             {overview?.mgy_found ? "当前 mgy 版本不支持设备管理" : "未找到官方 mgy"}
           </div>
@@ -195,7 +197,9 @@ export function DevicesPage({
       <div className="panel">
         {devices.length === 0 ? (
           <div className="empty-state">
-            <Smartphone size={30} style={{ color: "var(--text-muted)" }} />
+            <div className="empty-icon-badge">
+              <Smartphone size={22} />
+            </div>
             <div className="empty-title">暂无已配对设备</div>
             <div className="empty-desc">
               前往「扫码配对」生成二维码，使用手机 App 扫描即可完成授权。

@@ -175,7 +175,9 @@ export function PairPage({ overview, onPaired }: Props) {
     return (
       <div className="panel">
         <div className="empty-state">
-          <QrCode size={30} style={{ color: "var(--text-muted)" }} />
+          <div className="empty-icon-badge">
+            <QrCode size={22} />
+          </div>
           <div className="empty-title">网关未运行</div>
           <div className="empty-desc">
             请在右上角启动本地网关，启动后即可生成一次性高清配对二维码。
@@ -280,7 +282,9 @@ export function PairPage({ overview, onPaired }: Props) {
       {!session ? (
         <div className="panel">
           <div className="empty-state">
-            <QrCode size={32} style={{ color: "var(--accent)" }} />
+            <div className="empty-icon-badge empty-icon-badge-accent">
+              <QrCode size={22} />
+            </div>
             <div className="empty-title">生成一次性高清配对二维码</div>
             <div className="empty-desc">
               使用 Multigravity 手机 App 扫码即可自动完成配对与端到端加密握手。配对码默认有效 5 分钟，仅驻留内存。

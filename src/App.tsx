@@ -31,6 +31,8 @@ type TabId = "overview" | "pair" | "devices" | "logs" | "settings";
 type ThemeMode = "system" | "light" | "dark";
 type ActiveOp = "start" | "stop" | "restart" | "takeover" | "uninstall" | "update" | null;
 
+const TAB_ORDER: TabId[] = ["overview", "pair", "devices", "logs", "settings"];
+
 const TAB_TITLES: Record<TabId, string> = {
   overview: "运行总览",
   pair: "扫码配对",
@@ -56,6 +58,7 @@ export function formatGatewayStatusLabel(overview: GatewayOverview | null): stri
 
 export function App() {
   const [tab, setTab] = useState<TabId>("overview");
+  const [navDir, setNavDir] = useState<"down" | "up">("down");
   const [overview, setOverview] = useState<GatewayOverview | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [activeOp, setActiveOp] = useState<ActiveOp>(null);
@@ -296,8 +299,17 @@ export function App() {
     }
   };
 
+  const switchTab = useCallback(
+    (next: TabId) => {
+      if (next === tab) return;
+      setNavDir(TAB_ORDER.indexOf(next) >= TAB_ORDER.indexOf(tab) ? "down" : "up");
+      setTab(next);
+    },
+    [tab],
+  );
+
   const handleGoToSettings = (autoCheck = false) => {
-    setTab("settings");
+    switchTab("settings");
     if (autoCheck) {
       setSettingsCheckNonce((n) => n + 1);
     }
@@ -310,11 +322,12 @@ export function App() {
 
   const statusDotClass = overview?.gateway_online
     ? overview.ownership === "running_managed"
-      ? "dot-ok"
+      ? "dot-ok dot-live"
       : "dot-warn"
     : "dot-off";
   const statusLabel = formatGatewayStatusLabel(overview);
   const hasUpdateDot = Boolean(updateCheck?.update_available);
+  const activeTabIndex = TAB_ORDER.indexOf(tab);
 
   return (
     <div className="app-shell">
@@ -328,37 +341,42 @@ export function App() {
         </div>
 
         <nav className="nav-list" aria-label="主导航">
+          <div
+            className="nav-indicator"
+            style={{ transform: `translateY(${activeTabIndex * 40}px)` }}
+            aria-hidden="true"
+          />
           <button
             className={`nav-item ${tab === "overview" ? "active" : ""}`}
-            onClick={() => setTab("overview")}
+            onClick={() => switchTab("overview")}
           >
             <Activity size={15} />
             <span>运行总览</span>
           </button>
           <button
             className={`nav-item ${tab === "pair" ? "active" : ""}`}
-            onClick={() => setTab("pair")}
+            onClick={() => switchTab("pair")}
           >
             <QrCode size={15} />
             <span>扫码配对</span>
           </button>
           <button
             className={`nav-item ${tab === "devices" ? "active" : ""}`}
-            onClick={() => setTab("devices")}
+            onClick={() => switchTab("devices")}
           >
             <Smartphone size={15} />
             <span>已配对设备</span>
           </button>
           <button
             className={`nav-item ${tab === "logs" ? "active" : ""}`}
-            onClick={() => setTab("logs")}
+            onClick={() => switchTab("logs")}
           >
             <Terminal size={15} />
             <span>实时日志</span>
           </button>
           <button
             className={`nav-item ${tab === "settings" ? "active" : ""}`}
-            onClick={() => setTab("settings")}
+            onClick={() => switchTab("settings")}
           >
             <Settings size={15} />
             <span>设置</span>
@@ -387,7 +405,9 @@ export function App() {
 
       <main className="main-pane">
         <header className="topbar">
-          <h1 className="topbar-title">{TAB_TITLES[tab]}</h1>
+          <h1 key={tab} className={`topbar-title title-enter-${navDir}`}>
+            {TAB_TITLES[tab]}
+          </h1>
 
           <div className="topbar-actions">
             {overview?.ownership === "running_managed" ? (
@@ -452,59 +472,64 @@ export function App() {
             </div>
           )}
 
-          {tab === "overview" && (
-            <OverviewPage
-              overview={overview}
-              busy={busy}
-              onTakeover={() => void runAction("takeover", desktopApi.takeoverExternalGateway)}
-              onUninstallService={() => void handleUninstallService()}
-              onGoToSettings={handleGoToSettings}
-              onGoToDevices={() => setTab("devices")}
-            />
-          )}
-          {tab === "pair" && (
-            <PairPage
-              overview={overview}
-              onPaired={() => void refreshOverview(false, false)}
-            />
-          )}
-          {tab === "devices" && (
-            <DevicesPage
-              overview={overview}
-              onGoToPair={() => setTab("pair")}
-              onGoToUpdate={() => handleGoToSettings(true)}
-              onDevicesChanged={() => void refreshOverview(false, false)}
-            />
-          )}
-          {tab === "logs" && (
-            <LogsPage
-              logs={logs}
-              gatewayOnline={Boolean(overview?.gateway_online)}
-              onClear={() => void handleClearLogs()}
-            />
-          )}
-          {tab === "settings" && (
-            <SettingsPage
-              overview={overview}
-              busy={busy}
-              updateCheck={updateCheck}
-              updateCheckedAt={updateCheckedAt}
-              checkingUpdate={checkingUpdate}
-              updateCheckError={updateCheckError}
-              autoCheckNonce={settingsCheckNonce}
-              pendingRestart={pendingRestart}
-              onCheckUpdate={(force) => void checkForMgyUpdate(force)}
-              onApplyUpdate={(withStopRestart) => runUpdateFlow(withStopRestart)}
-              onEnvDirty={() => setPendingRestart(true)}
-              onClearUpdateCache={() => {
-                setUpdateCheck(null);
-                setUpdateCheckedAt(0);
-                setUpdateCheckError(null);
-              }}
-              onSaved={() => void refreshOverview(false, false)}
-              onRestart={() => void runAction("restart", desktopApi.restartGateway)}
-            />
-          )}
+          <div
+            key={tab}
+            className={`page-stage page-enter-${navDir}${tab === "logs" ? " page-stage-fill" : ""}`}
+          >
+            {tab === "overview" && (
+              <OverviewPage
+                overview={overview}
+                busy={busy}
+                onTakeover={() => void runAction("takeover", desktopApi.takeoverExternalGateway)}
+                onUninstallService={() => void handleUninstallService()}
+                onGoToSettings={handleGoToSettings}
+                onGoToDevices={() => switchTab("devices")}
+              />
+            )}
+            {tab === "pair" && (
+              <PairPage
+                overview={overview}
+                onPaired={() => void refreshOverview(false, false)}
+              />
+            )}
+            {tab === "devices" && (
+              <DevicesPage
+                overview={overview}
+                onGoToPair={() => switchTab("pair")}
+                onGoToUpdate={() => handleGoToSettings(true)}
+                onDevicesChanged={() => void refreshOverview(false, false)}
+              />
+            )}
+            {tab === "logs" && (
+              <LogsPage
+                logs={logs}
+                gatewayOnline={Boolean(overview?.gateway_online)}
+                onClear={() => void handleClearLogs()}
+              />
+            )}
+            {tab === "settings" && (
+              <SettingsPage
+                overview={overview}
+                busy={busy}
+                updateCheck={updateCheck}
+                updateCheckedAt={updateCheckedAt}
+                checkingUpdate={checkingUpdate}
+                updateCheckError={updateCheckError}
+                autoCheckNonce={settingsCheckNonce}
+                pendingRestart={pendingRestart}
+                onCheckUpdate={(force) => void checkForMgyUpdate(force)}
+                onApplyUpdate={(withStopRestart) => runUpdateFlow(withStopRestart)}
+                onEnvDirty={() => setPendingRestart(true)}
+                onClearUpdateCache={() => {
+                  setUpdateCheck(null);
+                  setUpdateCheckedAt(0);
+                  setUpdateCheckError(null);
+                }}
+                onSaved={() => void refreshOverview(false, false)}
+                onRestart={() => void runAction("restart", desktopApi.restartGateway)}
+              />
+            )}
+          </div>
         </div>
       </main>
     </div>
