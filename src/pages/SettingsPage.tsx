@@ -11,6 +11,7 @@ import type {
 
 interface Props {
   overview: GatewayOverview | null;
+  busy: boolean;
   onSaved: () => void;
   onRestart: () => void;
   onStopGateway: () => void;
@@ -18,7 +19,7 @@ interface Props {
 
 type SaveState = "idle" | "saving" | "saved";
 
-export function SettingsPage({ overview, onSaved, onRestart, onStopGateway }: Props) {
+export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway }: Props) {
   const [env, setEnv] = useState<EnvSettings | null>(null);
   const [portInput, setPortInput] = useState<string>("58900");
   const [prefs, setPrefs] = useState<AppPreferences | null>(null);
@@ -56,10 +57,40 @@ export function SettingsPage({ overview, onSaved, onRestart, onStopGateway }: Pr
     });
 
     return () => {
-      if (envTimerRef.current !== null) window.clearTimeout(envTimerRef.current);
-      if (prefsTimerRef.current !== null) window.clearTimeout(prefsTimerRef.current);
+      if (envTimerRef.current !== null) {
+        window.clearTimeout(envTimerRef.current);
+        envTimerRef.current = null;
+        if (envLatestRef.current) {
+          const cur = envLatestRef.current;
+          void desktopApi
+            .saveEnvSettings({
+              port: cur.port,
+              host: cur.host,
+              enable_ipv6: cur.enable_ipv6,
+              trust_lan: cur.trust_lan,
+              log_level: cur.log_level,
+              quota_alert_enabled: cur.quota_alert_enabled,
+              apns_enabled: cur.apns_enabled,
+              live_activity_push_enabled: cur.live_activity_push_enabled,
+            })
+            .catch(() => {});
+        }
+      }
+      if (prefsTimerRef.current !== null) {
+        window.clearTimeout(prefsTimerRef.current);
+        prefsTimerRef.current = null;
+        if (prefsLatestRef.current) {
+          void desktopApi.saveAppPreferences(prefsLatestRef.current).catch(() => {});
+        }
+      }
     };
   }, []);
+
+  // 切换 mgy 路径后清空旧检查/更新结果，防止拿 A 的检查结果更新 B
+  useEffect(() => {
+    setUpdateInfo(null);
+    setApplyResult(null);
+  }, [overview?.mgy_path, prefs?.mgy_path]);
 
   const flushEnvSave = useCallback(
     async (target: EnvSettings) => {
@@ -212,6 +243,7 @@ export function SettingsPage({ overview, onSaved, onRestart, onStopGateway }: Pr
       const res = await desktopApi.applyMgyUpdate();
       setApplyResult(res);
       if (res.updated || res.up_to_date) {
+        setUpdateInfo(null);
         onSaved();
       }
     } catch (e) {
@@ -444,6 +476,7 @@ export function SettingsPage({ overview, onSaved, onRestart, onStopGateway }: Pr
                   overview?.ownership === "running_managed" && (
                     <button
                       className="btn btn-sm btn-danger"
+                      disabled={busy}
                       onClick={onStopGateway}
                     >
                       <Square size={12} />
@@ -455,11 +488,24 @@ export function SettingsPage({ overview, onSaved, onRestart, onStopGateway }: Pr
                   overview?.ownership === "running_managed" && (
                     <button
                       className="btn btn-sm btn-primary"
-                      onClick={onRestart}
+                      disabled={busy}
+                      onClick={() => {
+                        setApplyResult((prev) =>
+                          prev ? { ...prev, restart_required: false } : prev,
+                        );
+                        onRestart();
+                      }}
                     >
                       <RefreshCw size={13} />
                       立即重启网关生效
                     </button>
+                  )}
+                {applyResult.updated &&
+                  applyResult.restart_required &&
+                  overview?.ownership === "running_external" && (
+                    <span className="section-hint">
+                      当前网关为外部实例，请在「运行总览」接管或手动重启外部 mgy 后生效。
+                    </span>
                   )}
               </div>
             </div>
@@ -486,6 +532,7 @@ export function SettingsPage({ overview, onSaved, onRestart, onStopGateway }: Pr
             {envDirtyRestart && overview?.ownership === "running_managed" && (
               <button
                 className="btn btn-sm"
+                disabled={busy}
                 onClick={() => {
                   setEnvDirtyRestart(false);
                   onRestart();

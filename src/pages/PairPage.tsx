@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import {
   AlertTriangle,
@@ -34,13 +34,16 @@ export function PairPage({ overview, onStartGateway, onPaired }: Props) {
   const [waitStatus, setWaitStatus] = useState<"idle" | "waiting" | PairWaitStatus>("idle");
   const [waitResult, setWaitResult] = useState<PairWaitResult | null>(null);
 
-  // 递增代际号，确保切换页面或重新生成配对码后丢弃旧等待结果的回写
+  // 递增代际号与挂载标记，防止切换页面、重生成或断线抖动造成 loading 卡死或陈旧回写
   const waitSeqRef = useRef(0);
+  const mountedRef = useRef(true);
   const onPairedRef = useRef(onPaired);
   onPairedRef.current = onPaired;
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       waitSeqRef.current += 1;
       void desktopApi.cancelPairWait().catch(() => {});
     };
@@ -50,8 +53,41 @@ export function PairPage({ overview, onStartGateway, onPaired }: Props) {
     if (!overview?.gateway_online) {
       waitSeqRef.current += 1;
       void desktopApi.cancelPairWait().catch(() => {});
+      setLoading(false);
+      setSession(null);
+      setQrDataUrl("");
+      setRemainingSec(0);
+      setWaitStatus("idle");
+      setWaitResult(null);
     }
   }, [overview?.gateway_online]);
+
+  const startWaiting = useCallback((sessionId: string, timeoutSec: number, mySeq: number) => {
+    const clamped = Math.max(15, Math.min(300, timeoutSec));
+    setWaitStatus("waiting");
+    setWaitResult(null);
+    void desktopApi
+      .waitPairingSession(sessionId, clamped)
+      .then((res) => {
+        if (!mountedRef.current || waitSeqRef.current !== mySeq || res.status === "cancelled") {
+          return;
+        }
+        setWaitResult(res);
+        setWaitStatus(res.status);
+        if (res.status === "paired") {
+          onPairedRef.current();
+        }
+      })
+      .catch((e) => {
+        if (!mountedRef.current || waitSeqRef.current !== mySeq) return;
+        setWaitResult({
+          status: "failed",
+          device: null,
+          message: String(e),
+        });
+        setWaitStatus("failed");
+      });
+  }, []);
 
   const issueCode = async () => {
     waitSeqRef.current += 1;
@@ -64,18 +100,20 @@ export function PairPage({ overview, onStartGateway, onPaired }: Props) {
 
     try {
       await desktopApi.cancelPairWait().catch(() => {});
-      const s = await desktopApi.createPairingSession();
-      if (waitSeqRef.current !== mySeq) return;
+      if (!mountedRef.current || waitSeqRef.current !== mySeq) return;
 
-      setSession(s);
+      const s = await desktopApi.createPairingSession();
+      if (!mountedRef.current || waitSeqRef.current !== mySeq) return;
+
       const dataUrl = await QRCode.toDataURL(s.uri, {
         width: 448,
         margin: 2,
         errorCorrectionLevel: "M",
         color: { dark: "#0f172a", light: "#ffffff" },
       });
-      if (waitSeqRef.current !== mySeq) return;
+      if (!mountedRef.current || waitSeqRef.current !== mySeq) return;
 
+      setSession(s);
       setQrDataUrl(dataUrl);
       const expMs = Date.parse(s.expires_at);
       let initialSec = s.expires_in_seconds > 0 ? s.expires_in_seconds : 300;
@@ -85,39 +123,24 @@ export function PairPage({ overview, onStartGateway, onPaired }: Props) {
       }
       setRemainingSec(initialSec);
 
-      // 两步式等待：支持 pair.v1 时后台自动监听手机扫码回执，不阻塞二维码展示
       if (s.supports_wait && s.session_id) {
-        const waitTimeout = Math.max(15, Math.min(300, initialSec));
-        setWaitStatus("waiting");
-        void desktopApi
-          .waitPairingSession(s.session_id, waitTimeout)
-          .then((res) => {
-            if (waitSeqRef.current !== mySeq || res.status === "cancelled") return;
-            setWaitResult(res);
-            setWaitStatus(res.status);
-            if (res.status === "paired") {
-              onPairedRef.current();
-            }
-          })
-          .catch((e) => {
-            if (waitSeqRef.current !== mySeq) return;
-            setWaitResult({
-              status: "failed",
-              device: null,
-              message: String(e),
-            });
-            setWaitStatus("failed");
-          });
+        startWaiting(s.session_id, initialSec, mySeq);
       }
     } catch (e) {
-      if (waitSeqRef.current === mySeq) {
+      if (mountedRef.current && waitSeqRef.current === mySeq) {
         setError(String(e));
       }
     } finally {
-      if (waitSeqRef.current === mySeq) {
+      if (mountedRef.current) {
         setLoading(false);
       }
     }
+  };
+
+  const handleResumeWait = () => {
+    if (!session?.session_id || remainingSec <= 0) return;
+    waitSeqRef.current += 1;
+    startWaiting(session.session_id, remainingSec, waitSeqRef.current);
   };
 
   useEffect(() => {
@@ -166,11 +189,9 @@ export function PairPage({ overview, onStartGateway, onPaired }: Props) {
     );
   }
 
+  // 普通等待超时且配对码仍在有效期内时，不置灰二维码、允许继续等待同一会话
   const isExpiredOrDone =
-    waitStatus === "paired" ||
-    waitStatus === "expired" ||
-    waitStatus === "timeout" ||
-    remainingSec === 0;
+    waitStatus === "paired" || waitStatus === "expired" || remainingSec === 0;
 
   return (
     <div>
@@ -213,18 +234,42 @@ export function PairPage({ overview, onStartGateway, onPaired }: Props) {
         </div>
       )}
 
-      {(waitStatus === "expired" || waitStatus === "timeout") && waitResult && (
+      {waitStatus === "expired" && waitResult && (
         <div className="banner banner-warn">
           <div className="banner-body">
             <AlertTriangle size={18} style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }} />
             <div>
-              <div className="banner-title">当前配对码已失效</div>
+              <div className="banner-title">当前配对码已过期</div>
               <div className="banner-desc">{waitResult.message}</div>
             </div>
           </div>
           <button className="btn btn-sm" disabled={loading} onClick={() => void issueCode()}>
             重新生成
           </button>
+        </div>
+      )}
+
+      {waitStatus === "timeout" && waitResult && (
+        <div className="banner banner-warn">
+          <div className="banner-body">
+            <Clock size={18} style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }} />
+            <div>
+              <div className="banner-title">
+                {remainingSec > 0 ? "等待回执超时，配对码仍有效" : "当前配对码已过期"}
+              </div>
+              <div className="banner-desc">{waitResult.message}</div>
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+            {remainingSec > 0 && session?.session_id && (
+              <button className="btn btn-sm" disabled={loading} onClick={handleResumeWait}>
+                继续等待扫码
+              </button>
+            )}
+            <button className="btn btn-sm btn-ghost" disabled={loading} onClick={() => void issueCode()}>
+              重新生成
+            </button>
+          </div>
         </div>
       )}
 

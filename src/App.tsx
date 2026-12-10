@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   ExternalLink,
@@ -43,6 +43,14 @@ function BrandIcon() {
   );
 }
 
+function mergeLogsBySeq(existing: LogEntry[], incoming: LogEntry[]): LogEntry[] {
+  const bySeq = new Map<number, LogEntry>();
+  for (const item of existing) bySeq.set(item.seq, item);
+  for (const item of incoming) bySeq.set(item.seq, item);
+  const sorted = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+  return sorted.length > 2000 ? sorted.slice(sorted.length - 2000) : sorted;
+}
+
 export function App() {
   const [tab, setTab] = useState<TabId>("overview");
   const [overview, setOverview] = useState<GatewayOverview | null>(null);
@@ -55,70 +63,109 @@ export function App() {
     return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   });
 
+  // 防止轮询堆积以及旧请求乱序覆盖最新状态
+  const overviewSeqRef = useRef(0);
+  const overviewInFlightRef = useRef(false);
+  const actionBusyRef = useRef(false);
+
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem("mgy-desktop-theme", theme);
   }, [theme]);
 
-  const refreshOverview = useCallback(async (checkService = false) => {
+  const refreshOverview = useCallback(async (checkService = false, isPoll = false) => {
+    if (isPoll && (overviewInFlightRef.current || actionBusyRef.current)) {
+      return;
+    }
+    overviewSeqRef.current += 1;
+    const mySeq = overviewSeqRef.current;
+    overviewInFlightRef.current = true;
     try {
       const next = await desktopApi.getOverview(checkService);
-      setOverview(next);
+      if (overviewSeqRef.current === mySeq) {
+        setOverview(next);
+      }
     } catch (e) {
-      setActionError(String(e));
+      if (!isPoll && overviewSeqRef.current === mySeq) {
+        setActionError(String(e));
+      }
+    } finally {
+      if (overviewSeqRef.current === mySeq) {
+        overviewInFlightRef.current = false;
+      }
     }
   }, []);
 
   useEffect(() => {
-    void refreshOverview(true);
-    void desktopApi.getLogs().then(setLogs).catch(() => {});
+    let disposed = false;
+    void refreshOverview(true, false);
+    void desktopApi
+      .getLogs()
+      .then((initial) => {
+        if (!disposed) {
+          setLogs((prev) => mergeLogsBySeq(prev, initial));
+        }
+      })
+      .catch(() => {});
 
     let unlisten: (() => void) | null = null;
     void desktopApi
       .onLog((entry) => {
-        setLogs((prev) => {
-          const next = [...prev, entry];
-          return next.length > 2000 ? next.slice(next.length - 2000) : next;
-        });
+        if (disposed) return;
+        setLogs((prev) => mergeLogsBySeq(prev, [entry]));
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       });
 
     const interval = window.setInterval(() => {
-      void refreshOverview(false);
+      void refreshOverview(false, true);
     }, 4000);
 
     return () => {
+      disposed = true;
       window.clearInterval(interval);
       if (unlisten) unlisten();
     };
   }, [refreshOverview]);
 
   const runAction = async (fn: () => Promise<GatewayOverview>) => {
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setBusy(true);
     setActionError(null);
+    // 递增序号，丢弃动作开始前已发出的陈旧轮询结果
+    overviewSeqRef.current += 1;
     try {
       const next = await fn();
+      overviewSeqRef.current += 1;
       setOverview(next);
     } catch (e) {
       setActionError(String(e));
-      await refreshOverview(false);
+      await refreshOverview(false, false);
     } finally {
+      actionBusyRef.current = false;
       setBusy(false);
     }
   };
 
   const handleUninstallService = async () => {
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setBusy(true);
     setActionError(null);
     try {
       await desktopApi.uninstallOsService();
-      await refreshOverview(true);
+      await refreshOverview(true, false);
     } catch (e) {
       setActionError(String(e));
-      await refreshOverview(true);
+      await refreshOverview(true, false);
     } finally {
+      actionBusyRef.current = false;
       setBusy(false);
     }
   };
@@ -277,7 +324,7 @@ export function App() {
             <OverviewPage
               overview={overview}
               busy={busy}
-              onRefresh={() => void refreshOverview(true)}
+              onRefresh={() => void refreshOverview(true, false)}
               onTakeover={() => void runAction(desktopApi.takeoverExternalGateway)}
               onUninstallService={() => void handleUninstallService()}
               onGoToSettings={() => setTab("settings")}
@@ -287,21 +334,22 @@ export function App() {
             <PairPage
               overview={overview}
               onStartGateway={() => void runAction(desktopApi.startGateway)}
-              onPaired={() => void refreshOverview(false)}
+              onPaired={() => void refreshOverview(false, false)}
             />
           )}
           {tab === "devices" && (
             <DevicesPage
               overview={overview}
               onGoToPair={() => setTab("pair")}
-              onDevicesChanged={() => void refreshOverview(false)}
+              onDevicesChanged={() => void refreshOverview(false, false)}
             />
           )}
           {tab === "logs" && <LogsPage logs={logs} onClear={() => void handleClearLogs()} />}
           {tab === "settings" && (
             <SettingsPage
               overview={overview}
-              onSaved={() => void refreshOverview(false)}
+              busy={busy}
+              onSaved={() => void refreshOverview(false, false)}
               onRestart={() => void runAction(desktopApi.restartGateway)}
               onStopGateway={() => void runAction(desktopApi.stopGateway)}
             />

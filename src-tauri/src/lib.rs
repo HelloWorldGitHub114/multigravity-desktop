@@ -108,8 +108,11 @@ async fn wait_pairing_session(
 }
 
 #[tauri::command]
-fn cancel_pair_wait(state: State<'_, AppState>) {
-    state.manager.cancel_pair_wait();
+async fn cancel_pair_wait(state: State<'_, AppState>) -> Result<(), String> {
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || mgr.cancel_pair_wait())
+        .await
+        .map_err(|e| format!("task join error: {e}"))
 }
 
 #[tauri::command]
@@ -393,8 +396,11 @@ pub fn run() {
                     match event.id.as_ref() {
                         "open" => ensure_main_window(app),
                         "workbench" => {
-                            let url = mgr.get_overview(false).workbench_url;
-                            let _ = app.opener().open_url(url, None::<&str>);
+                            let h = app.clone();
+                            std::thread::spawn(move || {
+                                let url = mgr.get_overview(false).workbench_url;
+                                let _ = h.opener().open_url(url, None::<&str>);
+                            });
                         }
                         "start" => {
                             let h = app.clone();
@@ -416,9 +422,12 @@ pub fn run() {
                         }
                         "quit" => {
                             tray_allow_exit.store(true, Ordering::SeqCst);
-                            mgr.cancel_pair_wait();
-                            let _ = mgr.stop_managed(Some(app));
-                            app.exit(0);
+                            let h = app.clone();
+                            std::thread::spawn(move || {
+                                mgr.cancel_pair_wait();
+                                let _ = mgr.stop_managed(Some(&h));
+                                h.exit(0);
+                            });
                         }
                         _ => {}
                     }

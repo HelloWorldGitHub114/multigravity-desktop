@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw, ShieldCheck, Smartphone, Trash2 } from "lucide-react";
 import { desktopApi } from "../lib/api";
 import type { GatewayOverview, PairedDeviceView } from "../lib/types";
@@ -19,12 +19,28 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
   const [confirmClearAll, setConfirmClearAll] = useState(false);
   const [clearingAll, setClearingAll] = useState(false);
 
+  const loadSeqRef = useRef(0);
+
   const supportsDevicesV1 = Boolean(
     overview?.mgy_found && overview?.capabilities.includes("devices.v1"),
   );
-  const canLoad = Boolean(overview?.gateway_online || supportsDevicesV1);
+  const canLoad = Boolean(supportsDevicesV1);
+
+  const devicesFingerprint = useMemo(
+    () => devices.map((d) => d.id).join(","),
+    [devices],
+  );
+
+  // 数据目录、在线来源或设备集合发生变化时重置确认态，避免对旧集合误触发清空
+  useEffect(() => {
+    setConfirmClearAll(false);
+    setConfirmId(null);
+  }, [overview?.data_dir, listSource, devicesFingerprint]);
 
   const load = useCallback(async () => {
+    loadSeqRef.current += 1;
+    const mySeq = loadSeqRef.current;
+
     if (!canLoad) {
       setDevices([]);
       setListSource(null);
@@ -34,18 +50,25 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
     setError(null);
     try {
       const res = await desktopApi.listDevices();
+      if (loadSeqRef.current !== mySeq) return;
       setDevices(res.devices);
       setListSource(res.source);
     } catch (e) {
+      if (loadSeqRef.current !== mySeq) return;
       setError(String(e));
+      setListSource(null);
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === mySeq) {
+        setLoading(false);
+      }
     }
   }, [canLoad]);
 
   useEffect(() => {
     void load();
-  }, [load, overview?.gateway_online]);
+  }, [load, overview?.gateway_online, overview?.data_dir]);
+
+  const actionLocked = loading || clearingAll || revokingId !== null;
 
   const handleRevoke = async (id: string) => {
     setRevokingId(id);
@@ -90,8 +113,12 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
       <div className="panel">
         <div className="empty-state">
           <Smartphone size={30} style={{ color: "var(--text-muted)" }} />
-          <div className="empty-title">网关未运行</div>
-          <div className="empty-desc">启动本地网关后即可查看并在线吊销已配对设备。</div>
+          <div className="empty-title">
+            {overview?.mgy_found ? "请升级官方 mgy" : "未找到官方 mgy"}
+          </div>
+          <div className="empty-desc">
+            升级至支持 `devices.v1` 的官方 mgy 后，无论网关在线或离线均可直接查看并吊销已配对设备。
+          </div>
         </div>
       </div>
     );
@@ -130,7 +157,7 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
               <>
                 <button
                   className="btn btn-sm btn-danger"
-                  disabled={clearingAll}
+                  disabled={actionLocked}
                   onClick={() => void handleClearAll()}
                 >
                   {clearingAll ? "正在清空..." : "确认清空全部"}
@@ -147,7 +174,7 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
               <button
                 className="btn btn-sm btn-ghost"
                 style={{ color: "var(--danger)" }}
-                disabled={loading}
+                disabled={actionLocked}
                 onClick={() => setConfirmClearAll(true)}
               >
                 <Trash2 size={13} />
@@ -155,7 +182,7 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
               </button>
             )
           )}
-          <button className="btn btn-sm" disabled={loading} onClick={() => void load()}>
+          <button className="btn btn-sm" disabled={actionLocked} onClick={() => void load()}>
             <RefreshCw size={13} />
             刷新列表
           </button>
@@ -223,13 +250,14 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
                       <div style={{ display: "inline-flex", gap: 6 }}>
                         <button
                           className="btn btn-sm btn-danger"
-                          disabled={revokingId === dev.id}
+                          disabled={actionLocked}
                           onClick={() => void handleRevoke(dev.id)}
                         >
                           确认吊销
                         </button>
                         <button
                           className="btn btn-sm btn-ghost"
+                          disabled={revokingId === dev.id}
                           onClick={() => setConfirmId(null)}
                         >
                           取消
@@ -239,6 +267,7 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
                       <button
                         className="btn btn-sm btn-ghost"
                         style={{ color: "var(--danger)" }}
+                        disabled={actionLocked}
                         onClick={() => setConfirmId(dev.id)}
                       >
                         <Trash2 size={13} />

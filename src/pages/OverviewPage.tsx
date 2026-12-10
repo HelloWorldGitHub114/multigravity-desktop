@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -33,6 +33,20 @@ export function OverviewPage({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [confirmTakeover, setConfirmTakeover] = useState(false);
   const [confirmUninstall, setConfirmUninstall] = useState(false);
+
+  // 目标网关或后台服务身份变化时自动重置二次确认态，防止跨目标误触发
+  useEffect(() => {
+    setConfirmTakeover(false);
+  }, [overview?.ownership, overview?.gateway_id, overview?.data_dir]);
+
+  useEffect(() => {
+    setConfirmUninstall(false);
+  }, [
+    overview?.service_installed,
+    overview?.service_name,
+    overview?.service_backend,
+    overview?.data_dir,
+  ]);
 
   const copyText = async (key: string, text: string) => {
     try {
