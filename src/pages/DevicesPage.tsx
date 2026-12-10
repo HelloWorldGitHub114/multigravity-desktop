@@ -6,10 +6,16 @@ import type { GatewayOverview, PairedDeviceView } from "../lib/types";
 interface Props {
   overview: GatewayOverview | null;
   onGoToPair: () => void;
+  onGoToUpdate: () => void;
   onDevicesChanged: () => void;
 }
 
-export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
+export function DevicesPage({
+  overview,
+  onGoToPair,
+  onGoToUpdate,
+  onDevicesChanged,
+}: Props) {
   const [devices, setDevices] = useState<PairedDeviceView[]>([]);
   const [listSource, setListSource] = useState<"online" | "offline" | null>(null);
   const [loading, setLoading] = useState(false);
@@ -20,18 +26,15 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
   const [clearingAll, setClearingAll] = useState(false);
 
   const loadSeqRef = useRef(0);
-
   const supportsDevicesV1 = Boolean(
     overview?.mgy_found && overview?.capabilities.includes("devices.v1"),
   );
-  const canLoad = Boolean(supportsDevicesV1);
 
   const devicesFingerprint = useMemo(
     () => devices.map((d) => d.id).join(","),
     [devices],
   );
 
-  // 数据目录、在线来源或设备集合发生变化时重置确认态，避免对旧集合误触发清空
   useEffect(() => {
     setConfirmClearAll(false);
     setConfirmId(null);
@@ -41,7 +44,7 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
     loadSeqRef.current += 1;
     const mySeq = loadSeqRef.current;
 
-    if (!canLoad) {
+    if (!supportsDevicesV1) {
       setDevices([]);
       setListSource(null);
       return;
@@ -62,7 +65,7 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
         setLoading(false);
       }
     }
-  }, [canLoad]);
+  }, [supportsDevicesV1]);
 
   useEffect(() => {
     void load();
@@ -108,17 +111,20 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
     return new Date(ms).toLocaleString("zh-CN", { hour12: false });
   };
 
-  if (!canLoad) {
+  if (!supportsDevicesV1) {
     return (
       <div className="panel">
         <div className="empty-state">
           <Smartphone size={30} style={{ color: "var(--text-muted)" }} />
           <div className="empty-title">
-            {overview?.mgy_found ? "请升级官方 mgy" : "未找到官方 mgy"}
+            {overview?.mgy_found ? "当前 mgy 版本不支持设备管理" : "未找到官方 mgy"}
           </div>
           <div className="empty-desc">
-            升级至支持 `devices.v1` 的官方 mgy 后，无论网关在线或离线均可直接查看并吊销已配对设备。
+            升级至最新版官方 mgy 后，无论网关在线或离线均可直接查看并吊销已配对设备。
           </div>
+          <button className="btn btn-primary btn-sm" onClick={onGoToUpdate}>
+            前往更新
+          </button>
         </div>
       </div>
     );
@@ -138,29 +144,22 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
       )}
 
       <div className="section-header">
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <h2 className="section-title tabular">已授权设备（{devices.length}）</h2>
-          {listSource === "online" && (
-            <span className="pill pill-ok" style={{ textTransform: "none" }}>
-              在线同步
-            </span>
-          )}
           {listSource === "offline" && (
-            <span className="pill pill-warn" style={{ textTransform: "none" }}>
-              离线读取
-            </span>
+            <span className="section-hint">网关未运行，显示本地记录</span>
           )}
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          {devices.length > 0 && supportsDevicesV1 && (
-            confirmClearAll ? (
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          {devices.length > 0 &&
+            (confirmClearAll ? (
               <>
                 <button
-                  className="btn btn-sm btn-danger"
+                  className="btn btn-sm btn-danger-solid"
                   disabled={actionLocked}
                   onClick={() => void handleClearAll()}
                 >
-                  {clearingAll ? "正在清空..." : "确认清空全部"}
+                  {clearingAll ? "正在清空…" : "确认清空全部"}
                 </button>
                 <button
                   className="btn btn-sm btn-ghost"
@@ -180,11 +179,15 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
                 <Trash2 size={13} />
                 清空全部
               </button>
-            )
-          )}
-          <button className="btn btn-sm" disabled={actionLocked} onClick={() => void load()}>
-            <RefreshCw size={13} />
-            刷新列表
+            ))}
+          <button
+            className="btn btn-sm btn-ghost btn-icon"
+            title="刷新列表"
+            aria-label="刷新列表"
+            disabled={actionLocked}
+            onClick={() => void load()}
+          >
+            <RefreshCw size={13} className={loading ? "spin" : undefined} />
           </button>
         </div>
       </div>
@@ -195,7 +198,7 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
             <Smartphone size={30} style={{ color: "var(--text-muted)" }} />
             <div className="empty-title">暂无已配对设备</div>
             <div className="empty-desc">
-              前往「扫码配对」生成高清二维码，使用手机端扫描即可完成授权。
+              前往「扫码配对」生成二维码，使用手机 App 扫描即可完成授权。
             </div>
             <button className="btn btn-primary btn-sm" onClick={onGoToPair}>
               去扫码配对
@@ -207,9 +210,9 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
               <tr>
                 <th>设备名称</th>
                 <th>平台</th>
-                <th>加密状态</th>
+                <th>加密</th>
                 <th>最近活跃</th>
-                <th style={{ width: 150, textAlign: "right" }}>操作</th>
+                <th style={{ width: "auto", textAlign: "right", whiteSpace: "nowrap" }}>操作</th>
               </tr>
             </thead>
             <tbody>
@@ -234,7 +237,7 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
                         E2EE
                       </span>
                     ) : (
-                      <span className="pill pill-muted">标准</span>
+                      <span style={{ color: "var(--text-muted)", fontSize: 12 }}>未加密</span>
                     )}
                   </td>
                   <td className="tabular" style={{ color: "var(--text-secondary)" }}>
@@ -245,11 +248,11 @@ export function DevicesPage({ overview, onGoToPair, onDevicesChanged }: Props) {
                       </div>
                     )}
                   </td>
-                  <td style={{ textAlign: "right" }}>
+                  <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
                     {confirmId === dev.id ? (
                       <div style={{ display: "inline-flex", gap: 6 }}>
                         <button
-                          className="btn btn-sm btn-danger"
+                          className="btn btn-sm btn-danger-solid"
                           disabled={actionLocked}
                           onClick={() => void handleRevoke(dev.id)}
                         >

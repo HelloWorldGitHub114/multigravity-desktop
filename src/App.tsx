@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
-  ExternalLink,
+  Loader2,
+  Monitor,
   Moon,
   Play,
   QrCode,
@@ -12,8 +13,14 @@ import {
   Sun,
   Terminal,
 } from "lucide-react";
+import multigravityLogo from "./assets/multigravity.svg";
 import { desktopApi } from "./lib/api";
-import type { GatewayOverview, LogEntry } from "./lib/types";
+import type {
+  GatewayOverview,
+  LogEntry,
+  UpdateApplyView,
+  UpdateCheckView,
+} from "./lib/types";
 import { OverviewPage } from "./pages/OverviewPage";
 import { PairPage } from "./pages/PairPage";
 import { DevicesPage } from "./pages/DevicesPage";
@@ -21,6 +28,8 @@ import { LogsPage } from "./pages/LogsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 
 type TabId = "overview" | "pair" | "devices" | "logs" | "settings";
+type ThemeMode = "system" | "light" | "dark";
+type ActiveOp = "start" | "stop" | "restart" | "takeover" | "uninstall" | "update" | null;
 
 const TAB_TITLES: Record<TabId, string> = {
   overview: "运行总览",
@@ -30,18 +39,7 @@ const TAB_TITLES: Record<TabId, string> = {
   settings: "设置",
 };
 
-function BrandIcon() {
-  return (
-    <svg className="brand-mark" viewBox="0 0 128 128" aria-hidden="true">
-      <rect x="8" y="8" width="112" height="112" rx="28" fill="#1E3A8A" />
-      <rect x="14" y="14" width="100" height="100" rx="22" fill="#2563EB" />
-      <path d="M28 84 L56 34 L72 34 L100 84 L83 84 L64 49 L45 84 Z" fill="#FFFFFF" />
-      <rect x="46" y="76" width="36" height="11" rx="5.5" fill="#38BDF8" />
-      <circle cx="94" cy="34" r="10" fill="#1E3A8A" />
-      <circle cx="94" cy="34" r="7" fill="#10B981" />
-    </svg>
-  );
-}
+const UPDATE_CACHE_TTL_MS = 10 * 60 * 1000;
 
 function mergeLogsBySeq(existing: LogEntry[], incoming: LogEntry[]): LogEntry[] {
   const bySeq = new Map<number, LogEntry>();
@@ -51,27 +49,71 @@ function mergeLogsBySeq(existing: LogEntry[], incoming: LogEntry[]): LogEntry[] 
   return sorted.length > 2000 ? sorted.slice(sorted.length - 2000) : sorted;
 }
 
+export function formatGatewayStatusLabel(overview: GatewayOverview | null): string {
+  if (!overview?.gateway_online) return "已停止";
+  return overview.ownership === "running_managed" ? "托管运行中" : "外部实例运行中";
+}
+
 export function App() {
   const [tab, setTab] = useState<TabId>("overview");
   const [overview, setOverview] = useState<GatewayOverview | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [busy, setBusy] = useState(false);
+  const [activeOp, setActiveOp] = useState<ActiveOp>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [theme, setTheme] = useState<"light" | "dark">(() => {
+  const [appVersion, setAppVersion] = useState<string>("0.1.0");
+  const [pendingRestart, setPendingRestart] = useState(false);
+
+  // 共享更新检查缓存（10 分钟有效），供侧边栏小圆点与设置页状态机共用
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckView | null>(null);
+  const [updateCheckedAt, setUpdateCheckedAt] = useState<number>(0);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateCheckError, setUpdateCheckError] = useState<string | null>(null);
+  const [settingsCheckNonce, setSettingsCheckNonce] = useState(0);
+
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem("mgy-desktop-theme");
-    if (saved === "dark" || saved === "light") return saved;
-    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    if (saved === "light" || saved === "dark" || saved === "system") return saved;
+    return "system";
   });
 
-  // 防止轮询堆积以及旧请求乱序覆盖最新状态
   const overviewSeqRef = useRef(0);
   const overviewInFlightRef = useRef(false);
   const actionBusyRef = useRef(false);
+  const startupUpdateCheckedRef = useRef(false);
+  const busy = activeOp !== null;
 
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-    localStorage.setItem("mgy-desktop-theme", theme);
-  }, [theme]);
+    void desktopApi.getAppVersion().then(setAppVersion);
+  }, []);
+
+  // 三档主题：跟随系统 / 浅色 / 深色，跟随系统时响应系统外观切换
+  useEffect(() => {
+    localStorage.setItem("mgy-desktop-theme", themeMode);
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      const resolved = themeMode === "system" ? (mq.matches ? "dark" : "light") : themeMode;
+      document.documentElement.setAttribute("data-theme", resolved);
+    };
+    apply();
+    if (themeMode === "system") {
+      mq.addEventListener("change", apply);
+      return () => mq.removeEventListener("change", apply);
+    }
+    return undefined;
+  }, [themeMode]);
+
+  const cycleTheme = () => {
+    setThemeMode((prev) =>
+      prev === "system" ? "light" : prev === "light" ? "dark" : "system",
+    );
+  };
+
+  const themeTitle =
+    themeMode === "system"
+      ? "外观：跟随系统（点击切换浅色）"
+      : themeMode === "light"
+        ? "外观：浅色（点击切换深色）"
+        : "外观：深色（点击切换跟随系统）";
 
   const refreshOverview = useCallback(async (checkService = false, isPoll = false) => {
     if (isPoll && (overviewInFlightRef.current || actionBusyRef.current)) {
@@ -95,6 +137,39 @@ export function App() {
       }
     }
   }, []);
+
+  const checkForMgyUpdate = useCallback(
+    async (force = false) => {
+      if (checkingUpdate) return;
+      if (!force && updateCheck && Date.now() - updateCheckedAt < UPDATE_CACHE_TTL_MS) {
+        return;
+      }
+      setCheckingUpdate(true);
+      setUpdateCheckError(null);
+      try {
+        const res = await desktopApi.checkMgyUpdate();
+        setUpdateCheck(res);
+        setUpdateCheckedAt(Date.now());
+      } catch (e) {
+        setUpdateCheckError(String(e));
+      } finally {
+        setCheckingUpdate(false);
+      }
+    },
+    [checkingUpdate, updateCheck, updateCheckedAt],
+  );
+
+  // 启动后检测到 mgy 且支持 update.v1 时静默检查一次更新
+  useEffect(() => {
+    if (
+      !startupUpdateCheckedRef.current &&
+      overview?.mgy_found &&
+      overview.capabilities.includes("update.v1")
+    ) {
+      startupUpdateCheckedRef.current = true;
+      void checkForMgyUpdate(false);
+    }
+  }, [overview?.mgy_found, overview?.capabilities, checkForMgyUpdate]);
 
   useEffect(() => {
     let disposed = false;
@@ -126,37 +201,46 @@ export function App() {
       void refreshOverview(false, true);
     }, 4000);
 
+    // 窗口重新获得焦点时自动静默刷新一次完整服务状态，替代手动“刷新状态”按钮
+    const onFocus = () => {
+      void refreshOverview(true, true);
+    };
+    window.addEventListener("focus", onFocus);
+
     return () => {
       disposed = true;
       window.clearInterval(interval);
+      window.removeEventListener("focus", onFocus);
       if (unlisten) unlisten();
     };
   }, [refreshOverview]);
 
-  const runAction = async (fn: () => Promise<GatewayOverview>) => {
+  const runAction = async (op: Exclude<ActiveOp, null>, fn: () => Promise<GatewayOverview>) => {
     if (actionBusyRef.current) return;
     actionBusyRef.current = true;
-    setBusy(true);
+    setActiveOp(op);
     setActionError(null);
-    // 递增序号，丢弃动作开始前已发出的陈旧轮询结果
     overviewSeqRef.current += 1;
     try {
       const next = await fn();
       overviewSeqRef.current += 1;
       setOverview(next);
+      if (op === "restart" || op === "stop") {
+        setPendingRestart(false);
+      }
     } catch (e) {
       setActionError(String(e));
       await refreshOverview(false, false);
     } finally {
       actionBusyRef.current = false;
-      setBusy(false);
+      setActiveOp(null);
     }
   };
 
   const handleUninstallService = async () => {
     if (actionBusyRef.current) return;
     actionBusyRef.current = true;
-    setBusy(true);
+    setActiveOp("uninstall");
     setActionError(null);
     try {
       await desktopApi.uninstallOsService();
@@ -166,7 +250,56 @@ export function App() {
       await refreshOverview(true, false);
     } finally {
       actionBusyRef.current = false;
-      setBusy(false);
+      setActiveOp(null);
+    }
+  };
+
+  // 在 actionBusyRef 锁内串行执行更新或「停止网关 → 更新 → 自动重启」，防轮询中途回写闪烁
+  const runUpdateFlow = async (withStopRestart: boolean): Promise<UpdateApplyView> => {
+    if (actionBusyRef.current) {
+      throw new Error("当前有其他操作正在执行，请稍候。");
+    }
+    actionBusyRef.current = true;
+    setActiveOp("update");
+    setActionError(null);
+    overviewSeqRef.current += 1;
+    try {
+      const res = withStopRestart
+        ? await desktopApi.stopAndApplyMgyUpdate()
+        : await desktopApi.applyMgyUpdate();
+      await refreshOverview(false, false);
+      if (res.updated || res.up_to_date) {
+        setUpdateCheck({
+          current_version: res.latest_version || res.current_version,
+          latest_version: res.latest_version || res.current_version,
+          tag: "",
+          release_tag: "",
+          channel: "stable",
+          up_to_date: true,
+          update_available: false,
+          install_source: res.install_source,
+          upgrade_command: res.upgrade_command,
+          release_url: "https://github.com/GHSaiMo/antigravity-mobile/releases/latest",
+          message: res.message,
+        });
+        setUpdateCheckedAt(Date.now());
+      }
+      if (res.updated && res.restart_required) {
+        setPendingRestart(true);
+      } else if (res.updated) {
+        setPendingRestart(false);
+      }
+      return res;
+    } finally {
+      actionBusyRef.current = false;
+      setActiveOp(null);
+    }
+  };
+
+  const handleGoToSettings = (autoCheck = false) => {
+    setTab("settings");
+    if (autoCheck) {
+      setSettingsCheckNonce((n) => n + 1);
     }
   };
 
@@ -180,25 +313,18 @@ export function App() {
       ? "dot-ok"
       : "dot-warn"
     : "dot-off";
-
-  const statusLabel = overview?.gateway_online
-    ? overview.ownership === "running_managed"
-      ? "受管在线"
-      : "外部实例"
-    : "网关离线";
+  const statusLabel = formatGatewayStatusLabel(overview);
+  const hasUpdateDot = Boolean(updateCheck?.update_available);
 
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="brand">
-          <BrandIcon />
-          <div className="brand-meta">
-            <div className="brand-title">Multigravity</div>
-            <div className="brand-sub">
-              <span className={`dot ${statusDotClass}`} />
-              <span>{statusLabel}</span>
-            </div>
+        <div className="brand" title={`网关状态：${statusLabel}`}>
+          <div className="brand-icon-wrap">
+            <img className="brand-mark" src={multigravityLogo} alt="Multigravity" />
+            <span className={`brand-status-dot ${statusDotClass}`} />
           </div>
+          <div className="brand-title">Multigravity</div>
         </div>
 
         <nav className="nav-list" aria-label="主导航">
@@ -206,51 +332,55 @@ export function App() {
             className={`nav-item ${tab === "overview" ? "active" : ""}`}
             onClick={() => setTab("overview")}
           >
-            <Activity size={16} />
+            <Activity size={15} />
             <span>运行总览</span>
           </button>
           <button
             className={`nav-item ${tab === "pair" ? "active" : ""}`}
             onClick={() => setTab("pair")}
           >
-            <QrCode size={16} />
+            <QrCode size={15} />
             <span>扫码配对</span>
           </button>
           <button
             className={`nav-item ${tab === "devices" ? "active" : ""}`}
             onClick={() => setTab("devices")}
           >
-            <Smartphone size={16} />
+            <Smartphone size={15} />
             <span>已配对设备</span>
-            {overview?.paired_device_count !== null &&
-              overview?.paired_device_count !== undefined && (
-                <span className="nav-badge">{overview.paired_device_count}</span>
-              )}
           </button>
           <button
             className={`nav-item ${tab === "logs" ? "active" : ""}`}
             onClick={() => setTab("logs")}
           >
-            <Terminal size={16} />
+            <Terminal size={15} />
             <span>实时日志</span>
           </button>
           <button
             className={`nav-item ${tab === "settings" ? "active" : ""}`}
             onClick={() => setTab("settings")}
           >
-            <Settings size={16} />
+            <Settings size={15} />
             <span>设置</span>
+            {hasUpdateDot && <span className="nav-dot" title="发现 mgy 新版本" />}
           </button>
         </nav>
 
         <div className="sidebar-footer">
-          <span className="version-caption mono">v0.1.0</span>
+          <span className="version-caption mono">v{appVersion}</span>
           <button
             className="btn btn-ghost btn-icon"
-            title={theme === "dark" ? "切换浅色模式" : "切换深色模式"}
-            onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            title={themeTitle}
+            aria-label={themeTitle}
+            onClick={cycleTheme}
           >
-            {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+            {themeMode === "system" ? (
+              <Monitor size={14} />
+            ) : themeMode === "light" ? (
+              <Sun size={14} />
+            ) : (
+              <Moon size={14} />
+            )}
           </button>
         </div>
       </aside>
@@ -260,43 +390,45 @@ export function App() {
           <h1 className="topbar-title">{TAB_TITLES[tab]}</h1>
 
           <div className="topbar-actions">
-            {overview?.gateway_online && (
-              <button
-                className="btn"
-                onClick={() => desktopApi.openExternalUrl(overview.workbench_url)}
-              >
-                <ExternalLink size={14} />
-                打开工作台
-              </button>
-            )}
-
             {overview?.ownership === "running_managed" ? (
               <>
                 <button
                   className="btn"
                   disabled={busy}
-                  onClick={() => void runAction(desktopApi.restartGateway)}
+                  onClick={() => void runAction("restart", desktopApi.restartGateway)}
                 >
-                  <RotateCw size={14} />
-                  重启
+                  {activeOp === "restart" ? (
+                    <Loader2 size={13} className="spin" />
+                  ) : (
+                    <RotateCw size={13} />
+                  )}
+                  {activeOp === "restart" ? "正在重启…" : "重启"}
                 </button>
                 <button
                   className="btn btn-danger"
                   disabled={busy}
-                  onClick={() => void runAction(desktopApi.stopGateway)}
+                  onClick={() => void runAction("stop", desktopApi.stopGateway)}
                 >
-                  <Square size={13} />
-                  停止
+                  {activeOp === "stop" ? (
+                    <Loader2 size={13} className="spin" />
+                  ) : (
+                    <Square size={12} />
+                  )}
+                  {activeOp === "stop" ? "正在停止…" : "停止"}
                 </button>
               </>
             ) : (
               <button
                 className="btn btn-primary"
                 disabled={busy || !overview?.mgy_found || overview?.ownership === "running_external"}
-                onClick={() => void runAction(desktopApi.startGateway)}
+                onClick={() => void runAction("start", desktopApi.startGateway)}
               >
-                <Play size={14} />
-                {busy ? "处理中..." : "启动网关"}
+                {activeOp === "start" ? (
+                  <Loader2 size={13} className="spin" />
+                ) : (
+                  <Play size={13} />
+                )}
+                {activeOp === "start" ? "正在启动…" : "启动网关"}
               </button>
             )}
           </div>
@@ -324,16 +456,15 @@ export function App() {
             <OverviewPage
               overview={overview}
               busy={busy}
-              onRefresh={() => void refreshOverview(true, false)}
-              onTakeover={() => void runAction(desktopApi.takeoverExternalGateway)}
+              onTakeover={() => void runAction("takeover", desktopApi.takeoverExternalGateway)}
               onUninstallService={() => void handleUninstallService()}
-              onGoToSettings={() => setTab("settings")}
+              onGoToSettings={handleGoToSettings}
+              onGoToDevices={() => setTab("devices")}
             />
           )}
           {tab === "pair" && (
             <PairPage
               overview={overview}
-              onStartGateway={() => void runAction(desktopApi.startGateway)}
               onPaired={() => void refreshOverview(false, false)}
             />
           )}
@@ -341,17 +472,37 @@ export function App() {
             <DevicesPage
               overview={overview}
               onGoToPair={() => setTab("pair")}
+              onGoToUpdate={() => handleGoToSettings(true)}
               onDevicesChanged={() => void refreshOverview(false, false)}
             />
           )}
-          {tab === "logs" && <LogsPage logs={logs} onClear={() => void handleClearLogs()} />}
+          {tab === "logs" && (
+            <LogsPage
+              logs={logs}
+              gatewayOnline={Boolean(overview?.gateway_online)}
+              onClear={() => void handleClearLogs()}
+            />
+          )}
           {tab === "settings" && (
             <SettingsPage
               overview={overview}
               busy={busy}
+              updateCheck={updateCheck}
+              updateCheckedAt={updateCheckedAt}
+              checkingUpdate={checkingUpdate}
+              updateCheckError={updateCheckError}
+              autoCheckNonce={settingsCheckNonce}
+              pendingRestart={pendingRestart}
+              onCheckUpdate={(force) => void checkForMgyUpdate(force)}
+              onApplyUpdate={(withStopRestart) => runUpdateFlow(withStopRestart)}
+              onEnvDirty={() => setPendingRestart(true)}
+              onClearUpdateCache={() => {
+                setUpdateCheck(null);
+                setUpdateCheckedAt(0);
+                setUpdateCheckError(null);
+              }}
               onSaved={() => void refreshOverview(false, false)}
-              onRestart={() => void runAction(desktopApi.restartGateway)}
-              onStopGateway={() => void runAction(desktopApi.stopGateway)}
+              onRestart={() => void runAction("restart", desktopApi.restartGateway)}
             />
           )}
         </div>

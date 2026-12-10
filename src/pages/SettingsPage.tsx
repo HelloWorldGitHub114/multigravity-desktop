@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Copy, Download, RefreshCw, ShieldCheck, Square } from "lucide-react";
+import { Check, Copy, Download, Loader2, RefreshCw } from "lucide-react";
 import { desktopApi } from "../lib/api";
 import type {
   AppPreferences,
@@ -12,35 +12,71 @@ import type {
 interface Props {
   overview: GatewayOverview | null;
   busy: boolean;
+  updateCheck: UpdateCheckView | null;
+  updateCheckedAt: number;
+  checkingUpdate: boolean;
+  updateCheckError: string | null;
+  autoCheckNonce: number;
+  pendingRestart: boolean;
+  onCheckUpdate: (force: boolean) => void;
+  onApplyUpdate: (withStopRestart: boolean) => Promise<UpdateApplyView>;
+  onEnvDirty: () => void;
+  onClearUpdateCache: () => void;
   onSaved: () => void;
   onRestart: () => void;
-  onStopGateway: () => void;
 }
 
 type SaveState = "idle" | "saving" | "saved";
 
-export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway }: Props) {
+function formatInstallSourceLabel(src: string): string {
+  switch (src.toLowerCase()) {
+    case "standalone":
+      return "独立安装";
+    case "winget":
+      return "Winget";
+    case "homebrew":
+      return "Homebrew";
+    default:
+      return src || "未知";
+  }
+}
+
+export function SettingsPage({
+  overview,
+  busy,
+  updateCheck,
+  updateCheckedAt,
+  checkingUpdate,
+  updateCheckError,
+  autoCheckNonce,
+  pendingRestart,
+  onCheckUpdate,
+  onApplyUpdate,
+  onEnvDirty,
+  onClearUpdateCache,
+  onSaved,
+  onRestart,
+}: Props) {
   const [env, setEnv] = useState<EnvSettings | null>(null);
   const [portInput, setPortInput] = useState<string>("58900");
   const [prefs, setPrefs] = useState<AppPreferences | null>(null);
   const [autostart, setAutostart] = useState(false);
   const [envSaveState, setEnvSaveState] = useState<SaveState>("idle");
-  const [envDirtyRestart, setEnvDirtyRestart] = useState(false);
   const [prefsSaveState, setPrefsSaveState] = useState<SaveState>("idle");
   const [error, setError] = useState<string | null>(null);
-  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
-  const [updateInfo, setUpdateInfo] = useState<UpdateCheckView | null>(null);
   const [applyResult, setApplyResult] = useState<UpdateApplyView | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
-  // 串行写入队列，防止连续切换多个开关时发生并发覆盖
   const envSavingRef = useRef(false);
   const pendingEnvRef = useRef<EnvSettings | null>(null);
   const envTimerRef = useRef<number | null>(null);
   const prefsTimerRef = useRef<number | null>(null);
   const envLatestRef = useRef<EnvSettings | null>(null);
   const prefsLatestRef = useRef<AppPreferences | null>(null);
+  const prevPathRef = useRef<string | null>(null);
+  const onCheckUpdateRef = useRef(onCheckUpdate);
+  onCheckUpdateRef.current = onCheckUpdate;
 
   useEffect(() => {
     void Promise.all([
@@ -86,11 +122,26 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
     };
   }, []);
 
-  // 切换 mgy 路径后清空旧检查/更新结果，防止拿 A 的检查结果更新 B
+  // 进入设置页自动检查一次（10 分钟缓存内不重复请求）；外部“前往更新”强制重查
+  const supportsUpdateV1 = Boolean(
+    overview?.mgy_found && overview?.capabilities.includes("update.v1"),
+  );
+
   useEffect(() => {
-    setUpdateInfo(null);
-    setApplyResult(null);
-  }, [overview?.mgy_path, prefs?.mgy_path]);
+    if (supportsUpdateV1) {
+      onCheckUpdateRef.current(autoCheckNonce > 0);
+    }
+  }, [supportsUpdateV1, autoCheckNonce]);
+
+  // 切换 mgy 路径后清空旧检查/更新态，避免拿 A 的结果更新 B
+  useEffect(() => {
+    const key = `${overview?.mgy_path ?? ""}|${prefs?.mgy_path ?? ""}`;
+    if (prevPathRef.current !== null && prevPathRef.current !== key) {
+      setApplyResult(null);
+      onClearUpdateCache();
+    }
+    prevPathRef.current = key;
+  }, [overview?.mgy_path, prefs?.mgy_path, onClearUpdateCache]);
 
   const flushEnvSave = useCallback(
     async (target: EnvSettings) => {
@@ -116,7 +167,7 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
           });
         }
         setEnvSaveState("saved");
-        setEnvDirtyRestart(true);
+        onEnvDirty();
         onSaved();
       } catch (e) {
         setError(String(e));
@@ -125,7 +176,7 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
         envSavingRef.current = false;
       }
     },
-    [onSaved],
+    [onSaved, onEnvDirty],
   );
 
   const commitEnv = useCallback(
@@ -217,35 +268,16 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
         commitEnv({ ...env, port: parsed }, 0);
       }
     } else {
-      // 非法输入回退为当前生效端口
       setPortInput(String(env.port));
     }
   };
 
-  const handleCheckUpdate = async () => {
-    setCheckingUpdate(true);
-    setError(null);
-    setApplyResult(null);
-    try {
-      const res = await desktopApi.checkMgyUpdate();
-      setUpdateInfo(res);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setCheckingUpdate(false);
-    }
-  };
-
-  const handleApplyUpdate = async () => {
+  const handleRunUpdate = async (withStopRestart: boolean) => {
     setApplyingUpdate(true);
     setError(null);
     try {
-      const res = await desktopApi.applyMgyUpdate();
+      const res = await onApplyUpdate(withStopRestart);
       setApplyResult(res);
-      if (res.updated || res.up_to_date) {
-        setUpdateInfo(null);
-        onSaved();
-      }
     } catch (e) {
       setError(String(e));
     } finally {
@@ -259,22 +291,239 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
       setCopiedCmd(true);
       window.setTimeout(() => setCopiedCmd(false), 1600);
     } catch {
-      // Ignore clipboard failure
+      // Ignore
     }
   };
 
   if (!env || !prefs) {
-    return <div className="empty-state">正在读取配置...</div>;
+    return <div className="empty-state">正在读取配置…</div>;
   }
 
-  const supportsUpdateV1 = Boolean(overview?.capabilities.includes("update.v1"));
-  const canDirectUpdate = Boolean(
-    supportsUpdateV1 &&
-      updateInfo?.update_available &&
-      updateInfo.install_source === "standalone",
-  );
-  const upgradeCmd =
-    applyResult?.upgrade_command || updateInfo?.upgrade_command || "";
+  // 单一状态机渲染 mgy 更新卡片，避免多块拼接与无效命令展示
+  const renderUpdateCard = () => {
+    const releaseUrl =
+      updateCheck?.release_url ||
+      "https://github.com/GHSaiMo/antigravity-mobile/releases/latest";
+    const installSource =
+      applyResult?.install_source ||
+      updateCheck?.install_source ||
+      overview?.install_source ||
+      "standalone";
+    const isPackageManaged =
+      installSource === "winget" || installSource === "homebrew";
+    const pkgCommand =
+      applyResult?.upgrade_command || updateCheck?.upgrade_command || "";
+
+    if (!overview?.mgy_found) {
+      return (
+        <div className="kv-row">
+          <span className="section-hint">请先指定有效的 mgy 程序路径。</span>
+          <button
+            className="btn-link"
+            onClick={() => desktopApi.openExternalUrl(releaseUrl)}
+          >
+            下载最新版
+          </button>
+        </div>
+      );
+    }
+
+    if (!supportsUpdateV1) {
+      return (
+        <div className="kv-row">
+          <span className="section-hint">当前 mgy 版本不支持应用内更新。</span>
+          <button
+            className="btn-link"
+            onClick={() => desktopApi.openExternalUrl(releaseUrl)}
+          >
+            下载最新版
+          </button>
+        </div>
+      );
+    }
+
+    if (applyingUpdate) {
+      return (
+        <div className="kv-row">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
+            <Loader2 size={14} className="spin" style={{ color: "var(--accent)" }} />
+            <span>正在下载并校验更新…</span>
+          </div>
+        </div>
+      );
+    }
+
+    if (applyResult?.error_code === "binary_locked") {
+      return (
+        <div className="kv-row" style={{ background: "var(--warn-bg)", flexWrap: "wrap" }}>
+          <div style={{ flex: 1, minWidth: 200 }}>
+            <div style={{ fontSize: 12.5, fontWeight: 500 }}>
+              网关正在运行，需要先停止才能替换程序
+            </div>
+            <div className="form-desc" style={{ marginTop: 2 }}>
+              {overview.ownership === "running_managed"
+                ? "点击右侧按钮将自动停止网关、完成更新并重新启动。"
+                : "当前为外部实例占用，请先停止外部 mgy 进程后再重试。"}
+            </div>
+          </div>
+          {overview.ownership === "running_managed" && (
+            <button
+              className="btn btn-sm btn-primary"
+              disabled={busy}
+              onClick={() => void handleRunUpdate(true)}
+            >
+              停止网关并更新
+            </button>
+          )}
+        </div>
+      );
+    }
+
+    if (applyResult?.updated) {
+      return (
+        <div className="kv-row" style={{ background: "var(--ok-bg)" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12.5 }}>
+            <Check size={14} style={{ color: "var(--ok)", flexShrink: 0 }} />
+            <span>{applyResult.message}</span>
+          </div>
+        </div>
+      );
+    }
+
+    if (applyResult && !applyResult.up_to_date && applyResult.error_code !== "package_managed") {
+      return (
+        <div className="kv-row" style={{ background: "var(--danger-bg)", flexWrap: "wrap" }}>
+          <span style={{ fontSize: 12.5, flex: 1 }}>{applyResult.message}</span>
+          <button
+            className="btn btn-sm"
+            disabled={busy}
+            onClick={() => void handleRunUpdate(false)}
+          >
+            重试
+          </button>
+        </div>
+      );
+    }
+
+    if (checkingUpdate) {
+      return (
+        <div className="kv-row">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--text-secondary)" }}>
+            <Loader2 size={13} className="spin" />
+            <span>正在检查更新…</span>
+          </div>
+        </div>
+      );
+    }
+
+    if (updateCheckError) {
+      return (
+        <div className="kv-row" style={{ background: "var(--danger-bg)", flexWrap: "wrap" }}>
+          <span style={{ fontSize: 12.5, flex: 1 }}>检查更新失败：{updateCheckError}</span>
+          <button className="btn btn-sm" onClick={() => onCheckUpdate(true)}>
+            重试
+          </button>
+        </div>
+      );
+    }
+
+    if (updateCheck?.update_available) {
+      if (isPackageManaged || applyResult?.error_code === "package_managed") {
+        return (
+          <div className="kv-row" style={{ display: "block" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <span style={{ fontSize: 12.5, fontWeight: 500 }}>
+                发现新版本 v{updateCheck.latest_version}，请通过 {formatInstallSourceLabel(installSource)} 更新
+              </span>
+              <button
+                className="btn-link"
+                onClick={() => desktopApi.openExternalUrl(releaseUrl)}
+              >
+                更新说明
+              </button>
+            </div>
+            {pkgCommand && (
+              <div className="code-box mono">
+                <code>{pkgCommand}</code>
+                <button
+                  className="btn btn-sm btn-ghost btn-icon"
+                  title={copiedCmd ? "已复制" : "复制升级命令"}
+                  onClick={() => void copyCommand(pkgCommand)}
+                >
+                  {copiedCmd ? <Check size={13} style={{ color: "var(--ok)" }} /> : <Copy size={13} />}
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      return (
+        <div className="kv-row" style={{ flexWrap: "wrap" }}>
+          <div style={{ flex: 1, minWidth: 180 }}>
+            <div style={{ fontSize: 12.5, fontWeight: 500 }}>
+              发现新版本 v{updateCheck.latest_version}（当前 v{updateCheck.current_version}）
+            </div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <button
+              className="btn-link"
+              onClick={() => desktopApi.openExternalUrl(releaseUrl)}
+            >
+              更新说明
+            </button>
+            <button
+              className="btn btn-sm btn-primary"
+              disabled={busy}
+              onClick={() => void handleRunUpdate(false)}
+            >
+              <Download size={13} />
+              更新到 v{updateCheck.latest_version}
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    if (updateCheck?.up_to_date) {
+      const timeLabel = updateCheckedAt
+        ? new Date(updateCheckedAt).toLocaleTimeString("zh-CN", {
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: false,
+          })
+        : "";
+      return (
+        <div className="kv-row">
+          <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "var(--text-secondary)" }}>
+            <Check size={14} style={{ color: "var(--ok)" }} />
+            <span>
+              已是最新版本 v{updateCheck.current_version}
+              {timeLabel ? ` · ${timeLabel} 检查` : ""}
+            </span>
+          </div>
+          <button
+            className="btn-link"
+            disabled={checkingUpdate}
+            onClick={() => onCheckUpdate(true)}
+          >
+            重新检查
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <div className="kv-row">
+        <span className="section-hint">
+          当前版本 v{overview.mgy_version || "未知"} · {formatInstallSourceLabel(installSource)}
+        </span>
+        <button className="btn-link" onClick={() => onCheckUpdate(true)}>
+          检查更新
+        </button>
+      </div>
+    );
+  };
 
   return (
     <div>
@@ -289,17 +538,42 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
         </div>
       )}
 
+      {pendingRestart && overview?.gateway_online && (
+        <div className="banner banner-warn">
+          <div className="banner-body">
+            <div>
+              <div className="banner-title">有尚未生效的修改</div>
+              <div className="banner-desc">
+                {overview.ownership === "running_managed"
+                  ? "重启本地网关后，新版本或新配置会立即生效。"
+                  : "当前网关由外部进程运行，请接管或手动重启外部 mgy 后生效。"}
+              </div>
+            </div>
+          </div>
+          {overview.ownership === "running_managed" && (
+            <button
+              className="btn btn-sm btn-primary"
+              disabled={busy}
+              onClick={onRestart}
+            >
+              <RefreshCw size={13} />
+              重启网关
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="section">
         <div className="section-header">
-          <h2 className="section-title">桌面端与 mgy 托管</h2>
+          <h2 className="section-title">桌面端与 mgy 程序</h2>
           {prefsSaveState !== "idle" && (
             <span className="section-hint" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
               {prefsSaveState === "saving" ? (
-                "正在自动保存..."
+                "正在保存…"
               ) : (
                 <>
                   <Check size={13} style={{ color: "var(--ok)" }} />
-                  已自动保存
+                  已保存
                 </>
               )}
             </span>
@@ -326,7 +600,7 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
           <div className="form-row">
             <div>
               <div className="form-label">启动桌面端时自动拉起网关</div>
-              <div className="form-desc">打开本软件后自动以无黑框模式启动受管 mgy</div>
+              <div className="form-desc">打开软件后自动在后台启动受管网关</div>
             </div>
             <div>
               <label className="toggle">
@@ -347,13 +621,13 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
 
           <div className="form-row">
             <div>
-              <div className="form-label">官方 mgy 可执行文件路径</div>
-              <div className="form-desc">留空则自动探测同目录、PATH 与常见安装路径（修改后自动保存）</div>
+              <div className="form-label">mgy 程序路径</div>
+              <div className="form-desc">留空则自动探测同目录、PATH 与常见安装路径</div>
             </div>
             <input
               className="input mono"
               style={{ width: "100%" }}
-              placeholder={overview?.mgy_path || "例如 C:\\Users\\...\\.local\\bin\\mgy.exe"}
+              placeholder={overview?.mgy_path || "留空自动探测"}
               value={prefs.mgy_path ?? ""}
               onChange={(e) =>
                 commitPrefs({ ...prefs, mgy_path: e.target.value || null }, 500)
@@ -366,197 +640,38 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
             />
           </div>
 
-          <div className="form-row">
-            <div>
-              <div className="form-label">检查与升级官方 mgy</div>
-              <div className="form-desc">
-                当前版本：{overview?.mgy_version || "未知"} · 安装来源：{overview?.install_source || "unknown"}
-              </div>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <button
-                className="btn btn-sm"
-                disabled={checkingUpdate || applyingUpdate || !overview?.mgy_found}
-                onClick={() => void handleCheckUpdate()}
-              >
-                <Download size={13} />
-                {checkingUpdate ? "正在检查..." : "检查新版本"}
-              </button>
-              {canDirectUpdate && (
-                <button
-                  className="btn btn-sm btn-primary"
-                  disabled={applyingUpdate || checkingUpdate}
-                  onClick={() => void handleApplyUpdate()}
-                >
-                  <Download size={13} />
-                  {applyingUpdate ? "正在下载校验..." : `一键更新至 v${updateInfo?.latest_version}`}
-                </button>
-              )}
-              {updateInfo && (
-                <button
-                  className="btn btn-sm btn-ghost"
-                  onClick={() => desktopApi.openExternalUrl(updateInfo.release_url)}
-                >
-                  前往 Releases
-                </button>
-              )}
-            </div>
-          </div>
-
-          {updateInfo && !applyResult && (
-            <div className="kv-row" style={{ background: "var(--bg-subtle)", flexWrap: "wrap" }}>
-              <div style={{ flex: 1, minWidth: 200 }}>
-                <div style={{ fontSize: 13, fontWeight: 500 }}>{updateInfo.message}</div>
-                {upgradeCmd && (
-                  <div
-                    className="mono"
-                    style={{
-                      marginTop: 6,
-                      fontSize: 12,
-                      color: "var(--text-secondary)",
-                      wordBreak: "break-all",
-                    }}
-                  >
-                    升级命令：{upgradeCmd}
-                  </div>
-                )}
-              </div>
-              {upgradeCmd && (
-                <button
-                  className="btn btn-sm"
-                  style={{ flexShrink: 0 }}
-                  onClick={() => void copyCommand(upgradeCmd)}
-                >
-                  {copiedCmd ? <Check size={13} /> : <Copy size={13} />}
-                  {copiedCmd ? "已复制命令" : "复制升级命令"}
-                </button>
-              )}
-            </div>
-          )}
-
-          {applyResult && (
-            <div
-              className="kv-row"
-              style={{
-                background: applyResult.updated || applyResult.up_to_date
-                  ? "var(--ok-bg)"
-                  : applyResult.error_code === "binary_locked" || applyResult.error_code === "package_managed"
-                    ? "var(--warn-bg)"
-                    : "var(--danger-bg)",
-                flexWrap: "wrap",
-              }}
-            >
-              <div style={{ flex: 1, minWidth: 200 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 13, fontWeight: 500 }}>
-                  <span>{applyResult.message}</span>
-                  {applyResult.updated && applyResult.checksum_verified && (
-                    <span className="pill pill-ok" style={{ textTransform: "none" }}>
-                      <ShieldCheck size={11} />
-                      SHA-256 已校验
-                    </span>
-                  )}
-                </div>
-                {applyResult.upgrade_command && (
-                  <div className="mono" style={{ marginTop: 6, fontSize: 12, color: "var(--text-secondary)" }}>
-                    升级命令：{applyResult.upgrade_command}
-                  </div>
-                )}
-              </div>
-              <div style={{ display: "flex", gap: 8, flexShrink: 0, flexWrap: "wrap" }}>
-                {applyResult.upgrade_command && (
-                  <button
-                    className="btn btn-sm"
-                    onClick={() => void copyCommand(applyResult.upgrade_command)}
-                  >
-                    {copiedCmd ? <Check size={13} /> : <Copy size={13} />}
-                    {copiedCmd ? "已复制命令" : "复制升级命令"}
-                  </button>
-                )}
-                {applyResult.error_code === "binary_locked" &&
-                  overview?.ownership === "running_managed" && (
-                    <button
-                      className="btn btn-sm btn-danger"
-                      disabled={busy}
-                      onClick={onStopGateway}
-                    >
-                      <Square size={12} />
-                      先停止网关
-                    </button>
-                  )}
-                {applyResult.updated &&
-                  applyResult.restart_required &&
-                  overview?.ownership === "running_managed" && (
-                    <button
-                      className="btn btn-sm btn-primary"
-                      disabled={busy}
-                      onClick={() => {
-                        setApplyResult((prev) =>
-                          prev ? { ...prev, restart_required: false } : prev,
-                        );
-                        onRestart();
-                      }}
-                    >
-                      <RefreshCw size={13} />
-                      立即重启网关生效
-                    </button>
-                  )}
-                {applyResult.updated &&
-                  applyResult.restart_required &&
-                  overview?.ownership === "running_external" && (
-                    <span className="section-hint">
-                      当前网关为外部实例，请在「运行总览」接管或手动重启外部 mgy 后生效。
-                    </span>
-                  )}
-              </div>
-            </div>
-          )}
+          {renderUpdateCard()}
         </div>
       </div>
 
       <div className="section">
         <div className="section-header">
-          <h2 className="section-title">网关常用配置（.env）</h2>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-            {envSaveState !== "idle" && (
-              <span className="section-hint" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                {envSaveState === "saving" ? (
-                  "正在自动保存..."
-                ) : (
-                  <>
-                    <Check size={13} style={{ color: "var(--ok)" }} />
-                    已自动保存，重启网关后生效
-                  </>
-                )}
-              </span>
-            )}
-            {envDirtyRestart && overview?.ownership === "running_managed" && (
-              <button
-                className="btn btn-sm"
-                disabled={busy}
-                onClick={() => {
-                  setEnvDirtyRestart(false);
-                  onRestart();
-                }}
-              >
-                <RefreshCw size={13} />
-                重启网关生效
-              </button>
-            )}
-            <span className="section-hint mono">{env.env_path}</span>
-          </div>
+          <h2 className="section-title">网关常用配置</h2>
+          {envSaveState !== "idle" && (
+            <span className="section-hint" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              {envSaveState === "saving" ? (
+                "正在保存…"
+              ) : (
+                <>
+                  <Check size={13} style={{ color: "var(--ok)" }} />
+                  已保存
+                </>
+              )}
+            </span>
+          )}
         </div>
         <div className="panel">
           <div className="form-row">
-            <div>
+            <div title="环境变量：MULTIGRAVITY_PORT">
               <div className="form-label">监听端口</div>
-              <div className="form-desc">MULTIGRAVITY_PORT（默认 58900）</div>
+              <div className="form-desc">默认 58900</div>
             </div>
             <input
               type="number"
               min={1}
               max={65535}
               className="input mono"
-              style={{ width: 140 }}
+              style={{ width: 130 }}
               value={portInput}
               onChange={(e) => handlePortChange(e.target.value)}
               onBlur={handlePortBlur}
@@ -564,13 +679,13 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
           </div>
 
           <div className="form-row">
-            <div>
+            <div title="环境变量：MULTIGRAVITY_HOST">
               <div className="form-label">监听地址</div>
-              <div className="form-desc">MULTIGRAVITY_HOST（留空监听全网卡，127.0.0.1 仅本机）</div>
+              <div className="form-desc">留空监听全网卡，127.0.0.1 仅允许本机访问</div>
             </div>
             <input
               className="input mono"
-              style={{ width: 220 }}
+              style={{ width: 200 }}
               placeholder="留空为全网卡"
               value={env.host}
               onChange={(e) => commitEnv({ ...env, host: e.target.value }, 450)}
@@ -583,9 +698,9 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
           </div>
 
           <div className="form-row">
-            <div>
+            <div title="环境变量：MULTIGRAVITY_ENABLE_IPV6">
               <div className="form-label">启用 IPv4 / IPv6 双栈监听</div>
-              <div className="form-desc">MULTIGRAVITY_ENABLE_IPV6</div>
+              <div className="form-desc">同时接受 IPv4 与 IPv6 局域网连接</div>
             </div>
             <label className="toggle">
               <input
@@ -598,9 +713,9 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
           </div>
 
           <div className="form-row">
-            <div>
+            <div title="环境变量：MULTIGRAVITY_TRUST_LAN">
               <div className="form-label">信任局域网免配对访问</div>
-              <div className="form-desc">MULTIGRAVITY_TRUST_LAN（建议保持关闭以确保安全）</div>
+              <div className="form-desc">建议保持关闭以确保连接安全</div>
             </div>
             <label className="toggle">
               <input
@@ -613,13 +728,13 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
           </div>
 
           <div className="form-row">
-            <div>
+            <div title="环境变量：MULTIGRAVITY_LOG_LEVEL">
               <div className="form-label">日志级别</div>
-              <div className="form-desc">MULTIGRAVITY_LOG_LEVEL</div>
+              <div className="form-desc">控制网关输出日志的详细程度</div>
             </div>
             <select
               className="input"
-              style={{ width: 140 }}
+              style={{ width: 130 }}
               value={env.log_level}
               onChange={(e) => commitEnv({ ...env, log_level: e.target.value })}
             >
@@ -631,9 +746,9 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
           </div>
 
           <div className="form-row">
-            <div>
+            <div title="环境变量：QUOTA_ALERT_ENABLED">
               <div className="form-label">后台配额告警轮询</div>
-              <div className="form-desc">QUOTA_ALERT_ENABLED</div>
+              <div className="form-desc">配额将耗尽时向已配对设备推送提醒</div>
             </div>
             <label className="toggle">
               <input
@@ -648,9 +763,9 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
           </div>
 
           <div className="form-row">
-            <div>
-              <div className="form-label">APNs 远程推送 / 灵动岛更新</div>
-              <div className="form-desc">APNS_ENABLED 与 LIVE_ACTIVITY_PUSH_ENABLED</div>
+            <div title="环境变量：APNS_ENABLED / LIVE_ACTIVITY_PUSH_ENABLED">
+              <div className="form-label">iOS 推送与灵动岛</div>
+              <div className="form-desc">开启远程通知及锁屏实时进度更新</div>
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 18 }}>
               <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
@@ -664,7 +779,7 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
                   />
                   <span className="toggle-track" />
                 </span>
-                <span style={{ fontSize: 13 }}>APNs</span>
+                <span style={{ fontSize: 12.5 }}>APNs</span>
               </label>
               <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                 <span className="toggle">
@@ -680,15 +795,9 @@ export function SettingsPage({ overview, busy, onSaved, onRestart, onStopGateway
                   />
                   <span className="toggle-track" />
                 </span>
-                <span style={{ fontSize: 13 }}>灵动岛</span>
+                <span style={{ fontSize: 12.5 }}>灵动岛</span>
               </label>
             </div>
-          </div>
-
-          <div className="kv-row" style={{ background: "var(--bg-subtle)" }}>
-            <span className="section-hint">
-              所有修改均会自动原子写入 .env，并保留原文件中的注释与其他自定义项。
-            </span>
           </div>
         </div>
       </div>

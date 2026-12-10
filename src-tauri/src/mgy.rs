@@ -1630,7 +1630,35 @@ impl GatewayManager {
         let _life = self.lifecycle.lock().unwrap();
         self.updating_binary.store(true, Ordering::SeqCst);
         let _reset_updating = FlagResetGuard(&self.updating_binary);
+        self.apply_mgy_update_locked(app)
+    }
 
+    /// 在同一生命周期锁内串行执行「停止受管网关 → 应用更新 → 自动重新启动网关」，避免中途轮询抖动与文件占用冲突
+    pub fn stop_and_apply_mgy_update(&self, app: &AppHandle) -> Result<UpdateApplyView, String> {
+        let _life = self.lifecycle.lock().unwrap();
+        self.updating_binary.store(true, Ordering::SeqCst);
+        let _reset_updating = FlagResetGuard(&self.updating_binary);
+
+        let was_managed = self.poll_managed_pid().is_some();
+        if was_managed {
+            self.stop_managed_locked(Some(app))?;
+            thread::sleep(Duration::from_millis(300));
+        }
+
+        let mut res = self.apply_mgy_update_locked(app)?;
+        if was_managed {
+            // 无论更新成功与否，尽量恢复原本运行中的受管网关
+            let restarted = self.start_managed_locked(app).is_ok();
+            if res.updated && restarted {
+                res.restart_required = false;
+                res.gateway_running = true;
+                res.message = format!("已更新至 v{} 并自动重启网关生效。", res.latest_version);
+            }
+        }
+        Ok(res)
+    }
+
+    fn apply_mgy_update_locked(&self, app: &AppHandle) -> Result<UpdateApplyView, String> {
         self.cancel_pair_wait();
 
         let Some(bin) = self.resolve_mgy_binary() else {

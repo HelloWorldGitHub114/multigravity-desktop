@@ -211,6 +211,46 @@ async fn apply_mgy_update(
         .map_err(|e| format!("task join error: {e}"))?
 }
 
+#[tauri::command]
+async fn stop_and_apply_mgy_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateApplyView, String> {
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || mgr.stop_and_apply_mgy_update(&app))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+/// 仅允许定位三个已知受控路径（mgy 可执行文件 / 数据目录 / .env 文件），避免暴露任意文件系统路径
+#[tauri::command]
+fn reveal_known_path(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    kind: String,
+) -> Result<(), String> {
+    let target = match kind.as_str() {
+        "mgy" => state
+            .manager
+            .resolve_mgy_binary()
+            .ok_or_else(|| "尚未配置有效的 mgy 路径".to_string())?,
+        "data_dir" => state.manager.active_data_dir(),
+        "env" => {
+            let dir = state.manager.active_data_dir();
+            let env_file = env_config::resolve_env_path(&dir);
+            if env_file.exists() {
+                env_file
+            } else {
+                dir
+            }
+        }
+        _ => return Err("不支持的路径类型".to_string()),
+    };
+    app.opener()
+        .reveal_item_in_dir(target)
+        .map_err(|e| format!("打开系统文件管理器失败: {e}"))
+}
+
 /// 在主 UI 线程显示或按需重建主窗口（Win32 窗口必须归属于跑消息循环的主线程）。
 fn ensure_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
@@ -481,6 +521,8 @@ pub fn run() {
             set_autostart_enabled,
             check_mgy_update,
             apply_mgy_update,
+            stop_and_apply_mgy_update,
+            reveal_known_path,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Multigravity Desktop");

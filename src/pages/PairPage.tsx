@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Loader2,
   QrCode,
   RefreshCw,
   ShieldCheck,
@@ -20,11 +21,10 @@ import type {
 
 interface Props {
   overview: GatewayOverview | null;
-  onStartGateway: () => void;
   onPaired: () => void;
 }
 
-export function PairPage({ overview, onStartGateway, onPaired }: Props) {
+export function PairPage({ overview, onPaired }: Props) {
   const [session, setSession] = useState<PairingSessionInfo | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [loading, setLoading] = useState(false);
@@ -34,7 +34,6 @@ export function PairPage({ overview, onStartGateway, onPaired }: Props) {
   const [waitStatus, setWaitStatus] = useState<"idle" | "waiting" | PairWaitStatus>("idle");
   const [waitResult, setWaitResult] = useState<PairWaitResult | null>(null);
 
-  // 递增代际号与挂载标记，防止切换页面、重生成或断线抖动造成 loading 卡死或陈旧回写
   const waitSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const onPairedRef = useRef(onPaired);
@@ -109,7 +108,7 @@ export function PairPage({ overview, onStartGateway, onPaired }: Props) {
         width: 448,
         margin: 2,
         errorCorrectionLevel: "M",
-        color: { dark: "#0f172a", light: "#ffffff" },
+        color: { dark: "#18181b", light: "#ffffff" },
       });
       if (!mountedRef.current || waitSeqRef.current !== mySeq) return;
 
@@ -176,22 +175,26 @@ export function PairPage({ overview, onStartGateway, onPaired }: Props) {
     return (
       <div className="panel">
         <div className="empty-state">
-          <QrCode size={32} style={{ color: "var(--text-muted)" }} />
-          <div className="empty-title">请先启动本地网关</div>
+          <QrCode size={30} style={{ color: "var(--text-muted)" }} />
+          <div className="empty-title">网关未运行</div>
           <div className="empty-desc">
-            配对码需要由运行中的本地网关实时签发，启动网关后即可生成高清扫码卡片。
+            请在右上角启动本地网关，启动后即可生成一次性高清配对二维码。
           </div>
-          <button className="btn btn-primary" onClick={onStartGateway}>
-            启动网关
-          </button>
         </div>
       </div>
     );
   }
 
-  // 普通等待超时且配对码仍在有效期内时，不置灰二维码、允许继续等待同一会话
   const isExpiredOrDone =
     waitStatus === "paired" || waitStatus === "expired" || remainingSec === 0;
+  const primaryActionLabel = loading
+    ? "正在生成…"
+    : waitStatus === "paired"
+      ? "配对下一台"
+      : isExpiredOrDone
+        ? "重新生成"
+        : "刷新配对码";
+  const promoteAction = waitStatus === "paired" || isExpiredOrDone;
 
   return (
     <div>
@@ -209,7 +212,7 @@ export function PairPage({ overview, onStartGateway, onPaired }: Props) {
       {waitStatus === "paired" && waitResult && (
         <div className="banner banner-ok">
           <div className="banner-body">
-            <CheckCircle2 size={18} style={{ color: "var(--ok)", flexShrink: 0, marginTop: 1 }} />
+            <CheckCircle2 size={17} style={{ color: "var(--ok)", flexShrink: 0, marginTop: 1 }} />
             <div>
               <div className="banner-title" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <span>
@@ -228,55 +231,44 @@ export function PairPage({ overview, onStartGateway, onPaired }: Props) {
               </div>
             </div>
           </div>
-          <button className="btn btn-sm" disabled={loading} onClick={() => void issueCode()}>
-            配对下一台
-          </button>
         </div>
       )}
 
       {waitStatus === "expired" && waitResult && (
         <div className="banner banner-warn">
           <div className="banner-body">
-            <AlertTriangle size={18} style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }} />
+            <AlertTriangle size={17} style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }} />
             <div>
               <div className="banner-title">当前配对码已过期</div>
               <div className="banner-desc">{waitResult.message}</div>
             </div>
           </div>
-          <button className="btn btn-sm" disabled={loading} onClick={() => void issueCode()}>
-            重新生成
-          </button>
         </div>
       )}
 
       {waitStatus === "timeout" && waitResult && (
         <div className="banner banner-warn">
           <div className="banner-body">
-            <Clock size={18} style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }} />
+            <Clock size={17} style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }} />
             <div>
               <div className="banner-title">
-                {remainingSec > 0 ? "等待回执超时，配对码仍有效" : "当前配对码已过期"}
+                {remainingSec > 0 ? "等待回执超时，配对码仍在有效期内" : "当前配对码已过期"}
               </div>
               <div className="banner-desc">{waitResult.message}</div>
             </div>
           </div>
-          <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-            {remainingSec > 0 && session?.session_id && (
-              <button className="btn btn-sm" disabled={loading} onClick={handleResumeWait}>
-                继续等待扫码
-              </button>
-            )}
-            <button className="btn btn-sm btn-ghost" disabled={loading} onClick={() => void issueCode()}>
-              重新生成
+          {remainingSec > 0 && session?.session_id && (
+            <button className="btn btn-sm" disabled={loading} onClick={handleResumeWait}>
+              继续等待扫码
             </button>
-          </div>
+          )}
         </div>
       )}
 
       {(waitStatus === "failed" || waitStatus === "gateway_offline") && waitResult && (
         <div className="banner banner-danger">
           <div className="banner-body">
-            <AlertTriangle size={18} style={{ color: "var(--danger)", flexShrink: 0, marginTop: 1 }} />
+            <AlertTriangle size={17} style={{ color: "var(--danger)", flexShrink: 0, marginTop: 1 }} />
             <div>
               <div className="banner-title">等待配对中断</div>
               <div className="banner-desc">{waitResult.message}</div>
@@ -288,14 +280,14 @@ export function PairPage({ overview, onStartGateway, onPaired }: Props) {
       {!session ? (
         <div className="panel">
           <div className="empty-state">
-            <QrCode size={34} style={{ color: "var(--accent)" }} />
+            <QrCode size={32} style={{ color: "var(--accent)" }} />
             <div className="empty-title">生成一次性高清配对二维码</div>
             <div className="empty-desc">
-              使用 Multigravity 手机 App 扫码即可自动完成配对与端到端加密握手。每个配对码默认有效 5 分钟，仅驻留内存，不会写入运行日志。
+              使用 Multigravity 手机 App 扫码即可自动完成配对与端到端加密握手。配对码默认有效 5 分钟，仅驻留内存。
             </div>
             <button className="btn btn-primary" disabled={loading} onClick={() => void issueCode()}>
-              <QrCode size={15} />
-              {loading ? "正在生成..." : "立即生成配对二维码"}
+              {loading ? <Loader2 size={14} className="spin" /> : <QrCode size={14} />}
+              {loading ? "正在生成…" : "立即生成配对二维码"}
             </button>
           </div>
         </div>
@@ -307,7 +299,7 @@ export function PairPage({ overview, onStartGateway, onPaired }: Props) {
                 className="qr-img"
                 src={qrDataUrl}
                 alt="Multigravity 配对二维码"
-                style={{ opacity: isExpiredOrDone ? 0.25 : 1 }}
+                style={{ opacity: isExpiredOrDone ? 0.24 : 1 }}
               />
             ) : null}
             <div
@@ -315,44 +307,47 @@ export function PairPage({ overview, onStartGateway, onPaired }: Props) {
                 display: "flex",
                 alignItems: "center",
                 gap: 6,
-                fontSize: 13,
+                fontSize: 12.5,
                 color:
                   waitStatus === "paired"
-                    ? "var(--ok)"
+                    ? "#059669"
                     : remainingSec === 0
-                      ? "var(--danger)"
-                      : "var(--text-secondary)",
+                      ? "#dc2626"
+                      : "#52525b",
                 fontWeight: 500,
               }}
               className="tabular"
             >
               {waitStatus === "paired" ? (
                 <>
-                  <CheckCircle2 size={14} />
+                  <CheckCircle2 size={13} />
                   手机已确认配对
+                </>
+              ) : waitStatus === "waiting" && remainingSec > 0 ? (
+                <>
+                  <Loader2 size={13} className="spin" style={{ color: "#0284c7" }} />
+                  等待扫码 · {formatCountdown(remainingSec)}
                 </>
               ) : (
                 <>
-                  <Clock size={14} />
+                  <Clock size={13} />
                   {remainingSec > 0
-                    ? `有效期剩余 ${formatCountdown(remainingSec)}`
+                    ? `剩余 ${formatCountdown(remainingSec)}`
                     : "当前配对码已过期"}
                 </>
               )}
             </div>
-            {waitStatus === "waiting" && remainingSec > 0 && (
-              <span className="pill pill-blue" style={{ textTransform: "none" }}>
-                正在等待手机扫码确认...
-              </span>
-            )}
             <button
-              className="btn btn-sm"
-              style={{ width: "100%" }}
+              className={`btn btn-sm ${promoteAction ? "btn-primary" : "btn-ghost"}`}
+              style={{
+                width: "100%",
+                color: promoteAction ? undefined : "#52525b",
+              }}
               disabled={loading}
               onClick={() => void issueCode()}
             >
-              <RefreshCw size={13} />
-              {loading ? "正在刷新..." : "重新生成新配对码"}
+              {loading ? <Loader2 size={13} className="spin" /> : <RefreshCw size={13} />}
+              {primaryActionLabel}
             </button>
           </div>
 
@@ -362,65 +357,26 @@ export function PairPage({ overview, onStartGateway, onPaired }: Props) {
                 <h2 className="section-title">一次性配对码</h2>
               </div>
               <div className="section-hint" style={{ marginBottom: 10 }}>
-                打开手机 App 扫描左侧二维码，或手动复制下方配对码完成配对
+                打开手机 App 扫描左侧二维码，或复制下方配对码手动填入
               </div>
               <div className="pair-code-box mono">
                 <span>{session.code}</span>
               </div>
               <div className="pair-actions">
                 <button
-                  className="btn"
+                  className="btn btn-sm btn-ghost"
                   onClick={() => copyVal("code", session.code)}
                 >
-                  {copiedKey === "code" ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedKey === "code" ? <Check size={13} /> : <Copy size={13} />}
                   {copiedKey === "code" ? "已复制配对码" : "复制配对码"}
                 </button>
                 <button
-                  className="btn"
+                  className="btn btn-sm btn-ghost"
                   onClick={() => copyVal("uri", session.uri)}
                 >
-                  {copiedKey === "uri" ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedKey === "uri" ? <Check size={13} /> : <Copy size={13} />}
                   {copiedKey === "uri" ? "已复制配对链接" : "复制完整链接"}
                 </button>
-              </div>
-            </div>
-
-            <div className="section">
-              <div className="section-header">
-                <h2 className="section-title">可用连接地址</h2>
-              </div>
-              <div className="panel">
-                {session.endpoints.length === 0 ? (
-                  <div className="kv-row">
-                    <div className="kv-left">
-                      <span className="kv-key">本机地址</span>
-                      <span className="kv-val mono" title={overview.workbench_url}>
-                        {overview.workbench_url}
-                      </span>
-                    </div>
-                  </div>
-                ) : (
-                  session.endpoints.map((ep) => (
-                    <div className="kv-row" key={`${ep.type}-${ep.url}`}>
-                      <div className="kv-left">
-                        <span className="pill pill-muted" style={{ flexShrink: 0 }}>
-                          {ep.type}
-                        </span>
-                        <span className="kv-val mono" title={ep.url}>
-                          {ep.url}
-                        </span>
-                      </div>
-                      <button
-                        className="btn btn-sm btn-ghost"
-                        style={{ flexShrink: 0 }}
-                        onClick={() => copyVal(ep.url, ep.url)}
-                      >
-                        {copiedKey === ep.url ? <Check size={13} /> : <Copy size={13} />}
-                        {copiedKey === ep.url ? "已复制" : "复制"}
-                      </button>
-                    </div>
-                  ))
-                )}
               </div>
             </div>
           </div>

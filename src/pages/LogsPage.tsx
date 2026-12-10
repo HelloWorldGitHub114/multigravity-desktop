@@ -1,17 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, Pause, Play, Trash2 } from "lucide-react";
+import { ArrowDown, Check, Copy, Trash2 } from "lucide-react";
 import { desktopApi } from "../lib/api";
 import type { LogEntry } from "../lib/types";
 
 interface Props {
   logs: LogEntry[];
+  gatewayOnline: boolean;
   onClear: () => void;
 }
 
-export function LogsPage({ logs, onClear }: Props) {
+export function LogsPage({ logs, gatewayOnline, onClear }: Props) {
   const [levelFilter, setLevelFilter] = useState<"all" | "warn" | "error">("all");
   const [query, setQuery] = useState("");
-  const [autoScroll, setAutoScroll] = useState(true);
+  const [stickToBottom, setStickToBottom] = useState(true);
   const [copied, setCopied] = useState(false);
   const viewportRef = useRef<HTMLDivElement | null>(null);
 
@@ -28,28 +29,43 @@ export function LogsPage({ logs, onClear }: Props) {
   }, [logs, levelFilter, query]);
 
   useEffect(() => {
-    if (!autoScroll || !viewportRef.current) return;
+    if (!stickToBottom || !viewportRef.current) return;
     viewportRef.current.scrollTop = viewportRef.current.scrollHeight;
-  }, [filtered, autoScroll]);
+  }, [filtered, stickToBottom]);
+
+  // 向上滚动自动暂停跟滚，回到底部自动恢复
+  const handleScroll = () => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setStickToBottom(distance <= 24);
+  };
+
+  const jumpToLatest = () => {
+    if (viewportRef.current) {
+      viewportRef.current.scrollTop = viewportRef.current.scrollHeight;
+    }
+    setStickToBottom(true);
+  };
 
   const handleCopySanitized = async () => {
     try {
       const text = await desktopApi.exportLogs();
       await navigator.clipboard.writeText(text);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      window.setTimeout(() => setCopied(false), 1600);
     } catch {
       // Ignore
     }
   };
 
   return (
-    <div>
+    <div className="logs-page">
       <div className="logs-toolbar">
         <input
           className="input input-sm"
-          style={{ width: 230 }}
-          placeholder="搜索关键词..."
+          style={{ width: 220 }}
+          placeholder="搜索关键词…"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
@@ -63,17 +79,14 @@ export function LogsPage({ logs, onClear }: Props) {
           <option value="error">仅错误</option>
         </select>
 
-        <div style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+        <div style={{ marginLeft: "auto", display: "flex", gap: 4 }}>
           <button
-            className="btn btn-sm"
-            onClick={() => setAutoScroll((v) => !v)}
+            className="btn btn-sm btn-ghost btn-icon"
+            title={copied ? "已复制脱敏日志" : "复制脱敏日志"}
+            aria-label="复制脱敏日志"
+            onClick={() => void handleCopySanitized()}
           >
-            {autoScroll ? <Pause size={13} /> : <Play size={13} />}
-            {autoScroll ? "暂停滚屏" : "继续滚屏"}
-          </button>
-          <button className="btn btn-sm" onClick={() => void handleCopySanitized()}>
-            {copied ? <Check size={13} /> : <Copy size={13} />}
-            {copied ? "已复制脱敏日志" : "复制脱敏日志"}
+            {copied ? <Check size={13} style={{ color: "var(--ok)" }} /> : <Copy size={13} />}
           </button>
           <button className="btn btn-sm btn-ghost" onClick={onClear}>
             <Trash2 size={13} />
@@ -82,21 +95,35 @@ export function LogsPage({ logs, onClear }: Props) {
         </div>
       </div>
 
-      <div className="log-viewport" ref={viewportRef}>
-        {filtered.length === 0 ? (
-          <div style={{ color: "var(--log-muted)", padding: "24px 8px" }}>
-            暂无受管网关输出日志。点击右上角「启动网关」由本桌面端托管运行 `mgy` 后，实时日志会在此滚动显示。
-          </div>
-        ) : (
-          filtered.map((entry) => (
-            <div className="log-line" key={entry.seq}>
-              <span className="log-ts">{entry.timestamp}</span>
-              <span className={`log-lvl-${entry.level}`}>
-                {entry.level.toUpperCase()}
-              </span>
-              <span>{entry.message}</span>
+      <div className="log-viewport-wrap">
+        <div className="log-viewport" ref={viewportRef} onScroll={handleScroll}>
+          {filtered.length === 0 ? (
+            <div style={{ color: "var(--log-muted)", padding: "24px 8px" }}>
+              {gatewayOnline
+                ? "当前没有匹配的受管网关日志。"
+                : "网关未运行，在右上角启动后实时日志会在此显示。"}
             </div>
-          ))
+          ) : (
+            filtered.map((entry) => (
+              <div className="log-line" key={entry.seq}>
+                <span className="log-ts">{entry.timestamp}</span>
+                <span className={`log-lvl-${entry.level}`}>
+                  {entry.level.toUpperCase()}
+                </span>
+                <span>{entry.message}</span>
+              </div>
+            ))
+          )}
+        </div>
+
+        {!stickToBottom && filtered.length > 0 && (
+          <button
+            className="btn btn-sm btn-primary logs-jump-btn"
+            onClick={jumpToLatest}
+          >
+            <ArrowDown size={12} />
+            回到最新
+          </button>
         )}
       </div>
     </div>

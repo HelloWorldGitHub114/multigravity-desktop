@@ -1,3 +1,4 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -16,6 +17,7 @@ import type {
 } from "./types";
 
 export const desktopApi = {
+  getAppVersion: () => getVersion().catch(() => "0.1.0"),
   getOverview: (checkService = false) =>
     invoke<GatewayOverview>("get_overview", { checkService }),
   startGateway: () => invoke<GatewayOverview>("start_gateway"),
@@ -48,6 +50,10 @@ export const desktopApi = {
     invoke<boolean>("set_autostart_enabled", { enabled }),
   checkMgyUpdate: () => invoke<UpdateCheckView>("check_mgy_update"),
   applyMgyUpdate: () => invoke<UpdateApplyView>("apply_mgy_update"),
+  stopAndApplyMgyUpdate: () =>
+    invoke<UpdateApplyView>("stop_and_apply_mgy_update"),
+  revealKnownPath: (kind: "mgy" | "data_dir" | "env") =>
+    invoke<void>("reveal_known_path", { kind }),
   openExternalUrl: (url: string) => openUrl(url),
   onLog: (cb: (entry: LogEntry) => void): Promise<UnlistenFn> =>
     listen<LogEntry>("mgy-log", (ev) => cb(ev.payload)),
