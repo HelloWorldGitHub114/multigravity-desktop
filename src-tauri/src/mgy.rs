@@ -2655,9 +2655,13 @@ mod tests {
 
     #[test]
     fn detects_only_cargo_target_dirs() {
-        assert!(is_cargo_target_dir(Path::new(r"E:\proj\src-tauri\target\release")));
-        assert!(is_cargo_target_dir(Path::new(r"E:\proj\src-tauri\target\debug")));
-        assert!(!is_cargo_target_dir(Path::new(r"D:\target-tools\mgy")));
-        assert!(!is_cargo_target_dir(Path::new(r"C:\Users\target\Desktop")));
+        let rel: PathBuf = ["proj", "src-tauri", "target", "release"].iter().collect();
+        let dbg: PathBuf = ["proj", "src-tauri", "target", "debug"].iter().collect();
+        let tools: PathBuf = ["target-tools", "mgy"].iter().collect();
+        let desktop: PathBuf = ["Users", "target", "Desktop"].iter().collect();
+        assert!(is_cargo_target_dir(&rel));
+        assert!(is_cargo_target_dir(&dbg));
+        assert!(!is_cargo_target_dir(&tools));
+        assert!(!is_cargo_target_dir(&desktop));
     }
 }
