@@ -314,10 +314,10 @@ export function PairPage({ overview, onPaired }: Props) {
                 fontSize: 12.5,
                 color:
                   waitStatus === "paired"
-                    ? "#059669"
+                    ? "var(--ok-text)"
                     : remainingSec === 0
-                      ? "#dc2626"
-                      : "#52525b",
+                      ? "var(--danger-text)"
+                      : "var(--text-secondary)",
                 fontWeight: 500,
               }}
               className="tabular"
@@ -329,7 +329,7 @@ export function PairPage({ overview, onPaired }: Props) {
                 </>
               ) : waitStatus === "waiting" && remainingSec > 0 ? (
                 <>
-                  <Loader2 size={13} className="spin" style={{ color: "#0284c7" }} />
+                  <Loader2 size={13} className="spin" style={{ color: "var(--accent)" }} />
                   等待扫码 · {formatCountdown(remainingSec)}
                 </>
               ) : (
@@ -343,10 +343,7 @@ export function PairPage({ overview, onPaired }: Props) {
             </div>
             <button
               className={`btn btn-sm ${promoteAction ? "btn-primary" : "btn-ghost"}`}
-              style={{
-                width: "100%",
-                color: promoteAction ? undefined : "#52525b",
-              }}
+              style={{ width: "100%" }}
               disabled={loading}
               onClick={() => void issueCode()}
             >
