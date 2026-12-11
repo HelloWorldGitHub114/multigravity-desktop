@@ -60,8 +60,17 @@ function formatEndpointTypeLabel(epType: string): string {
   }
 }
 
-function endpointPillClass(_epType: string): string {
-  return "pill-accent";
+function endpointPillClass(epType: string): string {
+  switch (epType.toLowerCase()) {
+    case "relay":
+      return "pill-ok";
+    case "lan":
+      return "pill-accent";
+    case "local":
+      return "pill-info";
+    default:
+      return "pill-muted";
+  }
 }
 
 function EndpointIcon({ epType }: { epType: string }) {
@@ -310,7 +319,7 @@ export function OverviewPage({
           <div className="stat-card">
             <div className="stat-head">
               <span className="stat-label">安全</span>
-              <span className={`stat-icon ${overview.e2ee_enabled ? "stat-icon-accent" : "stat-icon-neutral"}`}>
+              <span className={`stat-icon ${overview.e2ee_enabled ? "stat-icon-ok" : "stat-icon-neutral"}`}>
                 {overview.e2ee_enabled ? <ShieldCheck size={14} /> : <Lock size={14} />}
               </span>
             </div>
@@ -365,7 +374,7 @@ export function OverviewPage({
             <>
               <div className="kv-row">
                 <div className="kv-left">
-                  <span className="pill pill-accent" style={{ flexShrink: 0 }}>
+                  <span className="pill pill-info" style={{ flexShrink: 0 }}>
                     <Laptop size={11} />
                     本机
                   </span>

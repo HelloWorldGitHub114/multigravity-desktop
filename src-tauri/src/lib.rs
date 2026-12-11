@@ -251,6 +251,58 @@ fn reveal_known_path(
         .map_err(|e| format!("打开系统文件管理器失败: {e}"))
 }
 
+/// 为 Windows 主窗口加载与当前系统 DPI 精确 1:1 匹配的原生 icon.ico 帧（避免 32x32 被 GDI 拉伸发糊）。
+#[cfg(windows)]
+fn apply_native_window_icons(win: &tauri::WebviewWindow) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED,
+        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+    };
+
+    let Ok(hwnd) = win.hwnd() else {
+        return;
+    };
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        // tauri-build 默认将 icons/icon.ico 嵌入为 Win32 资源 ID 32512
+        let res_id = 32512usize as *const u16;
+        let big_w = GetSystemMetrics(SM_CXICON).max(32);
+        let big_h = GetSystemMetrics(SM_CYICON).max(32);
+        let small_w = GetSystemMetrics(SM_CXSMICON).max(16);
+        let small_h = GetSystemMetrics(SM_CYSMICON).max(16);
+
+        let h_big = LoadImageW(hinst, res_id, IMAGE_ICON, big_w, big_h, LR_SHARED);
+        if !h_big.is_null() {
+            SendMessageW(hwnd.0 as _, WM_SETICON, ICON_BIG as usize, h_big as isize);
+        }
+        let h_small = LoadImageW(hinst, res_id, IMAGE_ICON, small_w, small_h, LR_SHARED);
+        if !h_small.is_null() {
+            SendMessageW(hwnd.0 as _, WM_SETICON, ICON_SMALL as usize, h_small as isize);
+        }
+    }
+}
+
+/// 按当前系统托盘小图标像素尺寸（16/20/24/32/48）挑选原生矢量栅格化 PNG，避免托盘被系统二次缩放发糊。
+#[cfg(windows)]
+fn load_dpi_matched_tray_icon() -> Option<tauri::image::Image<'static>> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+
+    let target = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let bytes: &'static [u8] = if target <= 16 {
+        include_bytes!("../icons/16x16.png")
+    } else if target <= 20 {
+        include_bytes!("../icons/20x20.png")
+    } else if target <= 24 {
+        include_bytes!("../icons/24x24.png")
+    } else if target <= 32 {
+        include_bytes!("../icons/32x32.png")
+    } else {
+        include_bytes!("../icons/48x48.png")
+    };
+    tauri::image::Image::from_bytes(bytes).ok()
+}
+
 /// 在主 UI 线程显示或按需重建主窗口（Win32 窗口必须归属于跑消息循环的主线程）。
 fn ensure_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
@@ -269,6 +321,9 @@ fn ensure_main_window(app: &AppHandle) {
 
     match builder.build() {
         Ok(win) => {
+            #[cfg(windows)]
+            apply_native_window_icons(&win);
+            #[cfg(not(windows))]
             if let Some(icon) = app.default_window_icon() {
                 let _ = win.set_icon(icon.clone());
             }
@@ -473,8 +528,13 @@ pub fn run() {
                     }
                 });
 
-            if let Some(icon) = app.default_window_icon() {
-                tray_builder = tray_builder.icon(icon.clone());
+            #[cfg(windows)]
+            let tray_icon = load_dpi_matched_tray_icon().or_else(|| app.default_window_icon().cloned());
+            #[cfg(not(windows))]
+            let tray_icon = app.default_window_icon().cloned();
+
+            if let Some(icon) = tray_icon {
+                tray_builder = tray_builder.icon(icon);
             }
             tray_builder.build(app)?;
 

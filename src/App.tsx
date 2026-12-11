@@ -320,11 +320,6 @@ export function App() {
     setLogs([]);
   };
 
-  const statusDotClass = overview?.gateway_online
-    ? overview.ownership === "running_managed"
-      ? "dot-ok dot-live"
-      : "dot-warn"
-    : "dot-off";
   const statusLabel = formatGatewayStatusLabel(overview);
   const hasUpdateDot = Boolean(updateCheck?.update_available);
   const activeTabIndex = TAB_ORDER.indexOf(tab);
@@ -335,7 +330,6 @@ export function App() {
         <div className="brand" title={`网关状态：${statusLabel}`}>
           <div className="brand-icon-wrap">
             <img className="brand-mark" src={multigravityLogo} alt="Multigravity" />
-            <span className={`brand-status-dot ${statusDotClass}`} />
           </div>
           <div className="brand-title">Multigravity</div>
         </div>

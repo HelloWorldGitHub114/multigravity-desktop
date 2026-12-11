@@ -356,17 +356,6 @@ select:focus-visible {
   display: block;
 }
 
-.brand-status-dot {
-  position: absolute;
-  right: -2px;
-  bottom: -1px;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  border: 1.5px solid var(--bg-sidebar);
-  transition: background 220ms ease;
-}
-
 .brand-title {
   font-size: 14.5px;
   font-weight: 650;
@@ -1016,6 +1005,11 @@ select:focus-visible {
   min-width: 58px;
   border-radius: 999px;
   letter-spacing: 0.01em;
+}
+
+.pill-info {
+  background: var(--info-bg);
+  color: var(--info-text);
 }
 
 .pill-accent {
