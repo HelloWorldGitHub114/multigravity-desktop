@@ -4,13 +4,14 @@ mod mgy;
 use env_config::{load_env_settings_strict, save_env_settings, EnvSettings, EnvSettingsPatch};
 use mgy::{
     AppPreferences, DevicesListView, GatewayManager, GatewayOverview, LogEntry, PairWaitResult,
-    PairingSessionInfo, ServiceUninstallView, UpdateApplyView, UpdateCheckView,
+    PairingSessionInfo, ServiceUninstallView, StagedSettingsView, UpdateApplyView, UpdateCheckView,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 
 struct AppState {
@@ -95,16 +96,31 @@ async fn create_pairing_session(state: State<'_, AppState>) -> Result<PairingSes
 }
 
 #[tauri::command]
+fn get_window_session_id(state: State<'_, AppState>) -> u64 {
+    state.manager.current_window_session()
+}
+
+#[tauri::command]
 async fn wait_pairing_session(
     state: State<'_, AppState>,
     session_id: String,
     timeout_sec: u32,
+    window_session: u64,
 ) -> Result<PairWaitResult, String> {
-    // 派发前同步预留代际票据，保证主线程窗口销毁信号绝不会被排队中的阻塞任务覆盖
-    let ticket = state.manager.reserve_pair_wait_ticket()?;
+    // 校验窗口会话并同步预留代际票据；即使异步命令派发晚于窗口销毁，旧窗口会话也绝不会启动等待或误伤新窗口
+    let Some(ticket) = state
+        .manager
+        .reserve_pair_wait_ticket_for_window(window_session)?
+    else {
+        return Ok(PairWaitResult {
+            status: "cancelled".to_string(),
+            device: None,
+            message: String::new(),
+        });
+    };
     let mgr = Arc::clone(&state.manager);
     tauri::async_runtime::spawn_blocking(move || {
-        mgr.wait_pairing_session_with_ticket(&session_id, timeout_sec, ticket)
+        mgr.wait_pairing_session_with_ticket(&session_id, timeout_sec, ticket, window_session)
     })
     .await
     .map_err(|e| format!("task join error: {e}"))?
@@ -164,27 +180,43 @@ fn get_env_settings(state: State<'_, AppState>) -> Result<EnvSettings, String> {
 }
 
 #[tauri::command]
-fn save_env_settings_cmd(
-    state: State<'_, AppState>,
-    patch: EnvSettingsPatch,
-    draft_seq: Option<u64>,
-) -> Result<EnvSettings, String> {
-    let dir = state.manager.active_data_dir_strict()?;
-    let saved = save_env_settings(&dir, &patch)?;
-    state.manager.mark_env_config_saved();
-    if let Some(seq) = draft_seq {
-        state.manager.clear_staged_env_up_to(seq);
-    }
-    Ok(saved)
+fn get_staged_settings(state: State<'_, AppState>) -> StagedSettingsView {
+    state.manager.get_staged_settings()
 }
 
 #[tauri::command]
-fn stage_pending_env(
+fn discard_staged_settings(state: State<'_, AppState>) {
+    state.manager.discard_staged_settings();
+}
+
+#[tauri::command]
+fn save_env_settings_cmd(
     state: State<'_, AppState>,
-    seq: u64,
-    patch: Option<EnvSettingsPatch>,
-) {
-    state.manager.stage_pending_env(seq, patch);
+    patch: EnvSettingsPatch,
+) -> Result<EnvSettings, String> {
+    let dir = match state.manager.active_data_dir_strict() {
+        Ok(d) => d,
+        Err(err) => {
+            state.manager.record_failed_env(&patch, &err);
+            return Err(err);
+        }
+    };
+    match save_env_settings(&dir, &patch) {
+        Ok(saved) => {
+            state.manager.mark_env_config_saved();
+            state.manager.acknowledge_saved_env(&patch);
+            Ok(saved)
+        }
+        Err(err) => {
+            state.manager.record_failed_env(&patch, &err);
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+fn stage_pending_env(state: State<'_, AppState>, patch: Option<EnvSettingsPatch>) {
+    state.manager.stage_pending_env(patch);
 }
 
 #[tauri::command]
@@ -196,22 +228,23 @@ fn get_app_preferences(state: State<'_, AppState>) -> AppPreferences {
 fn save_app_preferences_cmd(
     state: State<'_, AppState>,
     prefs: AppPreferences,
-    draft_seq: Option<u64>,
 ) -> Result<AppPreferences, String> {
-    let saved = state.manager.update_preferences(prefs)?;
-    if let Some(seq) = draft_seq {
-        state.manager.clear_staged_prefs_up_to(seq);
+    let raw_prefs = prefs.clone();
+    match state.manager.update_preferences(prefs) {
+        Ok(saved) => {
+            state.manager.acknowledge_saved_prefs(&raw_prefs, &saved);
+            Ok(saved)
+        }
+        Err(err) => {
+            state.manager.record_failed_prefs(&raw_prefs, &err);
+            Err(err)
+        }
     }
-    Ok(saved)
 }
 
 #[tauri::command]
-fn stage_pending_prefs(
-    state: State<'_, AppState>,
-    seq: u64,
-    prefs: Option<AppPreferences>,
-) {
-    state.manager.stage_pending_prefs(seq, prefs);
+fn stage_pending_prefs(state: State<'_, AppState>, prefs: Option<AppPreferences>) {
+    state.manager.stage_pending_prefs(prefs);
 }
 
 #[tauri::command]
@@ -378,6 +411,9 @@ fn ensure_main_window(app: &AppHandle) {
         .resizable(true)
         .center();
 
+    let mgr = Arc::clone(&app.state::<AppState>().manager);
+    mgr.open_window_session();
+
     match builder.build() {
         Ok(win) => {
             #[cfg(windows)]
@@ -390,6 +426,7 @@ fn ensure_main_window(app: &AppHandle) {
             let _ = win.set_focus();
         }
         Err(err) => {
+            let _ = mgr.on_main_window_destroyed();
             let log_path = std::env::temp_dir().join("multigravity-desktop-error.log");
             let _ = std::fs::write(log_path, format!("build main window failed: {err}"));
         }
@@ -417,19 +454,23 @@ impl ShutdownCoordinator {
         }
     }
 
-    /// 幂等协调退出清理：首次调用者执行停机并广播完成信号，并发的二次退出/原生退出等待同一完成信号
+    /// 幂等协调退出清理：全程受单一绝对截止时间约束；首次调用者执行草稿落盘与停机并广播完成信号，并发退出方等待同一信号
     fn run_once(
         &self,
         mgr: &Arc<GatewayManager>,
         app: Option<&AppHandle>,
-        max_wait: std::time::Duration,
+        deadline: Instant,
     ) -> bool {
         let mut guard = self.state.lock().unwrap();
         if guard.started {
             if !guard.done {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
                 let (g, _) = self
                     .cvar
-                    .wait_timeout_while(guard, max_wait, |s| !s.done)
+                    .wait_timeout_while(guard, remaining, |s| !s.done)
                     .unwrap();
                 return g.done;
             }
@@ -438,9 +479,8 @@ impl ShutdownCoordinator {
         guard.started = true;
         drop(guard);
 
-        // 先同步落盘所有防抖中的设置草稿（覆盖托盘退出与 macOS Cmd+Q / Dock Quit），再停机受管网关
-        mgr.flush_staged_settings();
-        mgr.stop_managed_for_shutdown(app, max_wait);
+        let _ = mgr.flush_staged_settings(app);
+        mgr.stop_managed_for_shutdown(app, deadline);
 
         let mut done_guard = self.state.lock().unwrap();
         done_guard.done = true;
@@ -449,16 +489,53 @@ impl ShutdownCoordinator {
     }
 }
 
+/// 可恢复退出流程（用于托盘退出与 macOS Cmd+Q / Dock Quit）：先落盘未保存设置，失败时保留草稿、取消退出并唤起主界面提示用户
+fn spawn_recoverable_quit(
+    app: AppHandle,
+    mgr: Arc<GatewayManager>,
+    allow_exit: Arc<AtomicBool>,
+    coord: Arc<ShutdownCoordinator>,
+    quit_in_progress: Arc<AtomicBool>,
+) {
+    if quit_in_progress
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        if let Err(err) = mgr.flush_staged_settings(Some(&app)) {
+            mgr.mark_quit_blocked_notice(true);
+            quit_in_progress.store(false, Ordering::SeqCst);
+            let h_ui = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                ensure_main_window(&h_ui);
+                let _ = h_ui.emit("mgy-quit-blocked", err);
+            });
+            return;
+        }
+        mgr.mark_quit_blocked_notice(false);
+        coord.run_once(&mgr, Some(&app), deadline);
+        allow_exit.store(true, Ordering::SeqCst);
+        app.exit(0);
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let manager = Arc::new(GatewayManager::new());
     let tray_mgr = Arc::clone(&manager);
     let startup_mgr = Arc::clone(&manager);
     let exit_mgr = Arc::clone(&manager);
+    let exit_req_mgr = Arc::clone(&manager);
     let win_event_mgr = Arc::clone(&manager);
     let allow_exit = Arc::new(AtomicBool::new(false));
     let tray_allow_exit = Arc::clone(&allow_exit);
     let run_allow_exit = Arc::clone(&allow_exit);
+    let quit_in_progress = Arc::new(AtomicBool::new(false));
+    let tray_quit_in_progress = Arc::clone(&quit_in_progress);
+    let run_quit_in_progress = Arc::clone(&quit_in_progress);
     let shutdown_coord = Arc::new(ShutdownCoordinator::new());
     let tray_shutdown_coord = Arc::clone(&shutdown_coord);
     let exit_shutdown_coord = Arc::clone(&shutdown_coord);
@@ -477,11 +554,11 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .on_window_event(move |window, event| {
-            // 原生窗口销毁会绕过 React unmount：先同步推进代际作废排队中的配对等待，再异步回收已有子进程
+            // 原生窗口销毁会绕过 React unmount：主线程同步作废窗口会话并分离旧配对子进程，后台仅回收已分离句柄、绝不误伤新窗口
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
-                win_event_mgr.bump_pair_wait_gen();
-                let mgr = Arc::clone(&win_event_mgr);
-                std::thread::spawn(move || mgr.cancel_pair_wait());
+                if let Some(detached) = win_event_mgr.on_main_window_destroyed() {
+                    std::thread::spawn(move || detached.terminate_and_reap());
+                }
             }
         })
         .manage(AppState { manager })
@@ -562,14 +639,13 @@ pub fn run() {
                             });
                         }
                         "quit" => {
-                            let h = app.clone();
-                            let allow_flag = Arc::clone(&tray_allow_exit);
-                            let coord = Arc::clone(&tray_shutdown_coord);
-                            std::thread::spawn(move || {
-                                coord.run_once(&mgr, Some(&h), std::time::Duration::from_secs(6));
-                                allow_flag.store(true, Ordering::SeqCst);
-                                h.exit(0);
-                            });
+                            spawn_recoverable_quit(
+                                app.clone(),
+                                Arc::clone(&mgr),
+                                Arc::clone(&tray_allow_exit),
+                                Arc::clone(&tray_shutdown_coord),
+                                Arc::clone(&tray_quit_in_progress),
+                            );
                         }
                         _ => {}
                     }
@@ -608,6 +684,7 @@ pub fn run() {
             takeover_external_gateway,
             uninstall_os_service,
             create_pairing_session,
+            get_window_session_id,
             wait_pairing_session,
             cancel_pair_wait,
             list_devices,
@@ -617,6 +694,8 @@ pub fn run() {
             clear_logs,
             export_logs,
             get_env_settings,
+            get_staged_settings,
+            discard_staged_settings,
             save_env_settings_cmd,
             stage_pending_env,
             get_app_preferences,
@@ -634,13 +713,23 @@ pub fn run() {
 
     app.run(move |app_handle, event| {
         match event {
-            // 最后一个窗口被关闭销毁时拦截非显式退出以维持托盘常驻；若窗口仍打开时收到系统级退出（如 ⌘Q），放行并走 RunEvent::Exit 清理
+            // 最后一个窗口关闭时拦截退出以常驻托盘；若原生退出（如 macOS ⌘Q）时仍有未落盘设置，走可恢复落盘流程避免静默丢草稿
             RunEvent::ExitRequested { api, code, .. } => {
-                if code.is_none()
-                    && !run_allow_exit.load(Ordering::SeqCst)
-                    && app_handle.webview_windows().is_empty()
-                {
-                    api.prevent_exit();
+                if code.is_none() && !run_allow_exit.load(Ordering::SeqCst) {
+                    if app_handle.webview_windows().is_empty() {
+                        api.prevent_exit();
+                    } else if run_quit_in_progress.load(Ordering::SeqCst)
+                        || exit_req_mgr.has_staged_settings()
+                    {
+                        api.prevent_exit();
+                        spawn_recoverable_quit(
+                            app_handle.clone(),
+                            Arc::clone(&exit_req_mgr),
+                            Arc::clone(&run_allow_exit),
+                            Arc::clone(&exit_shutdown_coord),
+                            Arc::clone(&run_quit_in_progress),
+                        );
+                    }
                 }
             }
             // macOS 点击 Dock / Finder 重新激活已关闭窗口的常驻应用时重建主窗口
@@ -648,13 +737,10 @@ pub fn run() {
             RunEvent::Reopen { .. } => {
                 ensure_main_window(app_handle);
             }
-            // 兜底覆盖 macOS ⌘Q / Dock Quit / 系统关机等原生退出路径，确保受管子进程必定被终结并回收
+            // 兜底覆盖 macOS ⌘Q / Dock Quit / 系统关机等原生退出路径，受单一绝对截止时间约束确保受管子进程必定回收
             RunEvent::Exit => {
-                let done = exit_shutdown_coord.run_once(
-                    &exit_mgr,
-                    None,
-                    std::time::Duration::from_secs(6),
-                );
+                let deadline = Instant::now() + Duration::from_secs(6);
+                let done = exit_shutdown_coord.run_once(&exit_mgr, None, deadline);
                 if !done {
                     exit_mgr.force_kill_managed_child(None);
                 }

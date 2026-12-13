@@ -25,6 +25,7 @@ interface Props {
   busy: boolean;
   canStartGateway: boolean;
   startingGateway: boolean;
+  getWindowSessionId: () => Promise<number>;
   onStartGateway: () => void;
   onPaired: () => void;
 }
@@ -34,6 +35,7 @@ export function PairPage({
   busy,
   canStartGateway,
   startingGateway,
+  getWindowSessionId,
   onStartGateway,
   onPaired,
 }: Props) {
@@ -78,41 +80,49 @@ export function PairPage({
     }
   }, [overview?.gateway_online, instanceKey]);
 
-  const startWaiting = useCallback((sessionId: string, timeoutSec: number, mySeq: number) => {
-    const clamped = Math.max(15, Math.min(300, timeoutSec));
-    setWaitStatus("waiting");
-    setWaitResult(null);
-    void desktopApi
-      .waitPairingSession(sessionId, clamped)
-      .then((res) => {
-        if (!mountedRef.current || waitSeqRef.current !== mySeq) {
-          return;
-        }
-        if (res.status === "cancelled") {
-          setSession(null);
-          setQrDataUrl("");
-          setRemainingSec(0);
-          setWaitStatus("idle");
-          setWaitResult(null);
-          setError("配对等待已中断（网关可能已重启），请重新生成二维码。");
-          return;
-        }
-        setWaitResult(res);
-        setWaitStatus(res.status);
-        if (res.status === "paired") {
-          onPairedRef.current();
-        }
-      })
-      .catch((e) => {
-        if (!mountedRef.current || waitSeqRef.current !== mySeq) return;
-        setWaitResult({
-          status: "failed",
-          device: null,
-          message: String(e),
+  const startWaiting = useCallback(
+    (sessionId: string, timeoutSec: number, mySeq: number) => {
+      const clamped = Math.max(15, Math.min(300, timeoutSec));
+      setWaitStatus("waiting");
+      setWaitResult(null);
+      void getWindowSessionId()
+        .then((windowSession) => {
+          if (!mountedRef.current || waitSeqRef.current !== mySeq) {
+            return null;
+          }
+          return desktopApi.waitPairingSession(sessionId, clamped, windowSession);
+        })
+        .then((res) => {
+          if (!res || !mountedRef.current || waitSeqRef.current !== mySeq) {
+            return;
+          }
+          if (res.status === "cancelled") {
+            setSession(null);
+            setQrDataUrl("");
+            setRemainingSec(0);
+            setWaitStatus("idle");
+            setWaitResult(null);
+            setError("配对等待已中断（网关可能已重启），请重新生成二维码。");
+            return;
+          }
+          setWaitResult(res);
+          setWaitStatus(res.status);
+          if (res.status === "paired") {
+            onPairedRef.current();
+          }
+        })
+        .catch((e) => {
+          if (!mountedRef.current || waitSeqRef.current !== mySeq) return;
+          setWaitResult({
+            status: "failed",
+            device: null,
+            message: String(e),
+          });
+          setWaitStatus("failed");
         });
-        setWaitStatus("failed");
-      });
-  }, []);
+    },
+    [getWindowSessionId],
+  );
 
   const issueCode = async () => {
     waitSeqRef.current += 1;

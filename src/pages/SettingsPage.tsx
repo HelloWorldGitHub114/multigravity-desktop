@@ -31,6 +31,32 @@ interface Props {
 
 const LOG_LEVELS = ["debug", "info", "warn", "error"] as const;
 
+function applyEnvOverlay(
+  base: EnvSettings,
+  patch: EnvSettingsPatch | null,
+): EnvSettings {
+  if (!patch) return base;
+  const merged: EnvSettings = { ...base };
+  if (patch.port !== undefined) merged.port = patch.port;
+  if (patch.host !== undefined) merged.host = patch.host;
+  if (patch.enable_ipv6 !== undefined) merged.enable_ipv6 = patch.enable_ipv6;
+  if (patch.trust_lan !== undefined) merged.trust_lan = patch.trust_lan;
+  if (patch.log_level !== undefined) merged.log_level = patch.log_level;
+  if (patch.quota_alert_enabled !== undefined) {
+    merged.quota_alert_enabled = patch.quota_alert_enabled;
+  }
+  if (patch.apns_enabled !== undefined) {
+    merged.apns_enabled = patch.apns_enabled;
+  }
+  if (patch.live_activity_push_enabled !== undefined) {
+    merged.live_activity_push_enabled = patch.live_activity_push_enabled;
+  }
+  if (!merged.apns_enabled) {
+    merged.live_activity_push_enabled = false;
+  }
+  return merged;
+}
+
 function formatInstallSourceLabel(src: string): string {
   switch (src.toLowerCase()) {
     case "standalone":
@@ -74,6 +100,7 @@ export function SettingsPage({
   const [applyingUpdate, setApplyingUpdate] = useState(false);
   const [applyOutcome, setApplyOutcome] = useState<{
     targetPath: string;
+    expectedVersion: string;
     view: UpdateApplyView;
   } | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -82,11 +109,12 @@ export function SettingsPage({
   const lastSavedPortRef = useRef<number>(58900);
   const prefsLatestRef = useRef<AppPreferences | null>(null);
   const prevCustomPathRef = useRef<string | null>(null);
-  const prevResolvedPathRef = useRef<string | null>(null);
   const overviewPathRef = useRef<string>("");
+  const overviewVersionRef = useRef<string>("");
   const onCheckUpdateRef = useRef(onCheckUpdate);
   onCheckUpdateRef.current = onCheckUpdate;
   overviewPathRef.current = overview?.mgy_path ?? "";
+  overviewVersionRef.current = overview?.mgy_version ?? "";
 
   useEffect(() => {
     setQueueState(settingsQueue.getSnapshot());
@@ -98,14 +126,12 @@ export function SettingsPage({
   useEffect(() => {
     onRegisterEnvSync((saved) => {
       lastSavedPortRef.current = saved.port;
-      if (envLatestRef.current) {
-        const merged = {
-          ...envLatestRef.current,
-          port_is_explicit: saved.port_is_explicit,
-          default_port: saved.default_port,
-        };
-        envLatestRef.current = merged;
-        setEnv(merged);
+      const unsaved = settingsQueue.getUnsavedEnvPatch();
+      const reconciled = applyEnvOverlay(saved, unsaved);
+      envLatestRef.current = reconciled;
+      setEnv(reconciled);
+      if (!settingsQueue.hasDebouncedPort() && unsaved?.port === undefined) {
+        setPortInput(String(reconciled.port));
       }
     });
     onRegisterPrefsSync((saved, isLatest) => {
@@ -118,22 +144,24 @@ export function SettingsPage({
       onRegisterEnvSync(null);
       onRegisterPrefsSync(null);
     };
-  }, [onRegisterEnvSync, onRegisterPrefsSync]);
+  }, [onRegisterEnvSync, onRegisterPrefsSync, settingsQueue]);
 
   const reloadEnv = useCallback(async () => {
     setEnvLoadError(null);
     try {
-      const e = await desktopApi.getEnvSettings();
-      setEnv(e);
-      envLatestRef.current = e;
-      lastSavedPortRef.current = e.port;
-      setPortInput(String(e.port));
+      await settingsQueue.ensureHydrated();
+      const diskEnv = await desktopApi.getEnvSettings();
+      const effectiveEnv = applyEnvOverlay(diskEnv, settingsQueue.getUnsavedEnvPatch());
+      setEnv(effectiveEnv);
+      envLatestRef.current = effectiveEnv;
+      lastSavedPortRef.current = diskEnv.port;
+      setPortInput(String(effectiveEnv.port));
     } catch (err) {
       setEnv(null);
       envLatestRef.current = null;
       setEnvLoadError(String(err));
     }
-  }, []);
+  }, [settingsQueue]);
 
   useEffect(() => {
     let active = true;
@@ -141,26 +169,33 @@ export function SettingsPage({
       desktopApi.getEnvSettings(),
       desktopApi.getAppPreferences(),
       desktopApi.getAutostartEnabled(),
+      settingsQueue.ensureHydrated(),
     ]).then(([envRes, prefsRes, autoRes]) => {
       if (!active) return;
       if (envRes.status === "fulfilled") {
-        setEnv(envRes.value);
-        envLatestRef.current = envRes.value;
+        const effectiveEnv = applyEnvOverlay(
+          envRes.value,
+          settingsQueue.getUnsavedEnvPatch(),
+        );
+        setEnv(effectiveEnv);
+        envLatestRef.current = effectiveEnv;
         lastSavedPortRef.current = envRes.value.port;
-        setPortInput(String(envRes.value.port));
+        setPortInput(String(effectiveEnv.port));
         setEnvLoadError(null);
       } else {
         setEnvLoadError(String(envRes.reason));
       }
       if (prefsRes.status === "fulfilled") {
-        setPrefs(prefsRes.value);
-        prefsLatestRef.current = prefsRes.value;
+        const effectivePrefs = settingsQueue.getUnsavedPrefs() ?? prefsRes.value;
+        setPrefs(effectivePrefs);
+        prefsLatestRef.current = effectivePrefs;
       } else {
         setError(String(prefsRes.reason));
       }
       if (autoRes.status === "fulfilled") {
         setAutostart(autoRes.value);
       }
+      setQueueState(settingsQueue.getSnapshot());
       setPrefsLoaded(true);
     });
 
@@ -175,8 +210,19 @@ export function SettingsPage({
     overview?.mgy_found && overview?.capabilities.includes("update.v1"),
   );
 
+  const triggerCheckUpdate = useCallback(
+    (force: boolean) => {
+      setApplyOutcome(null);
+      onCheckUpdateRef.current(force);
+    },
+    [],
+  );
+
   useEffect(() => {
     if (supportsUpdateV1) {
+      if (autoCheckNonce > 0) {
+        setApplyOutcome(null);
+      }
       onCheckUpdateRef.current(autoCheckNonce > 0);
     }
   }, [supportsUpdateV1, autoCheckNonce]);
@@ -191,14 +237,19 @@ export function SettingsPage({
     prevCustomPathRef.current = customPath;
   }, [prefsLoaded, prefs?.mgy_path, onClearUpdateCache]);
 
-  // 自动探测或路径变动导致实际解析的 mgy 身份变化时，立即失效旧更新结果
+  // 实际解析的 mgy 路径或版本不再匹配旧更新结果时，立即失效旧更新状态
   useEffect(() => {
     const resolvedPath = overview?.mgy_path ?? "";
-    if (prevResolvedPathRef.current !== null && prevResolvedPathRef.current !== resolvedPath) {
-      setApplyOutcome(null);
-    }
-    prevResolvedPathRef.current = resolvedPath;
-  }, [overview?.mgy_path]);
+    const resolvedVersion = overview?.mgy_version ?? "";
+    setApplyOutcome((prev) => {
+      if (!prev) return null;
+      if (prev.targetPath !== resolvedPath) return null;
+      if (prev.expectedVersion && resolvedVersion && prev.expectedVersion !== resolvedVersion) {
+        return null;
+      }
+      return prev;
+    });
+  }, [overview?.mgy_path, overview?.mgy_version]);
 
   const commitEnvPatch = useCallback(
     (patch: EnvSettingsPatch, debounceMs = 0) => {
@@ -273,12 +324,20 @@ export function SettingsPage({
 
   const handleRunUpdate = async () => {
     const startPath = overviewPathRef.current;
+    const startVersion = overviewVersionRef.current;
     setApplyingUpdate(true);
     setError(null);
     try {
       const res = await onApplyUpdate();
       if (overviewPathRef.current === startPath) {
-        setApplyOutcome({ targetPath: startPath, view: res });
+        const expectedVersion = res.updated
+          ? res.latest_version || overviewVersionRef.current
+          : res.current_version || startVersion;
+        setApplyOutcome({
+          targetPath: startPath,
+          expectedVersion,
+          view: res,
+        });
       }
     } catch (e) {
       if (overviewPathRef.current === startPath) {
@@ -286,6 +345,30 @@ export function SettingsPage({
       }
     } finally {
       setApplyingUpdate(false);
+    }
+  };
+
+  const handleDiscardFailedDrafts = async () => {
+    setError(null);
+    await settingsQueue.discardFailedDrafts();
+    const [envRes, prefsRes] = await Promise.allSettled([
+      desktopApi.getEnvSettings(),
+      desktopApi.getAppPreferences(),
+    ]);
+    if (envRes.status === "fulfilled") {
+      const effectiveEnv = applyEnvOverlay(
+        envRes.value,
+        settingsQueue.getUnsavedEnvPatch(),
+      );
+      setEnv(effectiveEnv);
+      envLatestRef.current = effectiveEnv;
+      lastSavedPortRef.current = envRes.value.port;
+      setPortInput(String(effectiveEnv.port));
+    }
+    if (prefsRes.status === "fulfilled") {
+      const effectivePrefs = settingsQueue.getUnsavedPrefs() ?? prefsRes.value;
+      setPrefs(effectivePrefs);
+      prefsLatestRef.current = effectivePrefs;
     }
   };
 
@@ -310,8 +393,15 @@ export function SettingsPage({
   }
 
   const currentResolvedPath = overview?.mgy_path ?? "";
+  const currentResolvedVersion = overview?.mgy_version ?? "";
   const applyResult =
-    applyOutcome && applyOutcome.targetPath === currentResolvedPath ? applyOutcome.view : null;
+    applyOutcome &&
+    applyOutcome.targetPath === currentResolvedPath &&
+    (!applyOutcome.expectedVersion ||
+      !currentResolvedVersion ||
+      applyOutcome.expectedVersion === currentResolvedVersion)
+      ? applyOutcome.view
+      : null;
   const prefsBusy = queueState.prefsSaveState === "saving";
 
   const renderUpdateRow = () => {
@@ -381,16 +471,18 @@ export function SettingsPage({
             <div className="form-desc">
               {overview.ownership === "running_managed"
                 ? "点击右侧按钮将由后端自动停止受管网关、完成更新并重新启动。"
-                : "当前为外部实例占用，请先停止外部 mgy 进程后再重试。"}
+                : overview.ownership === "stopped"
+                  ? "网关已停止，可点击右侧按钮重新尝试替换更新。"
+                  : "当前为外部实例占用，请先停止外部 mgy 进程后再重试。"}
             </div>
           </div>
-          {overview.ownership === "running_managed" && (
+          {(overview.ownership === "running_managed" || overview.ownership === "stopped") && (
             <button
               className="btn btn-sm btn-primary"
               disabled={busy || prefsBusy}
               onClick={() => void handleRunUpdate()}
             >
-              停止网关并更新
+              {overview.ownership === "running_managed" ? "停止网关并更新" : "重试更新"}
             </button>
           )}
         </div>
@@ -446,7 +538,7 @@ export function SettingsPage({
       return (
         <div className="form-row" style={{ background: "var(--danger-soft)", flexWrap: "wrap" }}>
           <span style={{ fontSize: 12.5, flex: 1 }}>检查更新失败：{updateCheckError}</span>
-          <button className="btn btn-sm" onClick={() => onCheckUpdate(true)}>
+          <button className="btn btn-sm" onClick={() => triggerCheckUpdate(true)}>
             重试
           </button>
         </div>
@@ -534,7 +626,7 @@ export function SettingsPage({
           <button
             className="btn btn-sm"
             disabled={checkingUpdate}
-            onClick={() => onCheckUpdate(true)}
+            onClick={() => triggerCheckUpdate(true)}
           >
             重新检查
           </button>
@@ -550,7 +642,7 @@ export function SettingsPage({
             当前版本 v{overview.mgy_version || "未知"} · {formatInstallSourceLabel(installSource)}
           </div>
         </div>
-        <button className="btn btn-sm" onClick={() => onCheckUpdate(true)}>
+        <button className="btn btn-sm" onClick={() => triggerCheckUpdate(true)}>
           检查更新
         </button>
       </div>
@@ -570,19 +662,27 @@ export function SettingsPage({
             </div>
           </div>
           {(queueState.hasFailedEnv || queueState.hasFailedPrefs) && (
-            <button
-              className="btn btn-sm"
-              onClick={() => {
-                if (queueState.hasFailedPrefs) {
-                  void settingsQueue.retryPrefsSave().catch(() => {});
-                }
-                if (queueState.hasFailedEnv) {
-                  void settingsQueue.retryEnvSave().catch(() => {});
-                }
-              }}
-            >
-              重试保存
-            </button>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <button
+                className="btn btn-sm btn-ghost"
+                onClick={() => void handleDiscardFailedDrafts()}
+              >
+                放弃未保存更改
+              </button>
+              <button
+                className="btn btn-sm"
+                onClick={() => {
+                  if (queueState.hasFailedPrefs) {
+                    void settingsQueue.retryPrefsSave().catch(() => {});
+                  }
+                  if (queueState.hasFailedEnv) {
+                    void settingsQueue.retryEnvSave().catch(() => {});
+                  }
+                }}
+              >
+                重试保存
+              </button>
+            </div>
           )}
         </div>
       )}
@@ -861,11 +961,20 @@ export function SettingsPage({
                     </span>
                     <span style={{ fontSize: 12.5 }}>APNs</span>
                   </label>
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <label
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 8,
+                      opacity: env.apns_enabled ? 1 : 0.5,
+                    }}
+                    title={env.apns_enabled ? undefined : "需先开启 APNs 推送后才可启用灵动岛"}
+                  >
                     <span className="toggle">
                       <input
                         type="checkbox"
-                        checked={env.live_activity_push_enabled}
+                        disabled={!env.apns_enabled}
+                        checked={env.apns_enabled && env.live_activity_push_enabled}
                         onChange={(e) =>
                           commitEnvPatch({
                             live_activity_push_enabled: e.target.checked,

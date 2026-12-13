@@ -135,6 +135,14 @@ export interface AppPreferences {
   auto_start_gateway_on_launch: boolean;
 }
 
+export interface StagedSettingsView {
+  env_patch: EnvSettingsPatch | null;
+  prefs: AppPreferences | null;
+  env_error: string | null;
+  prefs_error: string | null;
+  quit_blocked: boolean;
+}
+
 export interface UpdateCheckView {
   current_version: string;
   latest_version: string;
@@ -146,6 +154,7 @@ export interface UpdateCheckView {
   install_source: string;
   upgrade_command: string;
   release_url: string;
+  target_path: string;
   message: string;
 }
 

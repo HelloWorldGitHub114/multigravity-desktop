@@ -22,7 +22,6 @@ jobs:
       tag: ${{ steps.resolve.outputs.tag }}
       sha: ${{ steps.resolve.outputs.sha }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
-      make_latest: ${{ steps.resolve.outputs.make_latest }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -67,35 +66,14 @@ jobs:
 
           if [[ "$TAG" == *-* ]]; then
             IS_PRERELEASE="true"
-            MAKE_LATEST="false"
           else
             IS_PRERELEASE="false"
-            MAKE_LATEST="$(TAG_ENV="$TAG" python3 - <<'PY'
-import os, re, subprocess
-target = os.environ["TAG_ENV"]
-m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", target)
-if not m:
-    print("false")
-    raise SystemExit(0)
-target_ver = tuple(int(x) for x in m.groups())
-raw_tags = subprocess.check_output(["git", "tag", "-l", "v*"], text=True).splitlines()
-highest = target_ver
-for t in raw_tags:
-    tm = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", t.strip())
-    if tm:
-        v = tuple(int(x) for x in tm.groups())
-        if v > highest:
-            highest = v
-print("true" if target_ver >= highest else "false")
-PY
-            )"
           fi
 
           {
             echo "tag=${TAG}"
             echo "sha=${SHA}"
             echo "prerelease=${IS_PRERELEASE}"
-            echo "make_latest=${MAKE_LATEST}"
           } >> "$GITHUB_OUTPUT"
 
   build-windows:
@@ -209,6 +187,9 @@ PY
   publish:
     needs: [prepare, build-windows, build-macos]
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -221,12 +202,54 @@ PY
         working-directory: all-assets
         run: sha256sum * > SHA256SUMS.txt
 
+      - name: Compute make_latest from freshly fetched tags
+        id: latest
+        shell: bash
+        env:
+          TARGET_TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            echo "make_latest=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          TAGS_OUTPUT="$(git ls-remote --tags --refs "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" 'refs/tags/v*')"
+          MAKE_LATEST="$(TAGS_OUTPUT="$TAGS_OUTPUT" TARGET_TAG="$TARGET_TAG" python3 - <<'PY'
+          import os, re
+          target = os.environ["TARGET_TAG"]
+          m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", target)
+          if not m:
+              print("false")
+              raise SystemExit(0)
+          target_ver = tuple(int(x) for x in m.groups())
+          highest = target_ver
+          for line in os.environ.get("TAGS_OUTPUT", "").splitlines():
+              parts = line.split("\t")
+              if len(parts) < 2:
+                  continue
+              ref = parts[1].strip()
+              if not ref.startswith("refs/tags/"):
+                  continue
+              tag_name = ref[len("refs/tags/"):]
+              tm = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag_name)
+              if tm:
+                  v = tuple(int(x) for x in tm.groups())
+                  if v > highest:
+                      highest = v
+          print("true" if target_ver >= highest else "false")
+          PY
+          )"
+          echo "make_latest=${MAKE_LATEST}" >> "$GITHUB_OUTPUT"
+
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: Multigravity Desktop ${{ needs.prepare.outputs.tag }}
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
-          make_latest: ${{ needs.prepare.outputs.make_latest }}
+          make_latest: ${{ steps.latest.outputs.make_latest }}
           generate_release_notes: true
           files: all-assets/*

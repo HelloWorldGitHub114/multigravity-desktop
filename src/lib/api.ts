@@ -12,12 +12,14 @@ import type {
   PairingSessionInfo,
   PairWaitResult,
   ServiceUninstallView,
+  StagedSettingsView,
   UpdateApplyView,
   UpdateCheckView,
 } from "./types";
 
 export const desktopApi = {
   getAppVersion: () => getVersion().catch(() => "0.1.0"),
+  getWindowSessionId: () => invoke<number>("get_window_session_id"),
   getOverview: (checkService = false) =>
     invoke<GatewayOverview>("get_overview", { checkService }),
   startGateway: () => invoke<GatewayOverview>("start_gateway"),
@@ -29,8 +31,16 @@ export const desktopApi = {
     invoke<ServiceUninstallView>("uninstall_os_service"),
   createPairingSession: () =>
     invoke<PairingSessionInfo>("create_pairing_session"),
-  waitPairingSession: (sessionId: string, timeoutSec: number) =>
-    invoke<PairWaitResult>("wait_pairing_session", { sessionId, timeoutSec }),
+  waitPairingSession: (
+    sessionId: string,
+    timeoutSec: number,
+    windowSession: number,
+  ) =>
+    invoke<PairWaitResult>("wait_pairing_session", {
+      sessionId,
+      timeoutSec,
+      windowSession,
+    }),
   cancelPairWait: () => invoke<void>("cancel_pair_wait"),
   listDevices: () => invoke<DevicesListView>("list_devices"),
   revokeDevice: (deviceId: string) =>
@@ -40,21 +50,17 @@ export const desktopApi = {
   clearLogs: () => invoke<number>("clear_logs"),
   exportLogs: () => invoke<string>("export_logs"),
   getEnvSettings: () => invoke<EnvSettings>("get_env_settings"),
-  saveEnvSettings: (patch: EnvSettingsPatch, draftSeq?: number) =>
-    invoke<EnvSettings>("save_env_settings_cmd", {
-      patch,
-      draftSeq: draftSeq ?? null,
-    }),
-  stagePendingEnv: (seq: number, patch: EnvSettingsPatch | null) =>
-    invoke<void>("stage_pending_env", { seq, patch }),
+  getStagedSettings: () => invoke<StagedSettingsView>("get_staged_settings"),
+  discardStagedSettings: () => invoke<void>("discard_staged_settings"),
+  saveEnvSettings: (patch: EnvSettingsPatch) =>
+    invoke<EnvSettings>("save_env_settings_cmd", { patch }),
+  stagePendingEnv: (patch: EnvSettingsPatch | null) =>
+    invoke<void>("stage_pending_env", { patch }),
   getAppPreferences: () => invoke<AppPreferences>("get_app_preferences"),
-  saveAppPreferences: (prefs: AppPreferences, draftSeq?: number) =>
-    invoke<AppPreferences>("save_app_preferences_cmd", {
-      prefs,
-      draftSeq: draftSeq ?? null,
-    }),
-  stagePendingPrefs: (seq: number, prefs: AppPreferences | null) =>
-    invoke<void>("stage_pending_prefs", { seq, prefs }),
+  saveAppPreferences: (prefs: AppPreferences) =>
+    invoke<AppPreferences>("save_app_preferences_cmd", { prefs }),
+  stagePendingPrefs: (prefs: AppPreferences | null) =>
+    invoke<void>("stage_pending_prefs", { prefs }),
   getAutostartEnabled: () => invoke<boolean>("get_autostart_enabled"),
   setAutostartEnabled: (enabled: boolean) =>
     invoke<boolean>("set_autostart_enabled", { enabled }),
@@ -74,4 +80,6 @@ export const desktopApi = {
   openExternalUrl: (url: string) => openUrl(url),
   onLog: (cb: (entry: LogEntry) => void): Promise<UnlistenFn> =>
     listen<LogEntry>("mgy-log", (ev) => cb(ev.payload)),
+  onQuitBlocked: (cb: (reason: string) => void): Promise<UnlistenFn> =>
+    listen<string>("mgy-quit-blocked", (ev) => cb(ev.payload)),
 };

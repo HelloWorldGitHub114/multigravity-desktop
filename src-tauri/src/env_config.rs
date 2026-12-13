@@ -28,7 +28,7 @@ pub struct EnvSettings {
 }
 
 /// 按需局部更新补丁：仅修改显式传入的字段，未传入的配置键保持原文件不变
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct EnvSettingsPatch {
     pub port: Option<u16>,
@@ -39,6 +39,78 @@ pub struct EnvSettingsPatch {
     pub quota_alert_enabled: Option<bool>,
     pub apns_enabled: Option<bool>,
     pub live_activity_push_enabled: Option<bool>,
+}
+
+impl EnvSettingsPatch {
+    pub fn is_empty(&self) -> bool {
+        self.port.is_none()
+            && self.host.is_none()
+            && self.enable_ipv6.is_none()
+            && self.trust_lan.is_none()
+            && self.log_level.is_none()
+            && self.quota_alert_enabled.is_none()
+            && self.apns_enabled.is_none()
+            && self.live_activity_push_enabled.is_none()
+    }
+
+    pub fn merge_from(&mut self, newer: &EnvSettingsPatch) {
+        if newer.port.is_some() {
+            self.port = newer.port;
+        }
+        if newer.host.is_some() {
+            self.host = newer.host.clone();
+        }
+        if newer.enable_ipv6.is_some() {
+            self.enable_ipv6 = newer.enable_ipv6;
+        }
+        if newer.trust_lan.is_some() {
+            self.trust_lan = newer.trust_lan;
+        }
+        if newer.log_level.is_some() {
+            self.log_level = newer.log_level.clone();
+        }
+        if newer.quota_alert_enabled.is_some() {
+            self.quota_alert_enabled = newer.quota_alert_enabled;
+        }
+        if newer.apns_enabled.is_some() {
+            self.apns_enabled = newer.apns_enabled;
+        }
+        if newer.live_activity_push_enabled.is_some() {
+            self.live_activity_push_enabled = newer.live_activity_push_enabled;
+        }
+    }
+
+    /// 按字段精确确认已落盘的变更：仅清除值与已持久化补丁一致的暂存字段，绝不误清其他尚未落盘的字段
+    pub fn clear_persisted(&mut self, saved: &EnvSettingsPatch) {
+        if saved.port.is_some() && self.port == saved.port {
+            self.port = None;
+        }
+        if saved.host.is_some() && self.host == saved.host {
+            self.host = None;
+        }
+        if saved.enable_ipv6.is_some() && self.enable_ipv6 == saved.enable_ipv6 {
+            self.enable_ipv6 = None;
+        }
+        if saved.trust_lan.is_some() && self.trust_lan == saved.trust_lan {
+            self.trust_lan = None;
+        }
+        if saved.log_level.is_some() && self.log_level == saved.log_level {
+            self.log_level = None;
+        }
+        if saved.quota_alert_enabled.is_some()
+            && self.quota_alert_enabled == saved.quota_alert_enabled
+        {
+            self.quota_alert_enabled = None;
+        }
+        if saved.apns_enabled.is_some() && self.apns_enabled == saved.apns_enabled {
+            self.apns_enabled = None;
+        }
+        if saved.live_activity_push_enabled.is_some()
+            && self.live_activity_push_enabled == saved.live_activity_push_enabled
+        {
+            self.live_activity_push_enabled = None;
+        }
+    }
 }
 
 /// 与上游 mgy 一致的实际生效启动配置（按进程环境变量 -> MULTIGRAVITY_ENV -> 可选 CWD .env -> data_dir/.env 优先级解析）
@@ -151,7 +223,7 @@ fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// 将相对路径基于当前桌面进程工作目录固化为绝对路径，避免子进程解析分歧
+/// 将相对路径基于当前桌面进程工作目录固化为绝对路径，避免子进程或后续不同工作目录启动解析分歧
 pub fn absolutize_path(path: PathBuf) -> PathBuf {
     let joined = if path.is_absolute() {
         path
@@ -199,6 +271,18 @@ pub fn resolve_active_profile_strict() -> Result<Option<String>, String> {
         Some(raw) => validate_profile_name(&raw).map(Some),
         None => Ok(None),
     }
+}
+
+fn effective_profile_from_map(map: &HashMap<String, String>) -> Result<Option<String>, String> {
+    for key in ["MGY_PROFILE", "MULTIGRAVITY_PROFILE"] {
+        let canon = canonical_env_key(key);
+        if let Some(raw) = map.get(&canon) {
+            if !raw.trim().is_empty() {
+                return validate_profile_name(raw).map(Some);
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn resolve_data_dir_with_env(
@@ -309,13 +393,22 @@ fn parse_env_map(content: &str) -> HashMap<String, String> {
     map
 }
 
-fn env_bool_default(map: &HashMap<String, String>, key: &str, default_val: bool) -> bool {
-    let canon = canonical_env_key(key);
-    match map.get(&canon).map(|s| s.trim().to_ascii_lowercase()) {
-        Some(v) if matches!(v.as_str(), "1" | "true" | "yes" | "on") => true,
-        Some(v) if matches!(v.as_str(), "0" | "false" | "no" | "off") => false,
-        _ => default_val,
+fn env_bool_any_default(map: &HashMap<String, String>, keys: &[&str], default_val: bool) -> bool {
+    for key in keys {
+        let canon = canonical_env_key(key);
+        if let Some(raw) = map.get(&canon) {
+            let v = raw.trim().to_ascii_lowercase();
+            if v.is_empty() {
+                continue;
+            }
+            return matches!(v.as_str(), "1" | "true" | "yes" | "on");
+        }
     }
+    default_val
+}
+
+fn env_bool_default(map: &HashMap<String, String>, key: &str, default_val: bool) -> bool {
+    env_bool_any_default(map, &[key], default_val)
 }
 
 fn trust_lan_from_map(map: &HashMap<String, String>) -> bool {
@@ -347,6 +440,8 @@ pub fn load_effective_launch_config(data_dir: &Path) -> EffectiveLaunchConfig {
         "MULTIGRAVITY_TRUST_LAN",
         "TRUST_LAN",
         "ALLOW_LAN",
+        "MGY_PROFILE",
+        "MULTIGRAVITY_PROFILE",
     ];
     let mut effective: HashMap<String, String> = HashMap::new();
     for key in KEYS {
@@ -375,7 +470,7 @@ pub fn load_effective_launch_config(data_dir: &Path) -> EffectiveLaunchConfig {
         }
     }
 
-    let active_profile = resolve_active_profile_strict().ok().flatten();
+    let active_profile = effective_profile_from_map(&effective).ok().flatten();
     let fallback_port = default_port_for_data_dir(data_dir, active_profile.as_deref());
 
     let port = effective
@@ -433,6 +528,17 @@ fn read_existing_env_text(env_path: &Path) -> Result<String, String> {
     }
 }
 
+fn resolve_effective_profile_with_content(
+    shell_profile: Option<String>,
+    content: &str,
+) -> Result<Option<String>, String> {
+    if shell_profile.is_some() {
+        return Ok(shell_profile);
+    }
+    let map = parse_env_map(content);
+    effective_profile_from_map(&map)
+}
+
 fn parse_env_settings_from_text(
     env_path: &Path,
     content: &str,
@@ -451,7 +557,9 @@ fn parse_env_settings_from_text(
         .get(&canonical_env_key("MULTIGRAVITY_HOST"))
         .cloned()
         .unwrap_or_default();
-    let enable_ipv6 = env_bool_default(&map, "MULTIGRAVITY_ENABLE_IPV6", false);
+    // 对齐上游 config.go:981 / 526 / 534 别名与开关联动语义
+    let enable_ipv6 =
+        env_bool_any_default(&map, &["MULTIGRAVITY_ENABLE_IPV6", "MGY_ENABLE_IPV6"], false);
     let trust_lan = trust_lan_from_map(&map);
     let log_level = map
         .get(&canonical_env_key("MULTIGRAVITY_LOG_LEVEL"))
@@ -460,8 +568,9 @@ fn parse_env_settings_from_text(
         .unwrap_or_else(|| "info".to_string());
 
     let quota_alert_enabled = env_bool_default(&map, "QUOTA_ALERT_ENABLED", true);
-    let apns_enabled = env_bool_default(&map, "APNS_ENABLED", true);
-    let live_activity_push_enabled = env_bool_default(&map, "LIVE_ACTIVITY_PUSH_ENABLED", true);
+    let apns_enabled = env_bool_any_default(&map, &["APNS_ENABLED", "APNS_ENABLE"], true);
+    let live_activity_push_enabled =
+        apns_enabled && env_bool_default(&map, "LIVE_ACTIVITY_PUSH_ENABLED", true);
 
     EnvSettings {
         env_path: env_path.to_string_lossy().to_string(),
@@ -486,12 +595,14 @@ pub fn load_env_settings_at_with_default_port(
     Ok(parse_env_settings_from_text(env_path, &content, default_port))
 }
 
-/// 严格读取 .env（用于设置页，仅文件不存在视为新配置；非法 profile、符号链接、编码或权限异常必须阻断并提示）
+/// 严格读取 .env（用于设置页，仅文件不存在视为新配置；非法 shell/.env profile、符号链接、编码或权限异常必须阻断并提示）
 pub fn load_env_settings_strict(data_dir: &Path) -> Result<EnvSettings, String> {
-    let active_profile = resolve_active_profile_strict()?;
-    let default_port = default_port_for_data_dir(data_dir, active_profile.as_deref());
+    let shell_profile = resolve_active_profile_strict()?;
     let env_path = resolve_env_path(data_dir);
-    load_env_settings_at_with_default_port(&env_path, default_port)
+    let content = read_existing_env_text(&env_path)?;
+    let active_profile = resolve_effective_profile_with_content(shell_profile, &content)?;
+    let default_port = default_port_for_data_dir(data_dir, active_profile.as_deref());
+    Ok(parse_env_settings_from_text(&env_path, &content, default_port))
 }
 
 fn validate_env_value(key: &str, value: &str) -> Result<(), String> {
@@ -501,7 +612,7 @@ fn validate_env_value(key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 仅修改指定路径下补丁中显式出现的白名单配置键，完整保留原有注释、空行、未改动键与其他自定义配置，并独占临时文件原子替换。
+/// 仅修改指定路径下补丁中显式出现的白名单配置键，完整保留原有注释、空行、未改动键与其他自定义配置，并独占 0600 临时文件原子替换。
 pub fn save_env_settings_at_with_default_port(
     env_path: &Path,
     patch: &EnvSettingsPatch,
@@ -563,7 +674,6 @@ pub fn save_env_settings_at_with_default_port(
         return load_env_settings_at_with_default_port(env_path, default_port);
     }
 
-    // 键匹配按平台大小写规则归一化，Windows 下可原地覆盖小写的 multigravity_port=... 避免被首行旧值遮蔽
     let update_map: HashMap<String, (&str, &str)> = updates
         .iter()
         .map(|(k, v)| (canonical_env_key(k), (*k, v.as_str())))
@@ -617,9 +727,16 @@ pub fn save_env_settings_at_with_default_port(
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent_dir.join(format!(".{file_stem}.{}.{seq}.tmp", std::process::id()));
 
-    let mut tmp_file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    // Unix 下临时文件自创建即限定为 0600，防止写入至重命名窗口内向同机其他用户暴露私密配置
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+
+    let mut tmp_file = open_opts
         .open(&tmp_path)
         .map_err(|e| format!("创建临时配置文件失败: {e}"))?;
 
@@ -634,7 +751,10 @@ pub fn save_env_settings_at_with_default_port(
     drop(tmp_file);
 
     if let Some(perms) = existing_perms {
-        let _ = fs::set_permissions(&tmp_path, perms);
+        if let Err(e) = fs::set_permissions(&tmp_path, perms) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("恢复配置文件权限失败: {e}"));
+        }
     }
 
     // 直接覆盖式原子重命名（Rust 标准库在 Windows 与 Unix 上均支持目标文件替换，避免先删原文件造成丢失窗口）
@@ -646,11 +766,13 @@ pub fn save_env_settings_at_with_default_port(
     load_env_settings_at_with_default_port(env_path, default_port)
 }
 
-/// 生产入口：校验 profile 与目标路径后原子写回 .env
+/// 生产入口：校验 shell 与 .env 内声明的 profile 及目标路径后原子写回 .env
 pub fn save_env_settings(data_dir: &Path, patch: &EnvSettingsPatch) -> Result<EnvSettings, String> {
-    let active_profile = resolve_active_profile_strict()?;
-    let default_port = default_port_for_data_dir(data_dir, active_profile.as_deref());
+    let shell_profile = resolve_active_profile_strict()?;
     let env_path = resolve_env_path(data_dir);
+    let existing = read_existing_env_text(&env_path)?;
+    let active_profile = resolve_effective_profile_with_content(shell_profile, &existing)?;
+    let default_port = default_port_for_data_dir(data_dir, active_profile.as_deref());
     save_env_settings_at_with_default_port(&env_path, patch, default_port)
 }
 
@@ -720,6 +842,9 @@ MULTIGRAVITY_PORT=
 MULTIGRAVITY_PORT=58901
 MULTIGRAVITY_PORT=59999
 TRUST_LAN=1
+MGY_ENABLE_IPV6=1
+APNS_ENABLE=0
+LIVE_ACTIVITY_PUSH_ENABLED=1
 MULTIGRAVITY_LOG_LEVEL=info
 ";
         fs::write(&env_file, original).unwrap();
@@ -728,6 +853,10 @@ MULTIGRAVITY_LOG_LEVEL=info
         assert_eq!(loaded.port, 58901);
         assert!(loaded.port_is_explicit);
         assert!(loaded.trust_lan);
+        assert!(loaded.enable_ipv6);
+        assert!(!loaded.apns_enabled);
+        // 上游将 Live Activity 联动受限于 APNs 开关
+        assert!(!loaded.live_activity_push_enabled);
 
         let saved = save_env_settings_at_with_default_port(
             &env_file,
@@ -825,6 +954,11 @@ MULTIGRAVITY_LOG_LEVEL=info
         // 对齐上游 main.go:profileDefaultPort("dev") == 58915
         assert_eq!(profile_default_port("dev"), 58915);
 
+        // .env 内声明 profile 时须参与校验与默认端口计算
+        let prof = resolve_effective_profile_with_content(None, "MGY_PROFILE=work\n").unwrap();
+        assert_eq!(prof.as_deref(), Some("work"));
+        assert!(resolve_effective_profile_with_content(None, "MGY_PROFILE=CON\n").is_err());
+
         let home = std::env::temp_dir().join("mgy-home-sim");
         let resolved = resolve_data_dir_with_env(None, None, Some("work"), Some(&home)).unwrap();
         assert_eq!(resolved, home.join(".multigravity").join("profiles").join("work"));
@@ -835,5 +969,21 @@ MULTIGRAVITY_LOG_LEVEL=info
             resolve_data_dir_with_env(None, Some("rel-dir"), Some("work"), Some(&home)).unwrap();
         assert!(explicit.is_absolute());
         assert!(explicit.ends_with("rel-dir"));
+    }
+
+    #[test]
+    fn env_patch_clears_only_persisted_fields() {
+        let mut staged = EnvSettingsPatch {
+            port: Some(59001),
+            trust_lan: Some(true),
+            ..Default::default()
+        };
+        let persisted = EnvSettingsPatch {
+            trust_lan: Some(true),
+            ..Default::default()
+        };
+        staged.clear_persisted(&persisted);
+        assert_eq!(staged.port, Some(59001));
+        assert_eq!(staged.trust_lan, None);
     }
 }

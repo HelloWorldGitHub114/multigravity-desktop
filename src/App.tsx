@@ -106,6 +106,7 @@ export function App() {
   const actionBusyRef = useRef(false);
   const clearedBeforeSeqRef = useRef(0);
   const closingPromiseRef = useRef<Promise<void> | null>(null);
+  const windowSessionPromiseRef = useRef<Promise<number> | null>(null);
   const lastSavedPortRef = useRef<number | null>(null);
   const prefsSyncedCallbackRef = useRef<((saved: import("./lib/types").AppPreferences, isLatest: boolean) => void) | null>(null);
   const envSyncedCallbackRef = useRef<((saved: import("./lib/types").EnvSettings) => void) | null>(null);
@@ -148,9 +149,44 @@ export function App() {
     : "";
   currentUpdateKeyRef.current = currentUpdateKey;
 
+  const getWindowSessionId = useCallback((): Promise<number> => {
+    if (!windowSessionPromiseRef.current) {
+      windowSessionPromiseRef.current = desktopApi.getWindowSessionId().catch(() => 0);
+    }
+    return windowSessionPromiseRef.current;
+  }, []);
+
   useEffect(() => {
     void desktopApi.getAppVersion().then(setAppVersion);
-  }, []);
+    void getWindowSessionId();
+
+    let disposed = false;
+    void settingsQueue.ensureHydrated().then((staged) => {
+      if (!disposed && staged.quit_blocked) {
+        setTab("settings");
+      }
+    });
+
+    let unlistenQuitBlocked: (() => void) | null = null;
+    if (isTauriRuntime()) {
+      void desktopApi
+        .onQuitBlocked(() => {
+          if (disposed) return;
+          void settingsQueue.refreshFromStaged();
+          setTab("settings");
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlistenQuitBlocked = fn;
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      disposed = true;
+      if (unlistenQuitBlocked) unlistenQuitBlocked();
+    };
+  }, [getWindowSessionId, settingsQueue]);
 
   // 同步无框窗口最大化状态，切换最大化/还原图标
   useEffect(() => {
@@ -175,7 +211,7 @@ export function App() {
       })
       .catch(() => {});
 
-    // 拦截窗口关闭请求：排空期间始终 preventDefault 并共享同一完成 Promise，确保只销毁一次且不丢待落盘设置
+    // 拦截窗口关闭请求：排空两条队列并等待 Rust 侧确认接管任何剩余草稿后再销毁窗口
     let unlistenClose: (() => void) | null = null;
     void win
       .onCloseRequested(async (event) => {
@@ -187,10 +223,16 @@ export function App() {
           return;
         }
         event.preventDefault();
-        const drainPromise = Promise.race([
-          settingsQueue.drainAll().catch(() => {}),
-          new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
-        ]);
+        const drainPromise = (async () => {
+          await Promise.race([
+            settingsQueue.drainAll().catch(() => {}),
+            new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+          ]);
+          await Promise.race([
+            settingsQueue.syncStagedNow().catch(() => {}),
+            new Promise<void>((resolve) => window.setTimeout(resolve, 500)),
+          ]);
+        })();
         closingPromiseRef.current = drainPromise;
         try {
           await drainPromise;
@@ -476,19 +518,21 @@ export function App() {
     activeOverviewReqRef.current = null;
     updateCheckSeqRef.current += 1;
     const myUpdateSeq = updateCheckSeqRef.current;
-    const targetPath = overviewRef.current?.mgy_path ?? "";
+    const startOverviewPath = overviewRef.current?.mgy_path ?? "";
+    const expectedTargetPath =
+      updateCheckRef.current?.target_path || startOverviewPath;
     const targetVersion =
       updateCheckRef.current?.current_version || overviewRef.current?.mgy_version || "";
     try {
-      // 传入期望的可执行文件路径与版本，由后端在 lifecycle 锁内校验目标身份并自动判定是否需要停机重启
+      // 传入更新检查记录的规范目标路径与版本，由后端在 lifecycle 锁内按规范路径校验并决定是否停机重启
       const res = await desktopApi.applyMgyUpdate(
-        targetPath || undefined,
+        expectedTargetPath || undefined,
         targetVersion || undefined,
       );
       const refreshed = await refreshOverview(false, false);
       const stillSameTarget =
         updateCheckSeqRef.current === myUpdateSeq &&
-        (!targetPath || (refreshed?.mgy_path ?? "") === targetPath);
+        (!startOverviewPath || (refreshed?.mgy_path ?? "") === startOverviewPath);
 
       if (stillSameTarget && (res.updated || res.up_to_date)) {
         const refreshedKey = refreshed?.mgy_found
@@ -510,6 +554,7 @@ export function App() {
           install_source: res.install_source,
           upgrade_command: res.upgrade_command,
           release_url: "https://github.com/GHSaiMo/antigravity-mobile/releases/latest",
+          target_path: expectedTargetPath,
           message: res.message,
         });
         setUpdateCheckedAt(Date.now());
@@ -786,6 +831,7 @@ export function App() {
                 busy={busy}
                 canStartGateway={canStartGateway}
                 startingGateway={activeOp === "start"}
+                getWindowSessionId={getWindowSessionId}
                 onStartGateway={handleStartGateway}
                 onPaired={() => void refreshOverview(false, false)}
               />
