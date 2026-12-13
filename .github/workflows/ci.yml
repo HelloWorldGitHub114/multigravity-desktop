@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   check:
     strategy:
@@ -45,6 +48,17 @@ jobs:
       - name: Build frontend
         run: pnpm build
 
+      - name: Check Rust targets with warnings denied
+        working-directory: src-tauri
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --locked --all-targets
+
       - name: Run Rust tests
         working-directory: src-tauri
-        run: cargo test
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --locked
+
+      - name: Build Tauri desktop binary
+        run: pnpm tauri build --no-bundle

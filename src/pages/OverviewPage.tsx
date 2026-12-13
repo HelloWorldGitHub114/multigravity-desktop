@@ -99,11 +99,15 @@ export function OverviewPage({
     overview?.data_dir,
   ]);
 
+  const isManagedControlUnavailable = Boolean(
+    overview?.control_endpoint_unavailable && overview?.ownership === "running_managed",
+  );
+
   useEffect(() => {
-    if (!overview?.gateway_online) {
+    if (!overview?.gateway_online && !isManagedControlUnavailable) {
       setLanExpanded(false);
     }
-  }, [overview?.gateway_online]);
+  }, [overview?.gateway_online, isManagedControlUnavailable]);
 
   const copyText = async (key: string, text: string) => {
     try {
@@ -145,6 +149,22 @@ export function OverviewPage({
   const extraLanAddresses = primaryLanUrl
     ? lanList.filter((a) => normalizeUrl(a.url) !== primaryLanNorm)
     : [];
+
+  const formatLanSubLabel = (addr: LanAddressInfo): string => {
+    const base = formatInterfaceLabel(addr.interface_name);
+    return addr.is_virtual ? `虚拟 · ${base}` : base;
+  };
+
+  const lanTrustLabel = (() => {
+    const base = overview.trust_lan ? "局域网免配对" : "局域网强制配对";
+    if (overview.trust_lan_pending_restart) {
+      return `${base}（待重启生效）`;
+    }
+    if (overview.lan_trust_source === "config") {
+      return `${base}（配置）`;
+    }
+    return base;
+  })();
 
   return (
     <div>
@@ -237,6 +257,30 @@ export function OverviewPage({
         </div>
       )}
 
+      {isManagedControlUnavailable && (
+        <div className="banner banner-warn">
+          <div className="banner-body">
+            <AlertTriangle
+              size={16}
+              style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }}
+            />
+            <div>
+              <div className="banner-title">受管网关正在运行，但本机控制端点不可用</div>
+              <div className="banner-desc">
+                当前配置仅监听非回环地址{" "}
+                <span className="mono">
+                  {overview.effective_bind_host}:{overview.listen_port}
+                </span>
+                （PID {overview.managed_pid}），无法通过本机回环查询状态或签发配对码；可将监听地址留空或改回本机地址后重启。
+              </div>
+            </div>
+          </div>
+          <button className="btn btn-sm" onClick={() => onGoToSettings(false)}>
+            调整监听地址
+          </button>
+        </div>
+      )}
+
       {/* 内嵌柔和三列状态摘要条 */}
       <div className="status-ribbon">
         <div className="ribbon-cell">
@@ -246,7 +290,7 @@ export function OverviewPage({
               className={`dot ${
                 isUpstreamConnected
                   ? "dot-ok"
-                  : overview.gateway_online
+                  : overview.gateway_online || isManagedControlUnavailable
                     ? "dot-warn"
                     : "dot-idle"
               }`}
@@ -254,9 +298,11 @@ export function OverviewPage({
             <span>
               {isUpstreamConnected
                 ? "已连接"
-                : overview.gateway_online
-                  ? "未连接"
-                  : "待启动"}
+                : isManagedControlUnavailable
+                  ? "控制端点不可用"
+                  : overview.gateway_online
+                    ? "未连接"
+                    : "待启动"}
             </span>
           </span>
           <span
@@ -264,16 +310,20 @@ export function OverviewPage({
             title={
               isUpstreamConnected
                 ? `v${overview.upstream_version || "?"} · 端口 ${overview.upstream_port}`
-                : overview.gateway_online
-                  ? overview.upstream_reason || "请确认 Antigravity 已启动"
-                  : "启动网关后自动检测"
+                : isManagedControlUnavailable
+                  ? "仅监听非本机地址，无法通过回环探测上游"
+                  : overview.gateway_online
+                    ? overview.upstream_reason || "请确认 Antigravity 已启动"
+                    : "启动网关后自动检测"
             }
           >
             {isUpstreamConnected
               ? `v${overview.upstream_version || "?"} · 端口 ${overview.upstream_port}`
-              : overview.gateway_online
-                ? overview.upstream_reason || "请确认 Antigravity 已启动"
-                : "启动网关后自动检测"}
+              : isManagedControlUnavailable
+                ? "仅监听非本机地址，无法通过回环探测上游"
+                : overview.gateway_online
+                  ? overview.upstream_reason || "请确认 Antigravity 已启动"
+                  : "启动网关后自动检测"}
           </span>
         </div>
 
@@ -290,8 +340,17 @@ export function OverviewPage({
             </span>
             <span>{overview.e2ee_enabled ? "E2EE 已启用" : "本地模式"}</span>
           </span>
-          <span className="ribbon-meta">
-            {overview.trust_lan ? "局域网免配对" : "局域网强制配对"}
+          <span
+            className="ribbon-meta"
+            title={
+              overview.trust_lan_pending_restart
+                ? "已修改 .env 局域网免配对配置，重启网关后生效"
+                : overview.lan_trust_source === "config"
+                  ? "来自当前 .env 配置文件"
+                  : "当前运行中网关生效的策略"
+            }
+          >
+            {lanTrustLabel}
           </span>
         </div>
 
@@ -320,7 +379,7 @@ export function OverviewPage({
           <h2 className="section-title">访问端点</h2>
         </div>
         <div className="list-card">
-          {!overview.gateway_online ? (
+          {!overview.gateway_online && !isManagedControlUnavailable ? (
             <div className="kv-row kv-row-muted">
               <div className="kv-left">
                 <span className="row-icon">
@@ -331,38 +390,40 @@ export function OverviewPage({
             </div>
           ) : (
             <>
-              <div className="kv-row">
-                <div className="kv-left">
-                  <span className="row-icon">
-                    <Laptop size={14} />
-                  </span>
-                  <span className="row-tag">本机</span>
-                  <span className="kv-val mono" title={overview.workbench_url}>
-                    {overview.workbench_url}
-                  </span>
+              {overview.gateway_online && (
+                <div className="kv-row">
+                  <div className="kv-left">
+                    <span className="row-icon">
+                      <Laptop size={14} />
+                    </span>
+                    <span className="row-tag">本机</span>
+                    <span className="kv-val mono" title={overview.workbench_url}>
+                      {overview.workbench_url}
+                    </span>
+                  </div>
+                  <div className="row-actions">
+                    <button
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => copyText("local", overview.workbench_url)}
+                    >
+                      {copiedKey === "local" ? (
+                        <Check size={13} className="pop-in" style={{ color: "var(--ok)" }} />
+                      ) : (
+                        <Copy size={13} />
+                      )}
+                      {copiedKey === "local" ? "已复制" : "复制"}
+                    </button>
+                    <button
+                      className="btn btn-sm btn-ghost btn-icon"
+                      title="在浏览器中打开"
+                      aria-label="在浏览器中打开"
+                      onClick={() => desktopApi.openExternalUrl(overview.workbench_url)}
+                    >
+                      <ExternalLink size={13} />
+                    </button>
+                  </div>
                 </div>
-                <div className="row-actions">
-                  <button
-                    className="btn btn-sm btn-ghost"
-                    onClick={() => copyText("local", overview.workbench_url)}
-                  >
-                    {copiedKey === "local" ? (
-                      <Check size={13} className="pop-in" style={{ color: "var(--ok)" }} />
-                    ) : (
-                      <Copy size={13} />
-                    )}
-                    {copiedKey === "local" ? "已复制" : "复制"}
-                  </button>
-                  <button
-                    className="btn btn-sm btn-ghost btn-icon"
-                    title="在浏览器中打开"
-                    aria-label="在浏览器中打开"
-                    onClick={() => desktopApi.openExternalUrl(overview.workbench_url)}
-                  >
-                    <ExternalLink size={13} />
-                  </button>
-                </div>
-              </div>
+              )}
 
               {nonLanEndpoints.map((ep) => (
                 <div className="kv-row" key={`${ep.type}-${ep.url}`}>
@@ -411,7 +472,7 @@ export function OverviewPage({
                         className="kv-val mono"
                         title={
                           primaryLanMatch
-                            ? `${primaryLanUrl}（${formatInterfaceLabel(primaryLanMatch.interface_name)}）`
+                            ? `${primaryLanUrl}（${formatLanSubLabel(primaryLanMatch)}）`
                             : primaryLanUrl
                         }
                       >
@@ -472,7 +533,7 @@ export function OverviewPage({
                             className="row-iface"
                             title={addr.interface_name || addr.ip}
                           >
-                            {formatInterfaceLabel(addr.interface_name)}
+                            {formatLanSubLabel(addr)}
                           </span>
                           <span className="kv-val mono" title={addr.url}>
                             {addr.url}

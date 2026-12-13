@@ -7,6 +7,7 @@ export interface LanAddressInfo {
   interface_name: string;
   ip: string;
   url: string;
+  is_virtual: boolean;
 }
 
 export interface GatewayOverview {
@@ -19,11 +20,13 @@ export interface GatewayOverview {
   ownership: "running_managed" | "running_external" | "stopped";
   managed_pid: number | null;
   gateway_online: boolean;
+  control_endpoint_unavailable: boolean;
   running_version: string;
   gateway_id: string;
   gateway_name: string;
   e2ee_enabled: boolean;
   listen_host: string;
+  effective_bind_host: string;
   listen_port: number;
   workbench_url: string;
   upstream_state: string;
@@ -34,6 +37,8 @@ export interface GatewayOverview {
   lan_addresses: LanAddressInfo[];
   paired_device_count: number | null;
   trust_lan: boolean;
+  lan_trust_source: "runtime" | "config" | string;
+  trust_lan_pending_restart: boolean;
   data_dir: string;
   env_path: string;
   service_installed: boolean;

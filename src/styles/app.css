@@ -40,6 +40,8 @@
 
   --danger: #e5484d;
   --danger-hover: #dc3d42;
+  --danger-solid: #c52b30;
+  --danger-solid-hover: #b02328;
   --danger-text: #ce2c31;
   --danger-soft: rgba(229, 72, 77, 0.09);
   --danger-border: rgba(229, 72, 77, 0.26);
@@ -99,6 +101,8 @@
 
   --danger: #e5484d;
   --danger-hover: #ee5c60;
+  --danger-solid: #c52b30;
+  --danger-solid-hover: #b02328;
   --danger-text: #ff9497;
   --danger-soft: rgba(229, 72, 77, 0.14);
   --danger-border: rgba(255, 105, 110, 0.3);
@@ -443,7 +447,7 @@ input:focus-visible {
 }
 
 .win-ctrl-close:hover {
-  background: var(--danger);
+  background: var(--danger-solid);
   color: #ffffff;
 }
 
@@ -578,13 +582,13 @@ input:focus-visible {
 
 .btn-danger-solid {
   color: #ffffff;
-  background: var(--danger);
+  background: var(--danger-solid);
   border-color: transparent;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 1px 2px rgba(150, 20, 30, 0.2);
 }
 
 .btn-danger-solid:hover:not(:disabled) {
-  background: var(--danger-hover);
+  background: var(--danger-solid-hover);
   border-color: transparent;
 }
 
@@ -1009,7 +1013,7 @@ input:focus-visible {
 /* ============ Devices List ============ */
 .dev-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.4fr) 92px 88px 156px auto;
+  grid-template-columns: minmax(0, 1.4fr) 92px 88px 156px 152px;
   align-items: center;
   gap: 12px;
   padding: 11px 14px;

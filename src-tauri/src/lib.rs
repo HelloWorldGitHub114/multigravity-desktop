@@ -1,7 +1,7 @@
 mod env_config;
 mod mgy;
 
-use env_config::{load_env_settings, save_env_settings, EnvSettings, EnvSettingsPatch};
+use env_config::{load_env_settings_strict, save_env_settings, EnvSettings, EnvSettingsPatch};
 use mgy::{
     AppPreferences, DevicesListView, GatewayManager, GatewayOverview, LogEntry, PairWaitResult,
     PairingSessionInfo, ServiceUninstallView, UpdateApplyView, UpdateCheckView,
@@ -154,9 +154,9 @@ fn export_logs(state: State<'_, AppState>) -> String {
 }
 
 #[tauri::command]
-fn get_env_settings(state: State<'_, AppState>) -> EnvSettings {
+fn get_env_settings(state: State<'_, AppState>) -> Result<EnvSettings, String> {
     let dir = state.manager.active_data_dir();
-    load_env_settings(&dir)
+    load_env_settings_strict(&dir)
 }
 
 #[tauri::command]
@@ -182,13 +182,19 @@ fn save_app_preferences_cmd(
 }
 
 #[tauri::command]
-fn get_autostart_enabled() -> bool {
-    mgy::get_autostart_enabled()
+fn get_autostart_enabled(app: AppHandle) -> bool {
+    let exe = tauri::process::current_binary(&app.env())
+        .or_else(|_| std::env::current_exe())
+        .ok();
+    mgy::get_autostart_enabled(exe.as_deref())
 }
 
 #[tauri::command]
-fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
-    mgy::set_autostart_enabled(enabled)
+fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let exe = tauri::process::current_binary(&app.env())
+        .or_else(|_| std::env::current_exe())
+        .map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    mgy::set_autostart_enabled(enabled, &exe)
 }
 
 #[tauri::command]
@@ -349,19 +355,38 @@ fn ensure_main_window(app: &AppHandle) {
     }
 }
 
+fn shutdown_gateway_once(
+    mgr: &Arc<GatewayManager>,
+    app: Option<&AppHandle>,
+    cleaned: &AtomicBool,
+) {
+    if cleaned.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    mgr.cancel_pair_wait();
+    let _ = mgr.stop_managed(app);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let manager = Arc::new(GatewayManager::new());
     let tray_mgr = Arc::clone(&manager);
     let startup_mgr = Arc::clone(&manager);
+    let exit_mgr = Arc::clone(&manager);
     let allow_exit = Arc::new(AtomicBool::new(false));
     let tray_allow_exit = Arc::clone(&allow_exit);
     let run_allow_exit = Arc::clone(&allow_exit);
+    let shutdown_cleaned = Arc::new(AtomicBool::new(false));
+    let tray_shutdown_cleaned = Arc::clone(&shutdown_cleaned);
+    let exit_shutdown_cleaned = Arc::clone(&shutdown_cleaned);
     let minimized_launch = std::env::args().any(|a| a == "--minimized");
 
     let app = tauri::Builder::default()
-        // 三端统一单实例插件（须最先注册）：二次启动时在主线程唤醒已有主窗口
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        // 三端统一单实例插件（须最先注册）：仅非 --minimized 二次启动时在主线程唤醒已有主窗口
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if args.iter().any(|a| a == "--minimized") {
+                return;
+            }
             let h = app.clone();
             let _ = app.run_on_main_thread(move || {
                 ensure_main_window(&h);
@@ -439,11 +464,12 @@ pub fn run() {
                             });
                         }
                         "quit" => {
-                            tray_allow_exit.store(true, Ordering::SeqCst);
                             let h = app.clone();
+                            let allow_flag = Arc::clone(&tray_allow_exit);
+                            let cleaned_flag = Arc::clone(&tray_shutdown_cleaned);
                             std::thread::spawn(move || {
-                                mgr.cancel_pair_wait();
-                                let _ = mgr.stop_managed(Some(&h));
+                                shutdown_gateway_once(&mgr, Some(&h), &cleaned_flag);
+                                allow_flag.store(true, Ordering::SeqCst);
                                 h.exit(0);
                             });
                         }
@@ -506,12 +532,36 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Multigravity Desktop");
 
-    app.run(move |_app_handle, event| {
-        // 最后一个窗口被关闭销毁时，仅当显式通过托盘点击退出才结束进程，否则保持后台托盘常驻
-        if let RunEvent::ExitRequested { api, code, .. } = event {
-            if code.is_none() && !run_allow_exit.load(Ordering::SeqCst) {
-                api.prevent_exit();
+    app.run(move |app_handle, event| {
+        match event {
+            // 最后一个窗口被关闭销毁时拦截非显式退出以维持托盘常驻；若窗口仍打开时收到系统级退出（如 ⌘Q），放行并走 RunEvent::Exit 清理
+            RunEvent::ExitRequested { api, code, .. } => {
+                if code.is_none()
+                    && !run_allow_exit.load(Ordering::SeqCst)
+                    && app_handle.webview_windows().is_empty()
+                {
+                    api.prevent_exit();
+                }
             }
+            // macOS 点击 Dock / Finder 重新激活已关闭窗口的常驻应用时重建主窗口
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => {
+                ensure_main_window(app_handle);
+            }
+            // 兜底覆盖 macOS ⌘Q / Dock Quit / 系统关机等原生退出路径，限时幂等清理受管网关进程
+            RunEvent::Exit => {
+                if !exit_shutdown_cleaned.load(Ordering::SeqCst) {
+                    let mgr = Arc::clone(&exit_mgr);
+                    let cleaned = Arc::clone(&exit_shutdown_cleaned);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        shutdown_gateway_once(&mgr, None, &cleaned);
+                        let _ = tx.send(());
+                    });
+                    let _ = rx.recv_timeout(std::time::Duration::from_secs(4));
+                }
+            }
+            _ => {}
         }
     });
 }

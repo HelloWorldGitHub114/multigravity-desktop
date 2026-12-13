@@ -60,8 +60,10 @@ export function SettingsPage({
   onRestart,
 }: Props) {
   const [env, setEnv] = useState<EnvSettings | null>(null);
+  const [envLoadError, setEnvLoadError] = useState<string | null>(null);
   const [portInput, setPortInput] = useState<string>("58900");
   const [prefs, setPrefs] = useState<AppPreferences | null>(null);
+  const [prefsLoaded, setPrefsLoaded] = useState(false);
   const [autostart, setAutostart] = useState(false);
   const [envSaveState, setEnvSaveState] = useState<SaveState>("idle");
   const [prefsSaveState, setPrefsSaveState] = useState<SaveState>("idle");
@@ -73,46 +75,84 @@ export function SettingsPage({
   const envSavingRef = useRef(false);
   const pendingEnvRef = useRef<EnvSettings | null>(null);
   const envTimerRef = useRef<number | null>(null);
+  const portTimerRef = useRef<number | null>(null);
   const prefsTimerRef = useRef<number | null>(null);
   const envLatestRef = useRef<EnvSettings | null>(null);
+  const lastSavedPortRef = useRef<number>(58900);
   const prefsLatestRef = useRef<AppPreferences | null>(null);
-  const prevPathRef = useRef<string | null>(null);
+  const prevCustomPathRef = useRef<string | null>(null);
   const onCheckUpdateRef = useRef(onCheckUpdate);
   onCheckUpdateRef.current = onCheckUpdate;
 
+  const reloadEnv = useCallback(async () => {
+    setEnvLoadError(null);
+    try {
+      const e = await desktopApi.getEnvSettings();
+      setEnv(e);
+      envLatestRef.current = e;
+      lastSavedPortRef.current = e.port;
+      setPortInput(String(e.port));
+    } catch (err) {
+      setEnv(null);
+      envLatestRef.current = null;
+      setEnvLoadError(String(err));
+    }
+  }, []);
+
   useEffect(() => {
-    void Promise.all([
+    let active = true;
+    void Promise.allSettled([
       desktopApi.getEnvSettings(),
       desktopApi.getAppPreferences(),
       desktopApi.getAutostartEnabled(),
-    ]).then(([e, p, auto]) => {
-      setEnv(e);
-      envLatestRef.current = e;
-      setPortInput(String(e.port));
-      setPrefs(p);
-      prefsLatestRef.current = p;
-      setAutostart(auto);
+    ]).then(([envRes, prefsRes, autoRes]) => {
+      if (!active) return;
+      if (envRes.status === "fulfilled") {
+        setEnv(envRes.value);
+        envLatestRef.current = envRes.value;
+        lastSavedPortRef.current = envRes.value.port;
+        setPortInput(String(envRes.value.port));
+        setEnvLoadError(null);
+      } else {
+        setEnvLoadError(String(envRes.reason));
+      }
+      if (prefsRes.status === "fulfilled") {
+        setPrefs(prefsRes.value);
+        prefsLatestRef.current = prefsRes.value;
+      } else {
+        setError(String(prefsRes.reason));
+      }
+      if (autoRes.status === "fulfilled") {
+        setAutostart(autoRes.value);
+      }
+      setPrefsLoaded(true);
     });
 
     return () => {
+      active = false;
+      const hadPendingEnv = envTimerRef.current !== null || portTimerRef.current !== null;
       if (envTimerRef.current !== null) {
         window.clearTimeout(envTimerRef.current);
         envTimerRef.current = null;
-        if (envLatestRef.current) {
-          const cur = envLatestRef.current;
-          void desktopApi
-            .saveEnvSettings({
-              port: cur.port,
-              host: cur.host,
-              enable_ipv6: cur.enable_ipv6,
-              trust_lan: cur.trust_lan,
-              log_level: cur.log_level,
-              quota_alert_enabled: cur.quota_alert_enabled,
-              apns_enabled: cur.apns_enabled,
-              live_activity_push_enabled: cur.live_activity_push_enabled,
-            })
-            .catch(() => {});
-        }
+      }
+      if (portTimerRef.current !== null) {
+        window.clearTimeout(portTimerRef.current);
+        portTimerRef.current = null;
+      }
+      if (hadPendingEnv && envLatestRef.current) {
+        const cur = envLatestRef.current;
+        void desktopApi
+          .saveEnvSettings({
+            port: cur.port,
+            host: cur.host,
+            enable_ipv6: cur.enable_ipv6,
+            trust_lan: cur.trust_lan,
+            log_level: cur.log_level,
+            quota_alert_enabled: cur.quota_alert_enabled,
+            apns_enabled: cur.apns_enabled,
+            live_activity_push_enabled: cur.live_activity_push_enabled,
+          })
+          .catch(() => {});
       }
       if (prefsTimerRef.current !== null) {
         window.clearTimeout(prefsTimerRef.current);
@@ -135,13 +175,14 @@ export function SettingsPage({
   }, [supportsUpdateV1, autoCheckNonce]);
 
   useEffect(() => {
-    const key = `${overview?.mgy_path ?? ""}|${prefs?.mgy_path ?? ""}`;
-    if (prevPathRef.current !== null && prevPathRef.current !== key) {
+    if (!prefsLoaded) return;
+    const customPath = prefs?.mgy_path ?? "";
+    if (prevCustomPathRef.current !== null && prevCustomPathRef.current !== customPath) {
       setApplyResult(null);
       onClearUpdateCache();
     }
-    prevPathRef.current = key;
-  }, [overview?.mgy_path, prefs?.mgy_path, onClearUpdateCache]);
+    prevCustomPathRef.current = customPath;
+  }, [prefsLoaded, prefs?.mgy_path, onClearUpdateCache]);
 
   const flushEnvSave = useCallback(
     async (target: EnvSettings) => {
@@ -155,7 +196,7 @@ export function SettingsPage({
         while (pendingEnvRef.current) {
           const current = pendingEnvRef.current;
           pendingEnvRef.current = null;
-          await desktopApi.saveEnvSettings({
+          const saved = await desktopApi.saveEnvSettings({
             port: current.port,
             host: current.host,
             enable_ipv6: current.enable_ipv6,
@@ -165,6 +206,7 @@ export function SettingsPage({
             apns_enabled: current.apns_enabled,
             live_activity_push_enabled: current.live_activity_push_enabled,
           });
+          lastSavedPortRef.current = saved.port;
         }
         setEnvSaveState("saved");
         onEnvDirty();
@@ -254,21 +296,52 @@ export function SettingsPage({
   const handlePortChange = (raw: string) => {
     setPortInput(raw);
     if (!env) return;
-    const parsed = Number(raw);
-    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
-      commitEnv({ ...env, port: parsed }, 450);
+    if (portTimerRef.current !== null) {
+      window.clearTimeout(portTimerRef.current);
+      portTimerRef.current = null;
+    }
+    const trimmed = raw.trim();
+    const parsed = Number(trimmed);
+    if (trimmed !== "" && Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+      const next = { ...(envLatestRef.current ?? env), port: parsed };
+      setEnv(next);
+      envLatestRef.current = next;
+      portTimerRef.current = window.setTimeout(() => {
+        portTimerRef.current = null;
+        if (envLatestRef.current) {
+          void flushEnvSave(envLatestRef.current);
+        }
+      }, 450);
+    } else {
+      // 非法端口草稿不进入待保存状态，保持最后一次成功保存的端口值
+      const reverted = { ...(envLatestRef.current ?? env), port: lastSavedPortRef.current };
+      setEnv(reverted);
+      envLatestRef.current = reverted;
     }
   };
 
   const handlePortBlur = () => {
     if (!env) return;
-    const parsed = Number(portInput);
-    if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
-      if (parsed !== env.port || envTimerRef.current !== null) {
-        commitEnv({ ...env, port: parsed }, 0);
+    const hadPortTimer = portTimerRef.current !== null;
+    if (portTimerRef.current !== null) {
+      window.clearTimeout(portTimerRef.current);
+      portTimerRef.current = null;
+    }
+    const trimmed = portInput.trim();
+    const parsed = Number(trimmed);
+    if (trimmed !== "" && Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+      if (parsed !== lastSavedPortRef.current || hadPortTimer) {
+        const next = { ...(envLatestRef.current ?? env), port: parsed };
+        setEnv(next);
+        envLatestRef.current = next;
+        void flushEnvSave(next);
       }
     } else {
-      setPortInput(String(env.port));
+      const safePort = lastSavedPortRef.current;
+      const reverted = { ...(envLatestRef.current ?? env), port: safePort };
+      setEnv(reverted);
+      envLatestRef.current = reverted;
+      setPortInput(String(safePort));
     }
   };
 
@@ -295,7 +368,7 @@ export function SettingsPage({
     }
   };
 
-  if (!env || !prefs) {
+  if (!prefsLoaded || (!prefs && !error)) {
     return (
       <div className="list-card">
         <div className="empty-state">
@@ -561,7 +634,10 @@ export function SettingsPage({
         </div>
       )}
 
-      {pendingRestart && overview?.gateway_online && (
+      {pendingRestart &&
+        (overview?.gateway_online ||
+          (overview?.control_endpoint_unavailable &&
+            overview?.ownership === "running_managed")) && (
         <div className="banner banner-warn">
           <div className="banner-body">
             <div>
@@ -621,46 +697,50 @@ export function SettingsPage({
             </label>
           </div>
 
-          <div className="form-row">
-            <div className="form-row-copy">
-              <div className="form-label">启动桌面端时自动拉起网关</div>
-              <div className="form-desc">打开软件后自动在后台启动受管网关</div>
-            </div>
-            <label className="toggle">
-              <input
-                type="checkbox"
-                checked={prefs.auto_start_gateway_on_launch}
-                onChange={(e) =>
-                  commitPrefs({
-                    ...prefs,
-                    auto_start_gateway_on_launch: e.target.checked,
-                  })
-                }
-              />
-              <span className="toggle-track" />
-            </label>
-          </div>
+          {prefs && (
+            <>
+              <div className="form-row">
+                <div className="form-row-copy">
+                  <div className="form-label">启动桌面端时自动拉起网关</div>
+                  <div className="form-desc">打开软件后自动在后台启动受管网关</div>
+                </div>
+                <label className="toggle">
+                  <input
+                    type="checkbox"
+                    checked={prefs.auto_start_gateway_on_launch}
+                    onChange={(e) =>
+                      commitPrefs({
+                        ...prefs,
+                        auto_start_gateway_on_launch: e.target.checked,
+                      })
+                    }
+                  />
+                  <span className="toggle-track" />
+                </label>
+              </div>
 
-          <div className="form-row">
-            <div className="form-row-copy">
-              <div className="form-label">mgy 程序路径</div>
-              <div className="form-desc">留空则自动探测同目录、PATH 与常见安装路径</div>
-            </div>
-            <input
-              className="input mono"
-              style={{ width: 270 }}
-              placeholder={overview?.mgy_path || "留空自动探测"}
-              value={prefs.mgy_path ?? ""}
-              onChange={(e) =>
-                commitPrefs({ ...prefs, mgy_path: e.target.value || null }, 500)
-              }
-              onBlur={() => {
-                if (prefsTimerRef.current !== null && prefsLatestRef.current) {
-                  commitPrefs(prefsLatestRef.current, 0);
-                }
-              }}
-            />
-          </div>
+              <div className="form-row">
+                <div className="form-row-copy">
+                  <div className="form-label">mgy 程序路径</div>
+                  <div className="form-desc">留空则自动探测同目录、PATH 与常见安装路径</div>
+                </div>
+                <input
+                  className="input mono"
+                  style={{ width: 270 }}
+                  placeholder={overview?.mgy_path || "留空自动探测"}
+                  value={prefs.mgy_path ?? ""}
+                  onChange={(e) =>
+                    commitPrefs({ ...prefs, mgy_path: e.target.value || null }, 500)
+                  }
+                  onBlur={() => {
+                    if (prefsTimerRef.current !== null && prefsLatestRef.current) {
+                      commitPrefs(prefsLatestRef.current, 0);
+                    }
+                  }}
+                />
+              </div>
+            </>
+          )}
 
           {renderUpdateRow()}
         </div>
@@ -686,22 +766,36 @@ export function SettingsPage({
           )}
         </div>
         <div className="list-card">
-          <div className="form-row">
-            <div className="form-row-copy" title="环境变量：MULTIGRAVITY_PORT">
-              <div className="form-label">监听端口</div>
-              <div className="form-desc">默认 58900</div>
+          {!env ? (
+            <div className="form-row" style={{ background: "var(--danger-soft)", flexWrap: "wrap" }}>
+              <div className="form-row-copy">
+                <div className="form-label">无法读取 .env 配置文件</div>
+                <div className="form-desc">
+                  {envLoadError || "配置文件编码或读取异常，为防止覆盖原有内容，已阻止编辑保存。"}
+                </div>
+              </div>
+              <button className="btn btn-sm" onClick={() => void reloadEnv()}>
+                重新读取
+              </button>
             </div>
-            <input
-              type="number"
-              min={1}
-              max={65535}
-              className="input mono"
-              style={{ width: 116, textAlign: "right" }}
-              value={portInput}
-              onChange={(e) => handlePortChange(e.target.value)}
-              onBlur={handlePortBlur}
-            />
-          </div>
+          ) : (
+            <>
+              <div className="form-row">
+                <div className="form-row-copy" title="环境变量：MULTIGRAVITY_PORT">
+                  <div className="form-label">监听端口</div>
+                  <div className="form-desc">默认 58900</div>
+                </div>
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  className="input mono"
+                  style={{ width: 116, textAlign: "right" }}
+                  value={portInput}
+                  onChange={(e) => handlePortChange(e.target.value)}
+                  onBlur={handlePortBlur}
+                />
+              </div>
 
           <div className="form-row">
             <div className="form-row-copy" title="环境变量：MULTIGRAVITY_HOST">
@@ -825,6 +919,8 @@ export function SettingsPage({
               </label>
             </div>
           </div>
+            </>
+          )}
         </div>
       </div>
     </div>

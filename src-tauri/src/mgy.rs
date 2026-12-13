@@ -64,6 +64,7 @@ pub struct LanAddressInfo {
     pub interface_name: String,
     pub ip: String,
     pub url: String,
+    pub is_virtual: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,11 +79,13 @@ pub struct GatewayOverview {
     pub ownership: String,
     pub managed_pid: Option<u32>,
     pub gateway_online: bool,
+    pub control_endpoint_unavailable: bool,
     pub running_version: String,
     pub gateway_id: String,
     pub gateway_name: String,
     pub e2ee_enabled: bool,
     pub listen_host: String,
+    pub effective_bind_host: String,
     pub listen_port: u16,
     pub workbench_url: String,
     pub upstream_state: String,
@@ -93,6 +96,8 @@ pub struct GatewayOverview {
     pub lan_addresses: Vec<LanAddressInfo>,
     pub paired_device_count: Option<usize>,
     pub trust_lan: bool,
+    pub lan_trust_source: String,
+    pub trust_lan_pending_restart: bool,
     pub data_dir: String,
     pub env_path: String,
     pub service_installed: bool,
@@ -233,15 +238,17 @@ struct ManagedProcess {
     pid: u32,
     mgy_bin: PathBuf,
     data_dir: PathBuf,
+    bound_host: String,
+    launched_trust_lan: bool,
     #[cfg(windows)]
-    _job: Option<WinJobGuard>,
+    _job: WinJobGuard,
 }
 
 struct ActivePairWait {
     gen: u64,
     child: Child,
     #[cfg(windows)]
-    _job: Option<WinJobGuard>,
+    _job: WinJobGuard,
 }
 
 struct FlagResetGuard<'a>(&'a AtomicBool);
@@ -268,11 +275,11 @@ impl Drop for WinJobGuard {
     }
 }
 
-/// 将受管子进程绑定到 Windows Job Object，保证桌面端异常崩溃时不会遗留孤儿 mgy.exe
+/// 将受管子进程绑定到 Windows Job Object，保证桌面端异常崩溃时不会遗留孤儿 mgy.exe；任一步失败均返回错误码
 #[cfg(windows)]
-fn attach_kill_on_close_job(child: &Child) -> Option<WinJobGuard> {
+fn attach_kill_on_close_job(child: &Child) -> Result<WinJobGuard, String> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -282,7 +289,7 @@ fn attach_kill_on_close_job(child: &Child) -> Option<WinJobGuard> {
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if job.is_null() {
-            return None;
+            return Err(format!("CreateJobObjectW 失败 (Win32 error {})", GetLastError()));
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -293,36 +300,74 @@ fn attach_kill_on_close_job(child: &Child) -> Option<WinJobGuard> {
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
         if ok == 0 {
+            let err = GetLastError();
             CloseHandle(job);
-            return None;
+            return Err(format!("SetInformationJobObject 失败 (Win32 error {err})"));
         }
         let proc_handle = child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
         if AssignProcessToJobObject(job, proc_handle) == 0 {
+            let err = GetLastError();
             CloseHandle(job);
-            return None;
+            return Err(format!("AssignProcessToJobObject 失败 (Win32 error {err})"));
         }
-        Some(WinJobGuard(job))
+        Ok(WinJobGuard(job))
     }
 }
 
-/// Linux 内核级父进程死亡信号保护：桌面端被 SIGKILL 强杀时，内核立即向子进程投递 SIGTERM 避免遗留孤儿 mgy
+/// Linux 内核级父进程死亡信号保护：必须由与应用同生命周期的常驻线程执行 spawn，避免短命线程退出时提前触发 PR_SET_PDEATHSIG
 #[cfg(target_os = "linux")]
-fn attach_linux_parent_death_signal(cmd: &mut Command) {
+fn spawn_with_linux_pdeathsig(mut cmd: Command) -> std::io::Result<Child> {
     use std::os::unix::process::CommandExt;
+    use std::sync::mpsc;
+    use std::sync::OnceLock;
 
-    let parent_pid = unsafe { libc::getpid() };
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            // 覆盖 fork 到 prctl 之间父进程恰巧退出的竞态窗口
-            if libc::getppid() != parent_pid {
-                libc::raise(libc::SIGTERM);
-            }
-            Ok(())
-        });
-    }
+    type SpawnReq = (Command, mpsc::Sender<std::io::Result<Child>>);
+    static SPAWNER: OnceLock<mpsc::Sender<SpawnReq>> = OnceLock::new();
+
+    let tx = SPAWNER.get_or_init(|| {
+        let (req_tx, req_rx) = mpsc::channel::<SpawnReq>();
+        let _ = thread::Builder::new()
+            .name("mgy-linux-spawner".to_string())
+            .spawn(move || {
+                let parent_pid = unsafe { libc::getpid() };
+                for (mut c, reply_tx) in req_rx {
+                    unsafe {
+                        c.pre_exec(move || {
+                            if libc::prctl(
+                                libc::PR_SET_PDEATHSIG,
+                                libc::SIGTERM as libc::c_long,
+                                0 as libc::c_long,
+                                0 as libc::c_long,
+                                0 as libc::c_long,
+                            ) != 0
+                            {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            if libc::getppid() != parent_pid {
+                                libc::raise(libc::SIGTERM);
+                            }
+                            Ok(())
+                        });
+                    }
+                    let _ = reply_tx.send(c.spawn());
+                }
+            });
+        req_tx
+    });
+
+    let (reply_tx, reply_rx) = mpsc::channel();
+    tx.send((cmd, reply_tx)).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "Linux 常驻进程拉起线程已停止",
+        )
+    })?;
+    reply_rx.recv().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "等待 Linux 子进程创建结果失败",
+        )
+    })?
 }
 
 pub struct GatewayManager {
@@ -587,6 +632,12 @@ impl GatewayManager {
         let env_path = resolve_env_path(&data_dir).to_string_lossy().to_string();
         let mgy_bin = self.resolve_mgy_binary();
         let managed_pid = self.poll_managed_pid();
+        let managed_snapshot: Option<(String, bool)> = {
+            let guard = self.managed.lock().unwrap();
+            guard
+                .as_ref()
+                .map(|p| (p.bound_host.clone(), p.launched_trust_lan))
+        };
 
         let mut warnings: Vec<String> = Vec::new();
         let (mgy_path_str, mgy_found, mgy_version, install_source, capabilities, probe_outcome) =
@@ -644,6 +695,11 @@ impl GatewayManager {
             .iter()
             .all(|req| capabilities.iter().any(|c| c == req));
 
+        let effective_bind_host = managed_snapshot
+            .as_ref()
+            .map(|(h, _)| h.clone())
+            .unwrap_or_else(|| env_cfg.host.trim().to_string());
+
         let mut overview = GatewayOverview {
             mgy_path: mgy_path_str,
             mgy_found,
@@ -658,11 +714,13 @@ impl GatewayManager {
             },
             managed_pid,
             gateway_online: false,
+            control_endpoint_unavailable: false,
             running_version: String::new(),
             gateway_id: String::new(),
             gateway_name: String::new(),
             e2ee_enabled: false,
             listen_host: "127.0.0.1".to_string(),
+            effective_bind_host,
             listen_port: env_cfg.port,
             workbench_url: format!("http://127.0.0.1:{}/", env_cfg.port),
             upstream_state: "unknown".to_string(),
@@ -673,6 +731,8 @@ impl GatewayManager {
             lan_addresses: Vec::new(),
             paired_device_count: None,
             trust_lan: env_cfg.trust_lan,
+            lan_trust_source: "config".to_string(),
+            trust_lan_pending_restart: false,
             data_dir: data_dir.to_string_lossy().to_string(),
             env_path,
             service_installed: false,
@@ -729,7 +789,23 @@ impl GatewayManager {
                         if overview.gateway_online && managed_pid.is_none() {
                             overview.ownership = "running_external".to_string();
                         }
-                        if overview.gateway_online {
+                        if let Some((_, launched_trust)) = &managed_snapshot {
+                            // 受管进程以启动时捕获的 TrustLAN 为真实生效策略，若 .env 已修改则标记待重启
+                            if overview.lan_trust_source == "config" {
+                                overview.trust_lan = *launched_trust;
+                                overview.lan_trust_source = "runtime".to_string();
+                            }
+                            overview.trust_lan_pending_restart = *launched_trust != env_cfg.trust_lan;
+                        }
+                        if is_loopback_listen_host(&overview.effective_bind_host) {
+                            overview
+                                .endpoints
+                                .retain(|ep| !ep.endpoint_type.eq_ignore_ascii_case("lan"));
+                        }
+                        if overview.gateway_online
+                            || (overview.control_endpoint_unavailable
+                                && overview.ownership == "running_managed")
+                        {
                             overview.lan_addresses = collect_lan_addresses(&overview);
                         }
                         *self.last_overview.lock().unwrap() = Some(overview.clone());
@@ -754,7 +830,19 @@ impl GatewayManager {
         if overview.gateway_online && managed_pid.is_none() {
             overview.ownership = "running_external".to_string();
         }
-        if overview.gateway_online {
+        if let Some((_, launched_trust)) = &managed_snapshot {
+            overview.trust_lan = *launched_trust;
+            overview.lan_trust_source = "runtime".to_string();
+            overview.trust_lan_pending_restart = *launched_trust != env_cfg.trust_lan;
+        }
+        if is_loopback_listen_host(&overview.effective_bind_host) {
+            overview
+                .endpoints
+                .retain(|ep| !ep.endpoint_type.eq_ignore_ascii_case("lan"));
+        }
+        if overview.gateway_online
+            || (overview.control_endpoint_unavailable && overview.ownership == "running_managed")
+        {
             overview.lan_addresses = collect_lan_addresses(&overview);
         }
         *self.last_overview.lock().unwrap() = Some(overview.clone());
@@ -849,22 +937,33 @@ impl GatewayManager {
         if let Some(parent) = mgy_bin.parent() {
             cmd.current_dir(parent);
         }
+        let launch_env = load_env_settings(&data_dir);
+        let bound_host = launch_env.host.trim().to_string();
+        let launched_trust_lan = launch_env.trust_lan;
+
         #[cfg(windows)]
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        #[cfg(target_os = "linux")]
-        {
-            attach_linux_parent_death_signal(&mut cmd);
-        }
 
+        #[cfg(target_os = "linux")]
+        let mut child = spawn_with_linux_pdeathsig(cmd)
+            .map_err(|e| format!("启动 mgy 失败: {e}"))?;
+        #[cfg(not(target_os = "linux"))]
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动 mgy 失败: {e}"))?;
         let pid = child.id();
 
         #[cfg(windows)]
-        let job = attach_kill_on_close_job(&child);
+        let job = match attach_kill_on_close_job(&child) {
+            Ok(j) => j,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("绑定受管进程保护失败，已终止子进程：{err}"));
+            }
+        };
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -876,6 +975,8 @@ impl GatewayManager {
                 pid,
                 mgy_bin: mgy_bin.clone(),
                 data_dir: data_dir.clone(),
+                bound_host,
+                launched_trust_lan,
                 #[cfg(windows)]
                 _job: job,
             });
@@ -909,12 +1010,12 @@ impl GatewayManager {
                 );
             }
             let st = self.get_overview(false);
-            if st.gateway_online {
+            if st.gateway_online || st.control_endpoint_unavailable {
                 return Ok(st);
             }
         }
 
-        Ok(self.get_overview(false))
+        Err("受管 mgy 进程已启动，但在超时时间内未通过本地状态探活，请查看「实时日志」确认监听端口与配置。".to_string())
     }
 
     /// 优雅停止当前受管子进程：先原子认领受管句柄，绝不误停外部用户自己启动的网关
@@ -1214,16 +1315,23 @@ impl GatewayManager {
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        #[cfg(target_os = "linux")]
-        {
-            attach_linux_parent_death_signal(&mut cmd);
-        }
 
+        #[cfg(target_os = "linux")]
+        let mut child = spawn_with_linux_pdeathsig(cmd)
+            .map_err(|e| format!("启动配对等待进程失败: {e}"))?;
+        #[cfg(not(target_os = "linux"))]
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动配对等待进程失败: {e}"))?;
         #[cfg(windows)]
-        let job = attach_kill_on_close_job(&child);
+        let job = match attach_kill_on_close_job(&child) {
+            Ok(j) => j,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("绑定配对等待进程保护失败：{err}"));
+            }
+        };
 
         let stdout = child
             .stdout
@@ -1676,29 +1784,84 @@ impl GatewayManager {
         self.apply_mgy_update_locked(app)
     }
 
-    /// 在同一生命周期锁内串行执行「停止受管网关 → 应用更新 → 自动重新启动网关」，避免中途轮询抖动与文件占用冲突
+    /// 在同一生命周期锁内串行执行「停止受管网关 → 应用更新 → 自动重新启动网关」；仅在替换阶段持更新屏蔽标记，失败也尝试恢复原受管网关
     pub fn stop_and_apply_mgy_update(&self, app: &AppHandle) -> Result<UpdateApplyView, String> {
         let _life = self.lifecycle.lock().unwrap();
-        self.updating_binary.store(true, Ordering::SeqCst);
-        let _reset_updating = FlagResetGuard(&self.updating_binary);
-
         let was_managed = self.poll_managed_pid().is_some();
-        if was_managed {
-            self.stop_managed_locked(Some(app))?;
-            thread::sleep(Duration::from_millis(300));
-        }
 
-        let mut res = self.apply_mgy_update_locked(app)?;
-        if was_managed {
-            // 无论更新成功与否，尽量恢复原本运行中的受管网关
-            let restarted = self.start_managed_locked(app).is_ok();
-            if res.updated && restarted {
-                res.restart_required = false;
-                res.gateway_running = true;
-                res.message = format!("已更新至 v{} 并自动重启网关生效。", res.latest_version);
+        let update_outcome = {
+            self.updating_binary.store(true, Ordering::SeqCst);
+            let _reset_updating = FlagResetGuard(&self.updating_binary);
+
+            if was_managed {
+                self.stop_managed_locked(Some(app))?;
+                thread::sleep(Duration::from_millis(300));
+            }
+            self.apply_mgy_update_locked(app)
+        };
+
+        // 退出替换保护后立刻清空状态与二进制元数据缓存，确保后续探活全部来自实时 status
+        *self.last_overview.lock().unwrap() = None;
+        *self.binary_meta_cache.lock().unwrap() = None;
+
+        match update_outcome {
+            Ok(mut res) => {
+                if was_managed {
+                    match self.start_managed_locked(app) {
+                        Ok(live) => {
+                            let online = live.gateway_online || live.control_endpoint_unavailable;
+                            res.gateway_running = online;
+                            if !live.running_version.is_empty() {
+                                res.running_version = live.running_version.clone();
+                            }
+                            if res.updated && online {
+                                res.restart_required = false;
+                                let ver_label = if !res.running_version.is_empty() {
+                                    res.running_version.as_str()
+                                } else {
+                                    res.latest_version.as_str()
+                                };
+                                res.message = format!("已更新至 v{ver_label} 并自动重启网关生效。");
+                            } else if res.updated {
+                                res.restart_required = true;
+                                res.message = format!(
+                                    "已更新至 v{}，但网关状态尚未就绪，请手动检查并重启。",
+                                    res.latest_version
+                                );
+                            }
+                        }
+                        Err(restart_err) => {
+                            res.gateway_running = false;
+                            if res.updated {
+                                res.restart_required = true;
+                                res.message = format!(
+                                    "程序已更新至 v{}，但自动重启网关失败：{restart_err}",
+                                    res.latest_version
+                                );
+                            } else {
+                                res.message = format!(
+                                    "{}（恢复启动受管网关失败：{restart_err}）",
+                                    res.message
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(res)
+            }
+            Err(update_err) => {
+                if was_managed {
+                    match self.start_managed_locked(app) {
+                        Ok(_) => Err(format!("{update_err}（已自动恢复原受管网关运行）")),
+                        Err(restart_err) => {
+                            Err(format!("{update_err}（同时恢复启动原网关失败：{restart_err}）"))
+                        }
+                    }
+                } else {
+                    Err(update_err)
+                }
             }
         }
-        Ok(res)
     }
 
     fn apply_mgy_update_locked(&self, app: &AppHandle) -> Result<UpdateApplyView, String> {
@@ -2218,6 +2381,61 @@ fn format_cli_error_message(action: &str, err: &CliJsonError) -> String {
     }
 }
 
+const MAX_SINGLE_LOG_LINE_BYTES: usize = 16 * 1024;
+
+/// 读取带单行字节上限的原始字节行（超长行排空至换行并标记截断，遇到非法 UTF-8 时宽松替换，不中止管道读取）
+fn read_bounded_log_line<R: BufRead>(reader: &mut R) -> Option<String> {
+    let mut line_bytes: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut saw_any = false;
+
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if avail.is_empty() {
+            break;
+        }
+        saw_any = true;
+
+        let newline_pos = avail.iter().position(|&b| b == b'\n');
+        let consume_len = match newline_pos {
+            Some(pos) => pos + 1,
+            None => avail.len(),
+        };
+
+        if !truncated {
+            let chunk = &avail[..consume_len];
+            let remaining = MAX_SINGLE_LOG_LINE_BYTES.saturating_sub(line_bytes.len());
+            if chunk.len() <= remaining {
+                line_bytes.extend_from_slice(chunk);
+            } else {
+                line_bytes.extend_from_slice(&chunk[..remaining]);
+                truncated = true;
+            }
+        }
+
+        reader.consume(consume_len);
+        if newline_pos.is_some() {
+            break;
+        }
+    }
+
+    if !saw_any {
+        return None;
+    }
+
+    let mut text = String::from_utf8_lossy(&line_bytes)
+        .trim_end_matches(&['\r', '\n'][..])
+        .to_string();
+    if truncated {
+        text.push_str(" ...[truncated]");
+    }
+    Some(text)
+}
+
 fn pump_pipe<R: std::io::Read>(
     reader: R,
     stream: &str,
@@ -2225,13 +2443,13 @@ fn pump_pipe<R: std::io::Read>(
     next_seq: Arc<Mutex<u64>>,
     app: AppHandle,
 ) {
-    let buf = BufReader::new(reader);
-    for line in buf.lines().map_while(Result::ok) {
-        let cleaned = line.trim_end_matches(&['\r', '\n'][..]);
+    let mut buf = BufReader::new(reader);
+    while let Some(cleaned) = read_bounded_log_line(&mut buf) {
         if cleaned.is_empty() {
             continue;
         }
-        let safe_msg = sanitize_log_line(cleaned);
+        let level = infer_log_level(&cleaned, stream);
+        let safe_msg = sanitize_log_line(&cleaned);
         let seq = {
             let mut s = next_seq.lock().unwrap();
             let cur = *s;
@@ -2242,7 +2460,7 @@ fn pump_pipe<R: std::io::Read>(
             seq,
             timestamp: Utc::now().format("%H:%M:%S").to_string(),
             stream: stream.to_string(),
-            level: infer_log_level(&safe_msg, stream),
+            level,
             message: safe_msg,
         };
         {
@@ -2257,10 +2475,38 @@ fn pump_pipe<R: std::io::Read>(
 }
 
 fn infer_log_level(msg: &str, stream: &str) -> String {
+    let trimmed = msg.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+            for key in ["level", "lvl", "severity"] {
+                if let Some(raw) = map.get(key).and_then(Value::as_str) {
+                    let lv = raw.trim().to_ascii_lowercase();
+                    if matches!(lv.as_str(), "error" | "err" | "fatal" | "panic" | "dpanic") {
+                        return "error".to_string();
+                    }
+                    if matches!(lv.as_str(), "warn" | "warning") {
+                        return "warn".to_string();
+                    }
+                    if matches!(lv.as_str(), "info" | "debug" | "trace") {
+                        return "info".to_string();
+                    }
+                }
+            }
+        }
+    }
+
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("[error]") || lower.contains("panic:") || msg.contains("❌") {
+    if lower.contains("[error]")
+        || lower.contains("level=error")
+        || lower.contains("panic:")
+        || msg.contains("❌")
+    {
         "error".to_string()
-    } else if lower.contains("[warn]") || lower.contains("warning") || msg.contains("⚠️") {
+    } else if lower.contains("[warn]")
+        || lower.contains("level=warn")
+        || lower.contains("warning")
+        || msg.contains("⚠️")
+    {
         "warn".to_string()
     } else if stream == "stderr" && (lower.contains("err=") || lower.contains("failed")) {
         "warn".to_string()
@@ -2269,10 +2515,84 @@ fn infer_log_level(msg: &str, stream: &str) -> String {
     }
 }
 
-/// 不区分大小写且循环替换一行内所有敏感凭据标记
-fn sanitize_log_line(line: &str) -> String {
+fn is_sensitive_json_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    matches!(k.as_str(), "code" | "pk" | "token" | "secret" | "password" | "authorization")
+        || k.contains("token")
+        || k.contains("secret")
+        || k.contains("password")
+        || k.contains("api_key")
+        || k.contains("apikey")
+        || k.contains("private_key")
+        || k.contains("pair_code")
+}
+
+fn redact_json_value(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if is_sensitive_json_key(k) {
+                    if !v.is_null() {
+                        *v = Value::String("<redacted>".to_string());
+                    }
+                } else {
+                    redact_json_value(v);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_json_value(item);
+            }
+        }
+        Value::String(s) => {
+            let cleaned = sanitize_log_text(s);
+            if cleaned != *s {
+                *s = cleaned;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_quoted_end(s: &str, quote_pos: usize, quote_ch: char) -> usize {
+    let mut escaped = false;
+    for (off, ch) in s[quote_pos + quote_ch.len_utf8()..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote_ch {
+            return quote_pos + quote_ch.len_utf8() + off;
+        }
+    }
+    s.len()
+}
+
+fn sanitize_log_text(line: &str) -> String {
     let mut s = line.to_string();
-    const MARKERS: &[&str] = &["bearer ", "token=", "code=", "pk=", "admin_token="];
+    const MARKERS: &[&str] = &[
+        "bearer ",
+        "admin_token=",
+        "access_token=",
+        "device_token=",
+        "token=",
+        "code=",
+        "pk=",
+        "\"admin_token\":",
+        "\"device_token\":",
+        "\"access_token\":",
+        "\"token\":",
+        "\"code\":",
+        "\"pk\":",
+        "\"authorization\":",
+        "\"secret\":",
+        "\"password\":",
+    ];
     for marker in MARKERS {
         let mut search_from = 0usize;
         while search_from < s.len() {
@@ -2280,29 +2600,78 @@ fn sanitize_log_line(line: &str) -> String {
             let Some(rel_idx) = lower_tail.find(marker) else {
                 break;
             };
-            let start = search_from + rel_idx + marker.len();
+            let mut start = search_from + rel_idx + marker.len();
+            if marker.ends_with(':') {
+                while start < s.len() {
+                    let ch = s[start..].chars().next().unwrap();
+                    if ch.is_whitespace() {
+                        start += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
             if start >= s.len() {
                 break;
             }
-            let end = s[start..]
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';' | ')' | ']')
-                })
-                .map(|off| start + off)
-                .unwrap_or(s.len());
-            if &s[start..end] == "<redacted>" {
-                search_from = end;
+
+            let first_ch = s[start..].chars().next().unwrap();
+            let (val_start, val_end, next_after) = if first_ch == '"' || first_ch == '\'' {
+                let inner_start = start + first_ch.len_utf8();
+                let inner_end = find_quoted_end(&s, start, first_ch);
+                let after = if inner_end < s.len() {
+                    inner_end + first_ch.len_utf8()
+                } else {
+                    inner_end
+                };
+                (inner_start, inner_end, after)
+            } else {
+                let end = s[start..]
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                    })
+                    .map(|off| start + off)
+                    .unwrap_or(s.len());
+                (start, end, end)
+            };
+
+            if val_start >= val_end {
+                let step = s[start..].chars().next().map(char::len_utf8).unwrap_or(1);
+                search_from = next_after.max(start + step);
                 continue;
             }
-            s.replace_range(start..end, "<redacted>");
-            search_from = start + "<redacted>".len();
+            if &s[val_start..val_end] == "<redacted>" {
+                search_from = next_after;
+                continue;
+            }
+            s.replace_range(val_start..val_end, "<redacted>");
+            let delta = "<redacted>".len() as isize - (val_end - val_start) as isize;
+            search_from = (next_after as isize + delta).max(0) as usize;
         }
     }
     s
 }
 
+/// 脱敏日志行：优先解析结构化 JSON 递归遮盖敏感字段，再处理文本/引号/转义凭据
+fn sanitize_log_line(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(mut parsed) = serde_json::from_str::<Value>(trimmed) {
+            redact_json_value(&mut parsed);
+            if let Ok(serialized) = serde_json::to_string(&parsed) {
+                return serialized;
+            }
+        }
+    }
+    sanitize_log_text(line)
+}
+
 fn apply_cli_status_json(overview: &mut GatewayOverview, d: &Value) {
-    overview.gateway_online = d.get("state").and_then(Value::as_str) == Some("online");
+    let state_str = d.get("state").and_then(Value::as_str).unwrap_or("");
+    let reason_code = d.get("reason_code").and_then(Value::as_str).unwrap_or("");
+    overview.gateway_online = state_str == "online";
+    overview.control_endpoint_unavailable =
+        !overview.gateway_online && reason_code == "no_loopback_control_endpoint";
     overview.running_version = d
         .get("running_version")
         .and_then(Value::as_str)
@@ -2385,6 +2754,11 @@ fn apply_cli_status_json(overview: &mut GatewayOverview, d: &Value) {
             .get("trust_lan")
             .and_then(Value::as_bool)
             .unwrap_or(overview.trust_lan);
+        if let Some(src) = lan.get("source").and_then(Value::as_str) {
+            if !src.trim().is_empty() {
+                overview.lan_trust_source = src.trim().to_string();
+            }
+        }
     }
     if let Some(arr) = d.get("warnings").and_then(Value::as_array) {
         overview.warnings = arr
@@ -2500,6 +2874,7 @@ fn is_cargo_target_dir(dir: &Path) -> bool {
         && (profile.eq_ignore_ascii_case("debug") || profile.eq_ignore_ascii_case("release"))
 }
 
+#[cfg(windows)]
 fn dir_is_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".mgy-desktop-probe-{}", std::process::id()));
     match fs::OpenOptions::new()
@@ -2516,6 +2891,8 @@ fn dir_is_writable(dir: &Path) -> bool {
 }
 
 fn app_prefs_path() -> PathBuf {
+    // Windows 便携版允许与 exe 同目录存放配置；macOS 严禁写入 .app 包内（避免破坏签名及升级丢配置）
+    #[cfg(windows)]
     if !cfg!(debug_assertions) {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
@@ -2528,15 +2905,42 @@ fn app_prefs_path() -> PathBuf {
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("io.github.helloworldgithub114.multigravity-desktop")
+                .join("desktop-companion.json");
+        }
+    }
     resolve_data_dir(None).join("desktop-companion.json")
 }
 
 fn load_app_preferences() -> AppPreferences {
     let path = app_prefs_path();
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    if let Ok(s) = fs::read_to_string(&path) {
+        if let Ok(parsed) = serde_json::from_str(&s) {
+            return parsed;
+        }
+    }
+    // macOS 兼容迁移早期版本误写入 .app/Contents/MacOS/ 的配置文件（只读迁移到 Application Support）
+    #[cfg(target_os = "macos")]
+    if !path.exists() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let legacy = dir.join("multigravity-desktop.json");
+                if let Ok(s) = fs::read_to_string(&legacy) {
+                    if let Ok(parsed) = serde_json::from_str::<AppPreferences>(&s) {
+                        let _ = save_app_preferences(&parsed);
+                        return parsed;
+                    }
+                }
+            }
+        }
+    }
+    AppPreferences::default()
 }
 
 fn save_app_preferences(prefs: &AppPreferences) -> Result<(), String> {
@@ -2586,18 +2990,51 @@ fn build_macos_launch_agent_plist(exe_path: &Path) -> String {
     )
 }
 
-/// 生成 Linux XDG Autostart .desktop 文件内容
+/// 生成 Linux XDG Autostart .desktop 文件内容（严格遵守 Freedesktop Desktop Entry 两层转义规范）
 #[cfg(any(target_os = "linux", test))]
-fn build_linux_desktop_entry(exe_path: &Path) -> String {
+fn build_linux_desktop_entry(exe_path: &Path) -> Result<String, String> {
     let raw = exe_path.to_string_lossy();
-    let escaped = raw
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('$', "\\$")
-        .replace('`', "\\`");
-    format!(
-        "[Desktop Entry]\nType=Application\nName=Multigravity Desktop\nComment=Companion desktop client for Multigravity gateway\nExec=\"{escaped}\" --minimized\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
-    )
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+        return Err("当前可执行文件路径包含非法控制字符，无法写入 .desktop 启动项".to_string());
+    }
+    // 第 1 阶段：Exec 字段码转义（% -> %%）及双引号参数内转义（\ " ` $）
+    let mut exec_arg = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '%' => exec_arg.push_str("%%"),
+            '\\' | '"' | '`' | '$' => {
+                exec_arg.push('\\');
+                exec_arg.push(ch);
+            }
+            _ => exec_arg.push(ch),
+        }
+    }
+    // 第 2 阶段：Desktop Entry string 值级反斜杠转义（每个 \ 变为 \\）
+    let desktop_exec_arg = exec_arg.replace('\\', "\\\\");
+    Ok(format!(
+        "[Desktop Entry]\nType=Application\nName=Multigravity Desktop\nComment=Companion desktop client for Multigravity gateway\nExec=\"{desktop_exec_arg}\" --minimized\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_linux_desktop_entry_enabled(raw: &str, expected_exec: &str) -> bool {
+    let mut exec_matches = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == expected_exec {
+            exec_matches = true;
+        } else if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if key == "Hidden" && val.eq_ignore_ascii_case("true") {
+                return false;
+            }
+            if key == "X-GNOME-Autostart-enabled" && val.eq_ignore_ascii_case("false") {
+                return false;
+            }
+        }
+    }
+    exec_matches
 }
 
 #[cfg(target_os = "macos")]
@@ -2613,9 +3050,10 @@ fn macos_launch_agent_path() -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn linux_autostart_desktop_path() -> Option<PathBuf> {
+    // 遵循 XDG 规范：仅当 XDG_CONFIG_HOME 为绝对路径时采用，否则回退 $HOME/.config
     let config_dir = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
     Some(
         config_dir
@@ -2626,14 +3064,18 @@ fn linux_autostart_desktop_path() -> Option<PathBuf> {
 
 /// Windows 原生 HKCU Run 键管理开机自启（比对当前 exe 路径，移动便携目录后不误报已开启）
 #[cfg(windows)]
-pub fn get_autostart_enabled() -> bool {
+pub fn get_autostart_enabled(current_exe: Option<&Path>) -> bool {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
     };
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
+    let resolved = match current_exe {
+        Some(p) => p.to_path_buf(),
+        None => match std::env::current_exe() {
+            Ok(p) => p,
+            Err(_) => return false,
+        },
     };
-    let expected = format!("\"{}\" --minimized", exe.display());
+    let expected = format!("\"{}\" --minimized", resolved.display());
     let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
         .encode_utf16()
         .collect();
@@ -2679,9 +3121,16 @@ pub fn get_autostart_enabled() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub fn get_autostart_enabled() -> bool {
-    let (Some(plist_path), Ok(exe)) = (macos_launch_agent_path(), std::env::current_exe()) else {
+pub fn get_autostart_enabled(current_exe: Option<&Path>) -> bool {
+    let Some(plist_path) = macos_launch_agent_path() else {
         return false;
+    };
+    let exe = match current_exe {
+        Some(p) => p.to_path_buf(),
+        None => match std::env::current_exe() {
+            Ok(p) => p,
+            Err(_) => return false,
+        },
     };
     let Ok(raw) = fs::read_to_string(plist_path) else {
         return false;
@@ -2691,29 +3140,37 @@ pub fn get_autostart_enabled() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub fn get_autostart_enabled() -> bool {
-    let (Some(desktop_path), Ok(exe)) = (linux_autostart_desktop_path(), std::env::current_exe())
-    else {
+pub fn get_autostart_enabled(current_exe: Option<&Path>) -> bool {
+    let Some(desktop_path) = linux_autostart_desktop_path() else {
         return false;
+    };
+    let exe = match current_exe {
+        Some(p) => p.to_path_buf(),
+        None => match std::env::current_exe() {
+            Ok(p) => p,
+            Err(_) => return false,
+        },
     };
     let Ok(raw) = fs::read_to_string(desktop_path) else {
         return false;
     };
-    let expected = build_linux_desktop_entry(&exe);
+    let Ok(expected) = build_linux_desktop_entry(&exe) else {
+        return false;
+    };
     let expected_exec = expected
         .lines()
         .find(|l| l.starts_with("Exec="))
         .unwrap_or_default();
-    raw.lines().any(|l| l.trim() == expected_exec)
+    is_linux_desktop_entry_enabled(&raw, expected_exec)
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-pub fn get_autostart_enabled() -> bool {
+pub fn get_autostart_enabled(_current_exe: Option<&Path>) -> bool {
     false
 }
 
 #[cfg(windows)]
-pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+pub fn set_autostart_enabled(enabled: bool, current_exe: &Path) -> Result<bool, String> {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_WRITE,
         REG_SZ,
@@ -2732,8 +3189,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
             RegCloseKey(hkey);
             return Ok(false);
         }
-        let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
-        let cmd_val = format!("\"{}\" --minimized\0", exe.display());
+        let cmd_val = format!("\"{}\" --minimized\0", current_exe.display());
         let wide: Vec<u16> = cmd_val.encode_utf16().collect();
         let rc = RegSetValueExW(
             hkey,
@@ -2752,7 +3208,7 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+pub fn set_autostart_enabled(enabled: bool, current_exe: &Path) -> Result<bool, String> {
     let plist_path =
         macos_launch_agent_path().ok_or_else(|| "无法定位用户 LaunchAgents 目录".to_string())?;
     if !enabled {
@@ -2762,17 +3218,16 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
             Err(e) => return Err(format!("移除开机自启项失败: {e}")),
         }
     }
-    let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
     if let Some(parent) = plist_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建 LaunchAgents 目录失败: {e}"))?;
     }
-    let content = build_macos_launch_agent_plist(&exe);
+    let content = build_macos_launch_agent_plist(current_exe);
     fs::write(&plist_path, content).map_err(|e| format!("写入开机自启 plist 失败: {e}"))?;
     Ok(true)
 }
 
 #[cfg(target_os = "linux")]
-pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+pub fn set_autostart_enabled(enabled: bool, current_exe: &Path) -> Result<bool, String> {
     let desktop_path = linux_autostart_desktop_path()
         .ok_or_else(|| "无法定位 XDG autostart 配置目录".to_string())?;
     if !enabled {
@@ -2782,17 +3237,16 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
             Err(e) => return Err(format!("移除开机自启项失败: {e}")),
         }
     }
-    let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
     if let Some(parent) = desktop_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建 autostart 目录失败: {e}"))?;
     }
-    let content = build_linux_desktop_entry(&exe);
+    let content = build_linux_desktop_entry(current_exe)?;
     fs::write(&desktop_path, content).map_err(|e| format!("写入开机自启 .desktop 失败: {e}"))?;
     Ok(true)
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-pub fn set_autostart_enabled(_enabled: bool) -> Result<bool, String> {
+pub fn set_autostart_enabled(_enabled: bool, _current_exe: &Path) -> Result<bool, String> {
     Err("当前平台暂未接入系统登录项管理".to_string())
 }
 
@@ -2829,7 +3283,28 @@ fn lan_ip_sort_tier(ip: std::net::Ipv4Addr) -> u8 {
     }
 }
 
-/// 组装并去重排序本机可用局域网 IPv4 链接列表（过滤回环与 169.254.x.x 链路本地地址，主地址置顶）
+fn is_wildcard_bind_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']');
+    h.is_empty() || h == "0.0.0.0" || h == "::"
+}
+
+fn is_local_virtual_adapter(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    // 保留 ZeroTier / Tailscale / WireGuard 等实用组网虚拟网卡，仅标记本地虚拟机/容器网桥
+    if lower.contains("zerotier") || lower.contains("tailscale") || lower.contains("wireguard") {
+        return false;
+    }
+    lower.contains("vethernet")
+        || lower.contains("wsl")
+        || lower.contains("hyper-v")
+        || lower.contains("vmware")
+        || lower.contains("virtualbox")
+        || lower.contains("docker")
+        || lower.contains("veth")
+        || lower.starts_with("br-")
+}
+
+/// 组装并去重排序本机可用局域网 IPv4 链接列表（过滤回环与 169.254.x.x 链路本地地址，主地址置顶，虚拟网桥排后）
 fn build_lan_address_list(
     entries: Vec<(String, std::net::Ipv4Addr)>,
     scheme: &str,
@@ -2840,10 +3315,15 @@ fn build_lan_address_list(
 
     let normalized_primary = primary_lan_url.map(|u| u.trim_end_matches('/').to_ascii_lowercase());
     let mut seen_ips = HashSet::new();
-    let mut rows: Vec<(u8, u8, String, LanAddressInfo)> = Vec::new();
+    let mut rows: Vec<(u8, u8, u8, String, LanAddressInfo)> = Vec::new();
 
     for (iface_name, ip) in entries {
-        if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+        if ip.is_loopback()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+        {
             continue;
         }
         let ip_str = ip.to_string();
@@ -2855,17 +3335,21 @@ fn build_lan_address_list(
             .as_deref()
             .map(|p| p == url.to_ascii_lowercase())
             .unwrap_or(false);
-        let primary_rank = if is_primary { 0 } else { 1 };
-        let tier = lan_ip_sort_tier(ip);
         let name = iface_name.trim().to_string();
+        let is_virtual = is_local_virtual_adapter(&name);
+        let primary_rank = if is_primary { 0 } else { 1 };
+        let virtual_rank = if is_virtual { 1 } else { 0 };
+        let tier = lan_ip_sort_tier(ip);
         rows.push((
             primary_rank,
+            virtual_rank,
             tier,
             name.to_ascii_lowercase(),
             LanAddressInfo {
                 interface_name: name,
                 ip: ip_str,
                 url,
+                is_virtual,
             },
         ));
     }
@@ -2874,22 +3358,74 @@ fn build_lan_address_list(
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.3.ip.cmp(&b.3.ip))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.ip.cmp(&b.4.ip))
     });
-    rows.into_iter().map(|r| r.3).collect()
+    rows.into_iter().map(|r| r.4).collect()
 }
 
-/// 枚举本机可访问的局域网/虚拟组网 IPv4 地址（仅在网关监听非纯回环地址时启用）
+/// Windows 过滤掉 OperStatus != IfOperStatusUp 的断开网卡
+#[cfg(windows)]
+fn active_windows_interface_indices() -> Option<std::collections::HashSet<u32>> {
+    use std::collections::HashSet;
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut buf_len: u32 = 16 * 1024;
+    let mut buf: Vec<u8> = vec![0u8; buf_len as usize];
+
+    for _ in 0..3 {
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                2, // AF_INET
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut buf_len,
+            )
+        };
+        if rc == ERROR_BUFFER_OVERFLOW {
+            buf.resize(buf_len as usize, 0);
+            continue;
+        }
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        let mut up_indices = HashSet::new();
+        let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !cur.is_null() {
+            unsafe {
+                let adapter = &*cur;
+                if adapter.OperStatus == IfOperStatusUp {
+                    let idx = adapter.Anonymous1.Anonymous.IfIndex;
+                    if idx != 0 {
+                        up_indices.insert(idx);
+                    }
+                }
+                cur = adapter.Next;
+            }
+        }
+        return Some(up_indices);
+    }
+    None
+}
+
+/// 枚举本机可访问的局域网/虚拟组网 IPv4 地址（严格按实际绑定地址决定是否展开：回环隐藏、单网卡仅返回绑定地址、通配才枚举全部活跃网卡）
 fn collect_lan_addresses(overview: &GatewayOverview) -> Vec<LanAddressInfo> {
+    let bind_host = overview.effective_bind_host.trim();
+    if is_loopback_listen_host(bind_host) {
+        return Vec::new();
+    }
+
     let primary_lan = overview
         .endpoints
         .iter()
         .find(|e| e.endpoint_type.eq_ignore_ascii_case("lan"));
-
-    // 若网关仅绑定本机回环且官方未通告任何 lan 端点，则不枚举其他网卡地址以免误导
-    if primary_lan.is_none() && is_loopback_listen_host(&overview.listen_host) {
-        return Vec::new();
-    }
 
     let (scheme, port) = primary_lan
         .and_then(|e| parse_scheme_and_port(&e.url))
@@ -2898,14 +3434,40 @@ fn collect_lan_addresses(overview: &GatewayOverview) -> Vec<LanAddressInfo> {
         return Vec::new();
     }
 
+    // 严格绑定单张非回环 IPv4 网卡时，只展示该明确绑定地址，不误展示未监听的其他网卡
+    if !is_wildcard_bind_host(bind_host) {
+        if let Ok(ip) = bind_host.parse::<std::net::Ipv4Addr>() {
+            return build_lan_address_list(
+                vec![("绑定网卡".to_string(), ip)],
+                scheme,
+                port,
+                primary_lan.map(|e| e.url.as_str()),
+            );
+        }
+        return Vec::new();
+    }
+
     let Ok(ifaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
+    #[cfg(windows)]
+    let up_indices = active_windows_interface_indices();
+
     let entries = ifaces
         .into_iter()
-        .filter_map(|iface| match iface.addr {
-            if_addrs::IfAddr::V4(v4) if !iface.is_loopback() => Some((iface.name, v4.ip)),
-            _ => None,
+        .filter_map(|iface| {
+            #[cfg(windows)]
+            if let Some(up) = &up_indices {
+                if let Some(idx) = iface.index {
+                    if !up.contains(&idx) {
+                        return None;
+                    }
+                }
+            }
+            match iface.addr {
+                if_addrs::IfAddr::V4(v4) if !iface.is_loopback() => Some((iface.name, v4.ip)),
+                _ => None,
+            }
         })
         .collect();
 
@@ -2946,6 +3508,37 @@ mod tests {
         for secret in ["first", "second", "tok_a", "tok_b", "c1", "p1", "adm1"] {
             assert!(!sanitized.contains(secret), "leaked {secret} in {sanitized}");
         }
+
+        // 引号包裹凭据（含转义引号）与 JSON 日志字段均须完整脱敏
+        let quoted = r#"auth token="sec\"ret1" code='sec2' "admin_token": "sec3""#;
+        let q_san = sanitize_log_line(quoted);
+        for secret in ["sec", "ret1", "sec2", "sec3"] {
+            assert!(!q_san.contains(secret), "leaked {secret} in {q_san}");
+        }
+
+        let json_line = r#"{"level":"ERROR","msg":"pair failed","token":"tok_json","nested":{"device_token":"tok_nested","detail":"bearer tok_inner"}}"#;
+        assert_eq!(infer_log_level(json_line, "stdout"), "error");
+        let j_san = sanitize_log_line(json_line);
+        for secret in ["tok_json", "tok_nested", "tok_inner"] {
+            assert!(!j_san.contains(secret), "leaked {secret} in {j_san}");
+        }
+    }
+
+    #[test]
+    fn bounded_log_reader_survives_invalid_utf8_and_oversized_lines() {
+        let mut raw: Vec<u8> = Vec::new();
+        raw.extend_from_slice(b"bad \xff\xfe bytes\n");
+        raw.extend(std::iter::repeat(b'a').take(MAX_SINGLE_LOG_LINE_BYTES + 200));
+        raw.extend_from_slice(b"\nafter_big\n");
+
+        let mut reader = BufReader::new(&raw[..]);
+        let l1 = read_bounded_log_line(&mut reader).expect("line 1");
+        assert!(l1.contains("bad ") && l1.contains(" bytes"));
+        let l2 = read_bounded_log_line(&mut reader).expect("line 2");
+        assert!(l2.ends_with("...[truncated]"));
+        let l3 = read_bounded_log_line(&mut reader).expect("line 3");
+        assert_eq!(l3, "after_big");
+        assert!(read_bounded_log_line(&mut reader).is_none());
     }
 
     #[test]
@@ -3005,9 +3598,19 @@ mod tests {
         assert!(plist.contains("<string>--minimized</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>"));
 
-        let linux_path = Path::new("/opt/Multigravity Desktop/multigravity-desktop");
-        let desktop = build_linux_desktop_entry(linux_path);
-        assert!(desktop.contains("Exec=\"/opt/Multigravity Desktop/multigravity-desktop\" --minimized"));
-        assert!(desktop.contains("X-GNOME-Autostart-enabled=true"));
+        let linux_path = Path::new(r#"/opt/My $App %1 "Dir"\bin/mgy-desktop"#);
+        let desktop = build_linux_desktop_entry(linux_path).expect("valid desktop entry");
+        // 验证两层转义（%%、\\$、\\\"、\\\\）以及 Hidden=true 检测
+        assert!(desktop.contains("%%1"));
+        assert!(desktop.contains("\\\\$App"));
+        assert!(desktop.contains("\\\\\"Dir\\\\\""));
+        assert!(desktop.contains("\\\\\\\\bin/mgy-desktop"));
+        let exec_line = desktop.lines().find(|l| l.starts_with("Exec=")).unwrap();
+        assert!(is_linux_desktop_entry_enabled(&desktop, exec_line));
+        let disabled = format!("{desktop}Hidden=true\n");
+        assert!(!is_linux_desktop_entry_enabled(&disabled, exec_line));
+
+        // 含非法换行路径必须拒绝
+        assert!(build_linux_desktop_entry(Path::new("/opt/bad\npath")).is_err());
     }
 }

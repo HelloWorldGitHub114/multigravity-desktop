@@ -220,7 +220,16 @@ export function DevicesPage({
             {devices.map((dev) => (
               <div className="dev-row" key={dev.id}>
                 <div style={{ minWidth: 0 }}>
-                  <div style={{ fontWeight: 500, color: "var(--text-primary)" }}>{dev.name}</div>
+                  <div
+                    style={{
+                      fontWeight: 500,
+                      color: "var(--text-primary)",
+                      overflowWrap: "anywhere",
+                    }}
+                    title={dev.name}
+                  >
+                    {dev.name}
+                  </div>
                   <div
                     className="mono"
                     style={{ fontSize: 11, color: "var(--text-muted)", wordBreak: "break-all" }}

@@ -1,7 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 常用网关 .env 白名单配置视图（保留原文件注释与未知键）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,10 +96,23 @@ fn env_bool_default(map: &HashMap<String, String>, key: &str, default_val: bool)
     }
 }
 
-pub fn load_env_settings(data_dir: &Path) -> EnvSettings {
-    let env_path = resolve_env_path(data_dir);
-    let content = fs::read_to_string(&env_path).unwrap_or_default();
-    let map = parse_env_map(&content);
+fn read_existing_env_text(env_path: &Path) -> Result<String, String> {
+    match fs::read_to_string(env_path) {
+        Ok(text) => Ok(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => Err(format!(
+            "配置文件 {} 不是有效的 UTF-8 编码，请先转换为 UTF-8 后再在界面修改，避免原配置丢失。",
+            env_path.display()
+        )),
+        Err(err) => Err(format!(
+            "读取配置文件 {} 失败：{err}",
+            env_path.display()
+        )),
+    }
+}
+
+fn parse_env_settings_from_text(env_path: &Path, content: &str) -> EnvSettings {
+    let map = parse_env_map(content);
 
     let port = map
         .get("MULTIGRAVITY_PORT")
@@ -129,6 +146,24 @@ pub fn load_env_settings(data_dir: &Path) -> EnvSettings {
     }
 }
 
+pub fn load_env_settings_at(env_path: &Path) -> Result<EnvSettings, String> {
+    let content = read_existing_env_text(env_path)?;
+    Ok(parse_env_settings_from_text(env_path, &content))
+}
+
+/// 严格读取 .env（用于设置页，仅文件不存在视为新配置；编码/权限异常必须阻断并提示）
+pub fn load_env_settings_strict(data_dir: &Path) -> Result<EnvSettings, String> {
+    let env_path = resolve_env_path(data_dir);
+    load_env_settings_at(&env_path)
+}
+
+/// 宽松读取 .env（仅用于运行总览兜底，不参与写回）
+pub fn load_env_settings(data_dir: &Path) -> EnvSettings {
+    let env_path = resolve_env_path(data_dir);
+    load_env_settings_at(&env_path)
+        .unwrap_or_else(|_| parse_env_settings_from_text(&env_path, ""))
+}
+
 fn validate_env_value(key: &str, value: &str) -> Result<(), String> {
     if value.contains('\r') || value.contains('\n') || value.contains('\0') {
         return Err(format!("配置项 {key} 包含非法换行或空字符"));
@@ -136,8 +171,11 @@ fn validate_env_value(key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 仅修改白名单配置键，完整保留用户原有注释、空行与其他自定义配置，并原子写回磁盘。
-pub fn save_env_settings(data_dir: &Path, patch: &EnvSettingsPatch) -> Result<EnvSettings, String> {
+/// 仅修改指定路径下的白名单配置键，完整保留原有注释、空行与其他自定义配置，并独占临时文件原子替换。
+pub fn save_env_settings_at(
+    env_path: &Path,
+    patch: &EnvSettingsPatch,
+) -> Result<EnvSettings, String> {
     if patch.port == 0 {
         return Err("监听端口必须在 1 到 65535 之间".to_string());
     }
@@ -172,7 +210,12 @@ pub fn save_env_settings(data_dir: &Path, patch: &EnvSettingsPatch) -> Result<En
         ),
         (
             "LIVE_ACTIVITY_PUSH_ENABLED",
-            if patch.live_activity_push_enabled { "1" } else { "0" }.to_string(),
+            if patch.live_activity_push_enabled {
+                "1"
+            } else {
+                "0"
+            }
+            .to_string(),
         ),
     ];
 
@@ -181,12 +224,14 @@ pub fn save_env_settings(data_dir: &Path, patch: &EnvSettingsPatch) -> Result<En
         .map(|(k, v)| (*k, v.as_str()))
         .collect();
 
-    let env_path = resolve_env_path(data_dir);
     if let Some(parent) = env_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
     }
 
-    let existing = fs::read_to_string(&env_path).unwrap_or_default();
+    // 严格读取原文件：仅 NotFound 允许按新文件创建；非 UTF-8 或权限错误必须立即中止，绝不覆盖清空原配置
+    let existing = read_existing_env_text(env_path)?;
+    let existing_perms = fs::metadata(env_path).ok().map(|m| m.permissions());
+
     let mut handled: HashMap<&str, bool> = HashMap::new();
     let mut out_lines: Vec<String> = Vec::new();
 
@@ -218,20 +263,47 @@ pub fn save_env_settings(data_dir: &Path, patch: &EnvSettingsPatch) -> Result<En
         body.push('\n');
     }
 
-    let tmp_path = env_path.with_extension("env.tmp");
-    fs::write(&tmp_path, body.as_bytes()).map_err(|e| format!("写入临时配置文件失败: {e}"))?;
-    #[cfg(windows)]
+    let parent_dir = env_path.parent().unwrap_or_else(|| Path::new("."));
+    let file_stem = env_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(".env");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent_dir.join(format!(".{file_stem}.{}.{seq}.tmp", std::process::id()));
+
+    let mut tmp_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("创建临时配置文件失败: {e}"))?;
+
+    if let Err(e) = tmp_file
+        .write_all(body.as_bytes())
+        .and_then(|_| tmp_file.sync_all())
     {
-        if env_path.exists() {
-            let _ = fs::remove_file(&env_path);
-        }
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("写入临时配置文件失败: {e}"));
     }
-    fs::rename(&tmp_path, &env_path).map_err(|e| {
+    drop(tmp_file);
+
+    if let Some(perms) = existing_perms {
+        let _ = fs::set_permissions(&tmp_path, perms);
+    }
+
+    // 直接覆盖式原子重命名（Rust 标准库在 Windows 与 Unix 上均支持目标文件替换，避免先删原文件造成丢失窗口）
+    fs::rename(&tmp_path, env_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("替换配置文件失败: {e}")
     })?;
 
-    Ok(load_env_settings(data_dir))
+    load_env_settings_at(env_path)
+}
+
+/// 生产入口：解析环境变量后原子写回 .env
+pub fn save_env_settings(data_dir: &Path, patch: &EnvSettingsPatch) -> Result<EnvSettings, String> {
+    let env_path = resolve_env_path(data_dir);
+    save_env_settings_at(&env_path, patch)
 }
 
 #[cfg(test)]
@@ -241,8 +313,9 @@ mod tests {
     #[test]
     fn save_preserves_comments_and_unknown_keys() {
         let dir = std::env::temp_dir().join(format!(
-            "mgy-desktop-env-test-{}",
-            std::process::id()
+            "mgy-desktop-env-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::create_dir_all(&dir);
         let env_file = dir.join(".env");
@@ -252,8 +325,8 @@ mod tests {
         )
         .unwrap();
 
-        let saved = save_env_settings(
-            &dir,
+        let saved = save_env_settings_at(
+            &env_file,
             &EnvSettingsPatch {
                 port: 59001,
                 host: "127.0.0.1".to_string(),
@@ -281,5 +354,38 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
-}
 
+    #[test]
+    fn refuses_to_overwrite_non_utf8_env_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "mgy-desktop-env-gbk-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let env_file = dir.join(".env");
+        // 含非法 UTF-8（GBK 字节）的原始 .env 内容
+        let original = b"# \xd6\xd0\xce\xc4\xd7\xa2\xca\xcd\nSECRET_KEY=keepme\n";
+        fs::write(&env_file, original).unwrap();
+
+        let err = save_env_settings_at(
+            &env_file,
+            &EnvSettingsPatch {
+                port: 58900,
+                host: String::new(),
+                enable_ipv6: false,
+                trust_lan: false,
+                log_level: "info".to_string(),
+                quota_alert_enabled: true,
+                apns_enabled: true,
+                live_activity_push_enabled: true,
+            },
+        )
+        .expect_err("non-utf8 .env must fail cleanly");
+        assert!(err.contains("UTF-8"));
+        // 原文件必须毫发无损
+        assert_eq!(fs::read(&env_file).unwrap(), original);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

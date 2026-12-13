@@ -54,7 +54,11 @@ function mergeLogsBySeq(existing: LogEntry[], incoming: LogEntry[]): LogEntry[] 
 }
 
 export function formatGatewayStatusLabel(overview: GatewayOverview | null): string {
-  if (!overview?.gateway_online) return "已停止";
+  if (!overview) return "已停止";
+  if (overview.control_endpoint_unavailable && overview.ownership === "running_managed") {
+    return "进程运行中（控制端点不可用）";
+  }
+  if (!overview.gateway_online) return "已停止";
   return overview.ownership === "running_managed" ? "托管运行中" : "外部实例运行中";
 }
 
@@ -93,10 +97,26 @@ export function App() {
   });
 
   const overviewSeqRef = useRef(0);
-  const overviewInFlightRef = useRef(false);
+  const overviewReqCounterRef = useRef(0);
+  const activeOverviewReqRef = useRef<number | null>(null);
   const actionBusyRef = useRef(false);
-  const startupUpdateCheckedRef = useRef(false);
+  const startupUpdateKeyRef = useRef<string>("");
+  const updateCheckSeqRef = useRef(0);
+  const checkingUpdateRef = useRef(false);
+  const checkingUpdateKeyRef = useRef<string>("");
+  const updateCacheKeyRef = useRef<string>("");
+  const currentUpdateKeyRef = useRef<string>("");
+  const prevUpdateKeyRef = useRef<string | null>(null);
+  const updateCheckRef = useRef<UpdateCheckView | null>(null);
+  const updateCheckedAtRef = useRef<number>(0);
   const busy = activeOp !== null;
+
+  updateCheckRef.current = updateCheck;
+  updateCheckedAtRef.current = updateCheckedAt;
+  const currentUpdateKey = overview?.mgy_found
+    ? `${overview.mgy_path}|${overview.mgy_version}`
+    : "";
+  currentUpdateKeyRef.current = currentUpdateKey;
 
   useEffect(() => {
     void desktopApi.getAppVersion().then(setAppVersion);
@@ -174,61 +194,118 @@ export function App() {
     void getCurrentWindow().close().catch(() => {});
   };
 
-  const refreshOverview = useCallback(async (checkService = false, isPoll = false) => {
-    if (isPoll && (overviewInFlightRef.current || actionBusyRef.current)) {
+  const refreshOverview = useCallback(
+    async (checkService = false, isPoll = false): Promise<GatewayOverview | null> => {
+      if (isPoll && (activeOverviewReqRef.current !== null || actionBusyRef.current)) {
+        return null;
+      }
+      overviewReqCounterRef.current += 1;
+      const reqId = overviewReqCounterRef.current;
+      activeOverviewReqRef.current = reqId;
+      overviewSeqRef.current += 1;
+      const mySeq = overviewSeqRef.current;
+      try {
+        const next = await desktopApi.getOverview(checkService);
+        if (overviewSeqRef.current === mySeq) {
+          setOverview(next);
+          return next;
+        }
+        return null;
+      } catch (e) {
+        if (!isPoll && overviewSeqRef.current === mySeq) {
+          setActionError(String(e));
+        }
+        return null;
+      } finally {
+        if (activeOverviewReqRef.current === reqId) {
+          activeOverviewReqRef.current = null;
+        }
+      }
+    },
+    [],
+  );
+
+  const clearUpdateCache = useCallback(() => {
+    updateCheckSeqRef.current += 1;
+    checkingUpdateRef.current = false;
+    checkingUpdateKeyRef.current = "";
+    updateCacheKeyRef.current = "";
+    setCheckingUpdate(false);
+    setUpdateCheck(null);
+    setUpdateCheckedAt(0);
+    setUpdateCheckError(null);
+  }, []);
+
+  const checkForMgyUpdate = useCallback(async (force = false) => {
+    const expectedKey = currentUpdateKeyRef.current;
+    if (!expectedKey) return;
+    if (!force && checkingUpdateRef.current && checkingUpdateKeyRef.current === expectedKey) {
       return;
     }
-    overviewSeqRef.current += 1;
-    const mySeq = overviewSeqRef.current;
-    overviewInFlightRef.current = true;
+    if (
+      !force &&
+      updateCheckRef.current &&
+      updateCacheKeyRef.current === expectedKey &&
+      Date.now() - updateCheckedAtRef.current < UPDATE_CACHE_TTL_MS
+    ) {
+      return;
+    }
+
+    updateCheckSeqRef.current += 1;
+    const mySeq = updateCheckSeqRef.current;
+    checkingUpdateRef.current = true;
+    checkingUpdateKeyRef.current = expectedKey;
+    setCheckingUpdate(true);
+    setUpdateCheckError(null);
     try {
-      const next = await desktopApi.getOverview(checkService);
-      if (overviewSeqRef.current === mySeq) {
-        setOverview(next);
+      const res = await desktopApi.checkMgyUpdate();
+      if (
+        updateCheckSeqRef.current !== mySeq ||
+        currentUpdateKeyRef.current !== expectedKey
+      ) {
+        return;
       }
+      updateCacheKeyRef.current = expectedKey;
+      setUpdateCheck(res);
+      setUpdateCheckedAt(Date.now());
     } catch (e) {
-      if (!isPoll && overviewSeqRef.current === mySeq) {
-        setActionError(String(e));
+      if (
+        updateCheckSeqRef.current !== mySeq ||
+        currentUpdateKeyRef.current !== expectedKey
+      ) {
+        return;
       }
+      setUpdateCheckError(String(e));
     } finally {
-      if (overviewSeqRef.current === mySeq) {
-        overviewInFlightRef.current = false;
+      if (updateCheckSeqRef.current === mySeq) {
+        checkingUpdateRef.current = false;
+        checkingUpdateKeyRef.current = "";
+        setCheckingUpdate(false);
       }
     }
   }, []);
 
-  const checkForMgyUpdate = useCallback(
-    async (force = false) => {
-      if (checkingUpdate) return;
-      if (!force && updateCheck && Date.now() - updateCheckedAt < UPDATE_CACHE_TTL_MS) {
-        return;
-      }
-      setCheckingUpdate(true);
-      setUpdateCheckError(null);
-      try {
-        const res = await desktopApi.checkMgyUpdate();
-        setUpdateCheck(res);
-        setUpdateCheckedAt(Date.now());
-      } catch (e) {
-        setUpdateCheckError(String(e));
-      } finally {
-        setCheckingUpdate(false);
-      }
-    },
-    [checkingUpdate, updateCheck, updateCheckedAt],
-  );
+  // 实际解析的 mgy 路径或版本变化时，自动作废旧更新缓存并终止在途检查回写
+  useEffect(() => {
+    if (!overview) return;
+    if (prevUpdateKeyRef.current !== null && prevUpdateKeyRef.current !== currentUpdateKey) {
+      clearUpdateCache();
+    }
+    prevUpdateKeyRef.current = currentUpdateKey;
+  }, [overview, currentUpdateKey, clearUpdateCache]);
 
   // 启动后检测到 mgy 且支持 update.v1 时静默检查一次更新
   useEffect(() => {
     if (
-      !startupUpdateCheckedRef.current &&
+      currentUpdateKey &&
+      startupUpdateKeyRef.current !== currentUpdateKey &&
       overview?.mgy_found &&
       overview.capabilities.includes("update.v1")
     ) {
-      startupUpdateCheckedRef.current = true;
+      startupUpdateKeyRef.current = currentUpdateKey;
       void checkForMgyUpdate(false);
     }
-  }, [overview?.mgy_found, overview?.capabilities, checkForMgyUpdate]);
+  }, [currentUpdateKey, overview?.mgy_found, overview?.capabilities, checkForMgyUpdate]);
 
   useEffect(() => {
     let disposed = false;
@@ -280,6 +357,7 @@ export function App() {
     setActiveOp(op);
     setActionError(null);
     overviewSeqRef.current += 1;
+    activeOverviewReqRef.current = null;
     try {
       const next = await fn();
       overviewSeqRef.current += 1;
@@ -301,6 +379,8 @@ export function App() {
     actionBusyRef.current = true;
     setActiveOp("uninstall");
     setActionError(null);
+    overviewSeqRef.current += 1;
+    activeOverviewReqRef.current = null;
     try {
       await desktopApi.uninstallOsService();
       await refreshOverview(true, false);
@@ -321,12 +401,22 @@ export function App() {
     setActiveOp("update");
     setActionError(null);
     overviewSeqRef.current += 1;
+    activeOverviewReqRef.current = null;
+    updateCheckSeqRef.current += 1;
     try {
       const res = withStopRestart
         ? await desktopApi.stopAndApplyMgyUpdate()
         : await desktopApi.applyMgyUpdate();
-      await refreshOverview(false, false);
+      const refreshed = await refreshOverview(false, false);
       if (res.updated || res.up_to_date) {
+        const refreshedKey = refreshed?.mgy_found
+          ? `${refreshed.mgy_path}|${refreshed.mgy_version}`
+          : currentUpdateKeyRef.current;
+        if (refreshedKey) {
+          prevUpdateKeyRef.current = refreshedKey;
+          startupUpdateKeyRef.current = refreshedKey;
+          updateCacheKeyRef.current = refreshedKey;
+        }
         setUpdateCheck({
           current_version: res.latest_version || res.current_version,
           latest_version: res.latest_version || res.current_version,
@@ -372,12 +462,17 @@ export function App() {
 
   const handleStartGateway = () => void runAction("start", desktopApi.startGateway);
   const canStartGateway = Boolean(
-    overview?.mgy_found && overview?.ownership !== "running_external",
+    overview?.mgy_found &&
+      overview.ownership !== "running_external" &&
+      overview.ownership !== "running_managed",
   );
 
   const statusLabel = formatGatewayStatusLabel(overview);
   const isManagedOnline = Boolean(
     overview?.gateway_online && overview.ownership === "running_managed",
+  );
+  const isManagedControlUnavailable = Boolean(
+    overview?.control_endpoint_unavailable && overview.ownership === "running_managed",
   );
   const isExternalOnline = Boolean(
     overview?.gateway_online && overview.ownership === "running_external",
@@ -386,13 +481,16 @@ export function App() {
 
   const statusDotClass = isManagedOnline
     ? "dot dot-ok dot-live"
-    : isExternalOnline
+    : isExternalOnline || isManagedControlUnavailable
       ? "dot dot-warn"
       : "dot dot-off";
 
+  const displayBindHost = overview
+    ? overview.effective_bind_host.trim() || "0.0.0.0"
+    : "";
   const overviewMeta = overview
     ? [
-        `${overview.listen_host}:${overview.listen_port}`,
+        `${displayBindHost}:${overview.listen_port}`,
         overview.running_version ? `v${overview.running_version}` : overview.mgy_version ? `v${overview.mgy_version}` : "",
         overview.gateway_name,
       ]
@@ -468,11 +566,7 @@ export function App() {
       </aside>
 
       <main className="main-pane">
-        <div
-          className="window-dragbar"
-          data-tauri-drag-region
-          onDoubleClick={handleToggleMaximize}
-        >
+        <div className="window-dragbar" data-tauri-drag-region>
           {!isMac && (
             <div className="win-ctrls" aria-label="窗口控制">
               <button
@@ -622,7 +716,7 @@ export function App() {
             {tab === "logs" && (
               <LogsPage
                 logs={logs}
-                gatewayOnline={Boolean(overview?.gateway_online)}
+                gatewayOnline={Boolean(overview?.gateway_online || isManagedControlUnavailable)}
                 busy={busy}
                 canStartGateway={canStartGateway}
                 startingGateway={activeOp === "start"}
@@ -643,11 +737,7 @@ export function App() {
                 onCheckUpdate={(force) => void checkForMgyUpdate(force)}
                 onApplyUpdate={(withStopRestart) => runUpdateFlow(withStopRestart)}
                 onEnvDirty={() => setPendingRestart(true)}
-                onClearUpdateCache={() => {
-                  setUpdateCheck(null);
-                  setUpdateCheckedAt(0);
-                  setUpdateCheckError(null);
-                }}
+                onClearUpdateCache={clearUpdateCache}
                 onSaved={() => void refreshOverview(false, false)}
                 onRestart={() => void runAction("restart", desktopApi.restartGateway)}
               />

@@ -106,6 +106,9 @@ export function PairPage({
 
     setLoading(true);
     setError(null);
+    setSession(null);
+    setQrDataUrl("");
+    setRemainingSec(0);
     setWaitStatus("idle");
     setWaitResult(null);
 
@@ -142,7 +145,7 @@ export function PairPage({
         setError(String(e));
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && waitSeqRef.current === mySeq) {
         setLoading(false);
       }
     }
@@ -184,28 +187,37 @@ export function PairPage({
   };
 
   if (!overview?.gateway_online) {
+    const isManagedControlUnavailable = Boolean(
+      overview?.control_endpoint_unavailable && overview?.ownership === "running_managed",
+    );
     return (
       <div className="list-card">
         <div className="empty-state">
           <div className="empty-icon">
             <QrCode size={22} />
           </div>
-          <div className="empty-title">本地网关未运行</div>
-          <div className="empty-desc">
-            启动网关后即可在内存中生成一次性高清配对二维码，并在手机扫码后自动回执。
+          <div className="empty-title">
+            {isManagedControlUnavailable ? "本机控制端点不可用" : "本地网关未运行"}
           </div>
-          <button
-            className="btn btn-primary"
-            disabled={busy || !canStartGateway}
-            onClick={onStartGateway}
-          >
-            {startingGateway ? (
-              <Loader2 size={13} className="spin" />
-            ) : (
-              <Play size={11} className="btn-start-icon" />
-            )}
-            {startingGateway ? "正在启动…" : "启动网关"}
-          </button>
+          <div className="empty-desc">
+            {isManagedControlUnavailable
+              ? "当前受管网关仅监听非本机地址，无法通过回环控制接口签发配对码；请将监听地址留空或改回本机地址后重启。"
+              : "启动网关后即可在内存中生成一次性高清配对二维码，并在手机扫码后自动回执。"}
+          </div>
+          {!isManagedControlUnavailable && (
+            <button
+              className="btn btn-primary"
+              disabled={busy || !canStartGateway}
+              onClick={onStartGateway}
+            >
+              {startingGateway ? (
+                <Loader2 size={13} className="spin" />
+              ) : (
+                <Play size={11} className="btn-start-icon" />
+              )}
+              {startingGateway ? "正在启动…" : "启动网关"}
+            </button>
+          )}
         </div>
       </div>
     );
