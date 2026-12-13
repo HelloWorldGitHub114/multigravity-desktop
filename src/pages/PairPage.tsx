@@ -7,6 +7,7 @@ import {
   Clock,
   Copy,
   Loader2,
+  Play,
   QrCode,
   RefreshCw,
   ShieldCheck,
@@ -21,10 +22,21 @@ import type {
 
 interface Props {
   overview: GatewayOverview | null;
+  busy: boolean;
+  canStartGateway: boolean;
+  startingGateway: boolean;
+  onStartGateway: () => void;
   onPaired: () => void;
 }
 
-export function PairPage({ overview, onPaired }: Props) {
+export function PairPage({
+  overview,
+  busy,
+  canStartGateway,
+  startingGateway,
+  onStartGateway,
+  onPaired,
+}: Props) {
   const [session, setSession] = useState<PairingSessionInfo | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [loading, setLoading] = useState(false);
@@ -108,7 +120,7 @@ export function PairPage({ overview, onPaired }: Props) {
         width: 448,
         margin: 2,
         errorCorrectionLevel: "M",
-        color: { dark: "#18181b", light: "#ffffff" },
+        color: { dark: "#111115", light: "#ffffff" },
       });
       if (!mountedRef.current || waitSeqRef.current !== mySeq) return;
 
@@ -173,15 +185,27 @@ export function PairPage({ overview, onPaired }: Props) {
 
   if (!overview?.gateway_online) {
     return (
-      <div className="panel">
+      <div className="list-card">
         <div className="empty-state">
-          <div className="empty-icon-badge">
+          <div className="empty-icon">
             <QrCode size={22} />
           </div>
-          <div className="empty-title">网关未运行</div>
+          <div className="empty-title">本地网关未运行</div>
           <div className="empty-desc">
-            请在右上角启动本地网关，启动后即可生成一次性高清配对二维码。
+            启动网关后即可在内存中生成一次性高清配对二维码，并在手机扫码后自动回执。
           </div>
+          <button
+            className="btn btn-primary"
+            disabled={busy || !canStartGateway}
+            onClick={onStartGateway}
+          >
+            {startingGateway ? (
+              <Loader2 size={13} className="spin" />
+            ) : (
+              <Play size={11} className="btn-start-icon" />
+            )}
+            {startingGateway ? "正在启动…" : "启动网关"}
+          </button>
         </div>
       </div>
     );
@@ -214,15 +238,18 @@ export function PairPage({ overview, onPaired }: Props) {
       {waitStatus === "paired" && waitResult && (
         <div className="banner banner-ok">
           <div className="banner-body">
-            <CheckCircle2 size={17} style={{ color: "var(--ok)", flexShrink: 0, marginTop: 1 }} />
+            <CheckCircle2 size={16} style={{ color: "var(--ok)", flexShrink: 0, marginTop: 1 }} />
             <div>
-              <div className="banner-title" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <div
+                className="banner-title"
+                style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
+              >
                 <span>
                   配对成功：{waitResult.device?.device_name || "新设备"}
                   {waitResult.device?.platform ? `（${waitResult.device.platform}）` : ""}
                 </span>
                 {waitResult.device?.e2ee_ready && (
-                  <span className="pill pill-ok">
+                  <span className="chip chip-ok">
                     <ShieldCheck size={11} />
                     E2EE
                   </span>
@@ -239,7 +266,7 @@ export function PairPage({ overview, onPaired }: Props) {
       {waitStatus === "expired" && waitResult && (
         <div className="banner banner-warn">
           <div className="banner-body">
-            <AlertTriangle size={17} style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }} />
+            <AlertTriangle size={16} style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }} />
             <div>
               <div className="banner-title">当前配对码已过期</div>
               <div className="banner-desc">{waitResult.message}</div>
@@ -251,7 +278,7 @@ export function PairPage({ overview, onPaired }: Props) {
       {waitStatus === "timeout" && waitResult && (
         <div className="banner banner-warn">
           <div className="banner-body">
-            <Clock size={17} style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }} />
+            <Clock size={16} style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }} />
             <div>
               <div className="banner-title">
                 {remainingSec > 0 ? "等待回执超时，配对码仍在有效期内" : "当前配对码已过期"}
@@ -270,7 +297,7 @@ export function PairPage({ overview, onPaired }: Props) {
       {(waitStatus === "failed" || waitStatus === "gateway_offline") && waitResult && (
         <div className="banner banner-danger">
           <div className="banner-body">
-            <AlertTriangle size={17} style={{ color: "var(--danger)", flexShrink: 0, marginTop: 1 }} />
+            <AlertTriangle size={16} style={{ color: "var(--danger)", flexShrink: 0, marginTop: 1 }} />
             <div>
               <div className="banner-title">等待配对中断</div>
               <div className="banner-desc">{waitResult.message}</div>
@@ -280,9 +307,9 @@ export function PairPage({ overview, onPaired }: Props) {
       )}
 
       {!session ? (
-        <div className="panel">
+        <div className="list-card">
           <div className="empty-state">
-            <div className="empty-icon-badge empty-icon-badge-accent">
+            <div className="empty-icon">
               <QrCode size={22} />
             </div>
             <div className="empty-title">生成一次性高清配对二维码</div>
@@ -290,7 +317,7 @@ export function PairPage({ overview, onPaired }: Props) {
               使用 Multigravity 手机 App 扫码即可自动完成配对与端到端加密握手。配对码默认有效 5 分钟，仅驻留内存。
             </div>
             <button className="btn btn-primary" disabled={loading} onClick={() => void issueCode()}>
-              {loading ? <Loader2 size={14} className="spin" /> : <QrCode size={14} />}
+              {loading ? <Loader2 size={13} className="spin" /> : <QrCode size={13} />}
               {loading ? "正在生成…" : "立即生成配对二维码"}
             </button>
           </div>
@@ -311,7 +338,7 @@ export function PairPage({ overview, onPaired }: Props) {
                 display: "flex",
                 alignItems: "center",
                 gap: 6,
-                fontSize: 12.5,
+                fontSize: 12,
                 color:
                   waitStatus === "paired"
                     ? "var(--ok-text)"
@@ -329,7 +356,7 @@ export function PairPage({ overview, onPaired }: Props) {
                 </>
               ) : waitStatus === "waiting" && remainingSec > 0 ? (
                 <>
-                  <Loader2 size={13} className="spin" style={{ color: "var(--accent)" }} />
+                  <span className="dot dot-ok dot-live" />
                   等待扫码 · {formatCountdown(remainingSec)}
                 </>
               ) : (
@@ -342,7 +369,7 @@ export function PairPage({ overview, onPaired }: Props) {
               )}
             </div>
             <button
-              className={`btn btn-sm ${promoteAction ? "btn-primary" : "btn-ghost"}`}
+              className={`btn btn-sm ${promoteAction ? "btn-primary" : ""}`}
               style={{ width: "100%" }}
               disabled={loading}
               onClick={() => void issueCode()}
@@ -354,30 +381,50 @@ export function PairPage({ overview, onPaired }: Props) {
 
           <div style={{ minWidth: 0 }}>
             <div className="section">
-              <div className="section-header" style={{ marginBottom: 4 }}>
+              <div className="section-header">
                 <h2 className="section-title">一次性配对码</h2>
-              </div>
-              <div className="section-hint" style={{ marginBottom: 10 }}>
-                打开手机 App 扫描左侧二维码，或复制下方配对码手动填入
+                <span className="section-hint">默认 5 分钟有效</span>
               </div>
               <div className="pair-code-box mono">
                 <span>{session.code}</span>
-              </div>
-              <div className="pair-actions">
                 <button
                   className="btn btn-sm btn-ghost"
                   onClick={() => copyVal("code", session.code)}
                 >
-                  {copiedKey === "code" ? <Check size={13} /> : <Copy size={13} />}
-                  {copiedKey === "code" ? "已复制配对码" : "复制配对码"}
+                  {copiedKey === "code" ? (
+                    <Check size={13} className="pop-in" style={{ color: "var(--ok)" }} />
+                  ) : (
+                    <Copy size={13} />
+                  )}
+                  {copiedKey === "code" ? "已复制" : "复制"}
                 </button>
+              </div>
+              <div className="pair-actions">
                 <button
                   className="btn btn-sm btn-ghost"
                   onClick={() => copyVal("uri", session.uri)}
                 >
-                  {copiedKey === "uri" ? <Check size={13} /> : <Copy size={13} />}
-                  {copiedKey === "uri" ? "已复制配对链接" : "复制完整链接"}
+                  {copiedKey === "uri" ? (
+                    <Check size={13} className="pop-in" style={{ color: "var(--ok)" }} />
+                  ) : (
+                    <Copy size={13} />
+                  )}
+                  {copiedKey === "uri" ? "已复制配对链接" : "复制完整配对链接"}
                 </button>
+              </div>
+            </div>
+
+            <div className="section">
+              <div className="section-header">
+                <h2 className="section-title">配对说明</h2>
+              </div>
+              <div className="list-card">
+                <div className="kv-row" style={{ color: "var(--text-secondary)", fontSize: 12.5 }}>
+                  1. 打开手机端 Multigravity App，扫描左侧二维码或手动输入上方配对码。
+                </div>
+                <div className="kv-row" style={{ color: "var(--text-secondary)", fontSize: 12.5 }}>
+                  2. 扫码后自动协商端到端加密密钥（E2EE），配对完成自动回执并同步设备列表。
+                </div>
               </div>
             </div>
           </div>

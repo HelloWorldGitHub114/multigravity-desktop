@@ -113,9 +113,9 @@ export function DevicesPage({
 
   if (!supportsDevicesV1) {
     return (
-      <div className="panel">
+      <div className="list-card">
         <div className="empty-state">
-          <div className="empty-icon-badge">
+          <div className="empty-icon">
             <Smartphone size={22} />
           </div>
           <div className="empty-title">
@@ -152,7 +152,7 @@ export function DevicesPage({
             <span className="section-hint">网关未运行，显示本地记录</span>
           )}
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
           {devices.length > 0 &&
             (confirmClearAll ? (
               <>
@@ -174,7 +174,7 @@ export function DevicesPage({
             ) : (
               <button
                 className="btn btn-sm btn-ghost"
-                style={{ color: "var(--danger)" }}
+                style={{ color: "var(--danger-text)" }}
                 disabled={actionLocked}
                 onClick={() => setConfirmClearAll(true)}
               >
@@ -194,10 +194,10 @@ export function DevicesPage({
         </div>
       </div>
 
-      <div className="panel">
+      <div className="list-card">
         {devices.length === 0 ? (
           <div className="empty-state">
-            <div className="empty-icon-badge">
+            <div className="empty-icon">
               <Smartphone size={22} />
             </div>
             <div className="empty-title">暂无已配对设备</div>
@@ -209,83 +209,79 @@ export function DevicesPage({
             </button>
           </div>
         ) : (
-          <table className="data-table">
-            <thead>
-              <tr>
-                <th>设备名称</th>
-                <th>平台</th>
-                <th>加密</th>
-                <th>最近活跃</th>
-                <th style={{ width: "auto", textAlign: "right", whiteSpace: "nowrap" }}>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {devices.map((dev) => (
-                <tr key={dev.id}>
-                  <td>
-                    <div style={{ fontWeight: 500 }}>{dev.name}</div>
-                    <div
-                      className="mono"
-                      style={{ fontSize: 11, color: "var(--text-muted)", wordBreak: "break-all" }}
-                    >
-                      {dev.id}
+          <>
+            <div className="dev-row dev-head">
+              <span>设备名称</span>
+              <span>平台</span>
+              <span>加密</span>
+              <span>最近活跃</span>
+              <span style={{ textAlign: "right" }}>操作</span>
+            </div>
+            {devices.map((dev) => (
+              <div className="dev-row" key={dev.id}>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 500, color: "var(--text-primary)" }}>{dev.name}</div>
+                  <div
+                    className="mono"
+                    style={{ fontSize: 11, color: "var(--text-muted)", wordBreak: "break-all" }}
+                  >
+                    {dev.id}
+                  </div>
+                </div>
+                <div>
+                  <span className="chip">{dev.platform}</span>
+                </div>
+                <div>
+                  {dev.e2ee_ready ? (
+                    <span className="chip chip-ok">
+                      <ShieldCheck size={12} />
+                      E2EE
+                    </span>
+                  ) : (
+                    <span style={{ color: "var(--text-muted)", fontSize: 12 }}>未加密</span>
+                  )}
+                </div>
+                <div className="tabular" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  <div>{formatTime(dev.last_seen_at || dev.created_at)}</div>
+                  {dev.last_seen_ip && (
+                    <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                      {dev.last_seen_ip}
                     </div>
-                  </td>
-                  <td>
-                    <span className="pill pill-muted">{dev.platform}</span>
-                  </td>
-                  <td>
-                    {dev.e2ee_ready ? (
-                      <span className="pill pill-ok">
-                        <ShieldCheck size={12} />
-                        E2EE
-                      </span>
-                    ) : (
-                      <span style={{ color: "var(--text-muted)", fontSize: 12 }}>未加密</span>
-                    )}
-                  </td>
-                  <td className="tabular" style={{ color: "var(--text-secondary)" }}>
-                    <div>{formatTime(dev.last_seen_at || dev.created_at)}</div>
-                    {dev.last_seen_ip && (
-                      <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {dev.last_seen_ip}
-                      </div>
-                    )}
-                  </td>
-                  <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
-                    {confirmId === dev.id ? (
-                      <div style={{ display: "inline-flex", gap: 6 }}>
-                        <button
-                          className="btn btn-sm btn-danger-solid"
-                          disabled={actionLocked}
-                          onClick={() => void handleRevoke(dev.id)}
-                        >
-                          确认吊销
-                        </button>
-                        <button
-                          className="btn btn-sm btn-ghost"
-                          disabled={revokingId === dev.id}
-                          onClick={() => setConfirmId(null)}
-                        >
-                          取消
-                        </button>
-                      </div>
-                    ) : (
+                  )}
+                </div>
+                <div style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                  {confirmId === dev.id ? (
+                    <div style={{ display: "inline-flex", gap: 6 }}>
+                      <button
+                        className="btn btn-sm btn-danger-solid"
+                        disabled={actionLocked}
+                        onClick={() => void handleRevoke(dev.id)}
+                      >
+                        确认吊销
+                      </button>
                       <button
                         className="btn btn-sm btn-ghost"
-                        style={{ color: "var(--danger)" }}
-                        disabled={actionLocked}
-                        onClick={() => setConfirmId(dev.id)}
+                        disabled={revokingId === dev.id}
+                        onClick={() => setConfirmId(null)}
                       >
-                        <Trash2 size={13} />
-                        吊销
+                        取消
                       </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+                    </div>
+                  ) : (
+                    <button
+                      className="btn btn-sm btn-ghost"
+                      style={{ color: "var(--danger-text)" }}
+                      disabled={actionLocked}
+                      onClick={() => setConfirmId(dev.id)}
+                    >
+                      <Trash2 size={13} />
+                      吊销
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </>
         )}
       </div>
     </div>

@@ -1,15 +1,27 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, Check, Copy, Trash2 } from "lucide-react";
+import { ArrowDown, Check, Copy, Loader2, Play, Search, Trash2 } from "lucide-react";
 import { desktopApi } from "../lib/api";
 import type { LogEntry } from "../lib/types";
 
 interface Props {
   logs: LogEntry[];
   gatewayOnline: boolean;
+  busy: boolean;
+  canStartGateway: boolean;
+  startingGateway: boolean;
+  onStartGateway: () => void;
   onClear: () => void;
 }
 
-export function LogsPage({ logs, gatewayOnline, onClear }: Props) {
+export function LogsPage({
+  logs,
+  gatewayOnline,
+  busy,
+  canStartGateway,
+  startingGateway,
+  onStartGateway,
+  onClear,
+}: Props) {
   const [levelFilter, setLevelFilter] = useState<"all" | "warn" | "error">("all");
   const [query, setQuery] = useState("");
   const [stickToBottom, setStickToBottom] = useState(true);
@@ -33,7 +45,6 @@ export function LogsPage({ logs, gatewayOnline, onClear }: Props) {
     viewportRef.current.scrollTop = viewportRef.current.scrollHeight;
   }, [filtered, stickToBottom]);
 
-  // 向上滚动自动暂停跟滚，回到底部自动恢复
   const handleScroll = () => {
     const el = viewportRef.current;
     if (!el) return;
@@ -62,31 +73,52 @@ export function LogsPage({ logs, gatewayOnline, onClear }: Props) {
   return (
     <div className="logs-page">
       <div className="logs-toolbar">
-        <input
-          className="input input-sm"
-          style={{ width: 220 }}
-          placeholder="搜索关键词…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
-        <select
-          className="input input-sm"
-          value={levelFilter}
-          onChange={(e) => setLevelFilter(e.target.value as "all" | "warn" | "error")}
-        >
-          <option value="all">全部级别</option>
-          <option value="warn">仅警告及以上</option>
-          <option value="error">仅错误</option>
-        </select>
+        <div className="search-wrap">
+          <Search size={13} />
+          <input
+            className="input input-search"
+            placeholder="筛选关键词…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
+
+        <div className="seg-ctrl" role="group" aria-label="日志级别筛选">
+          <button
+            type="button"
+            className={`seg-opt ${levelFilter === "all" ? "active" : ""}`}
+            onClick={() => setLevelFilter("all")}
+          >
+            全部
+          </button>
+          <button
+            type="button"
+            className={`seg-opt ${levelFilter === "warn" ? "active" : ""}`}
+            onClick={() => setLevelFilter("warn")}
+          >
+            警告+
+          </button>
+          <button
+            type="button"
+            className={`seg-opt ${levelFilter === "error" ? "active" : ""}`}
+            onClick={() => setLevelFilter("error")}
+          >
+            仅错误
+          </button>
+        </div>
 
         <div style={{ marginLeft: "auto", display: "flex", gap: 4 }}>
           <button
-            className="btn btn-sm btn-ghost btn-icon"
-            title={copied ? "已复制脱敏日志" : "复制脱敏日志"}
-            aria-label="复制脱敏日志"
+            className="btn btn-sm btn-ghost"
+            title="复制脱敏日志"
             onClick={() => void handleCopySanitized()}
           >
-            {copied ? <Check size={13} style={{ color: "var(--ok)" }} /> : <Copy size={13} />}
+            {copied ? (
+              <Check size={13} className="pop-in" style={{ color: "var(--ok)" }} />
+            ) : (
+              <Copy size={13} />
+            )}
+            {copied ? "已复制" : "复制脱敏日志"}
           </button>
           <button className="btn btn-sm btn-ghost" onClick={onClear}>
             <Trash2 size={13} />
@@ -98,10 +130,35 @@ export function LogsPage({ logs, gatewayOnline, onClear }: Props) {
       <div className="log-viewport-wrap">
         <div className="log-viewport" ref={viewportRef} onScroll={handleScroll}>
           {filtered.length === 0 ? (
-            <div style={{ color: "var(--log-muted)", padding: "24px 8px" }}>
-              {gatewayOnline
-                ? "当前没有匹配的受管网关日志。"
-                : "网关未运行，在右上角启动后实时日志会在此显示。"}
+            <div
+              style={{
+                color: "var(--log-muted)",
+                padding: "24px 8px",
+                display: "flex",
+                flexDirection: "column",
+                alignItems: "flex-start",
+                gap: 10,
+              }}
+            >
+              <span>
+                {gatewayOnline
+                  ? "当前没有匹配的受管网关日志。"
+                  : "本地网关未运行，启动后实时日志将在此显示。"}
+              </span>
+              {!gatewayOnline && canStartGateway && (
+                <button
+                  className="btn btn-sm btn-primary"
+                  disabled={busy}
+                  onClick={onStartGateway}
+                >
+                  {startingGateway ? (
+                    <Loader2 size={12} className="spin" />
+                  ) : (
+                    <Play size={10} className="btn-start-icon" />
+                  )}
+                  {startingGateway ? "正在启动…" : "启动网关"}
+                </button>
+              )}
             </div>
           ) : (
             filtered.map((entry) => (

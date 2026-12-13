@@ -59,6 +59,13 @@ pub struct EndpointInfo {
     pub url: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LanAddressInfo {
+    pub interface_name: String,
+    pub ip: String,
+    pub url: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayOverview {
     pub mgy_path: String,
@@ -83,6 +90,7 @@ pub struct GatewayOverview {
     pub upstream_port: u16,
     pub upstream_reason: String,
     pub endpoints: Vec<EndpointInfo>,
+    pub lan_addresses: Vec<LanAddressInfo>,
     pub paired_device_count: Option<usize>,
     pub trust_lan: bool,
     pub data_dir: String,
@@ -642,6 +650,7 @@ impl GatewayManager {
             upstream_port: 0,
             upstream_reason: String::new(),
             endpoints: Vec::new(),
+            lan_addresses: Vec::new(),
             paired_device_count: None,
             trust_lan: env_cfg.trust_lan,
             data_dir: data_dir.to_string_lossy().to_string(),
@@ -700,6 +709,9 @@ impl GatewayManager {
                         if overview.gateway_online && managed_pid.is_none() {
                             overview.ownership = "running_external".to_string();
                         }
+                        if overview.gateway_online {
+                            overview.lan_addresses = collect_lan_addresses(&overview);
+                        }
                         *self.last_overview.lock().unwrap() = Some(overview.clone());
                         return overview;
                     }
@@ -721,6 +733,9 @@ impl GatewayManager {
         }
         if overview.gateway_online && managed_pid.is_none() {
             overview.ownership = "running_external".to_string();
+        }
+        if overview.gateway_online {
+            overview.lan_addresses = collect_lan_addresses(&overview);
         }
         *self.last_overview.lock().unwrap() = Some(overview.clone());
         overview
@@ -2608,6 +2623,122 @@ pub fn set_windows_autostart(_enabled: bool) -> Result<bool, String> {
     Err("当前平台暂未接入系统登录项管理".to_string())
 }
 
+fn is_loopback_listen_host(host: &str) -> bool {
+    let h = host.trim().trim_matches(|c| c == '[' || c == ']');
+    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+}
+
+fn parse_scheme_and_port(url: &str) -> Option<(&str, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    let port_str = if authority.starts_with('[') {
+        authority.rsplit_once("]:")?.1
+    } else {
+        authority.rsplit_once(':')?.1
+    };
+    let port = port_str.parse::<u16>().ok()?;
+    Some((scheme, port))
+}
+
+fn lan_ip_sort_tier(ip: std::net::Ipv4Addr) -> u8 {
+    let o = ip.octets();
+    // 优先展示常见局域网段（192.168 / 10 / 172.16-31），其次 Tailscale/CGNAT（100.64-127），再其次其他非链路本地地址
+    if o[0] == 192 && o[1] == 168 {
+        0
+    } else if o[0] == 10 {
+        1
+    } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+        2
+    } else if o[0] == 100 && (64..=127).contains(&o[1]) {
+        3
+    } else {
+        4
+    }
+}
+
+/// 组装并去重排序本机可用局域网 IPv4 链接列表（过滤回环与 169.254.x.x 链路本地地址，主地址置顶）
+fn build_lan_address_list(
+    entries: Vec<(String, std::net::Ipv4Addr)>,
+    scheme: &str,
+    port: u16,
+    primary_lan_url: Option<&str>,
+) -> Vec<LanAddressInfo> {
+    use std::collections::HashSet;
+
+    let normalized_primary = primary_lan_url.map(|u| u.trim_end_matches('/').to_ascii_lowercase());
+    let mut seen_ips = HashSet::new();
+    let mut rows: Vec<(u8, u8, String, LanAddressInfo)> = Vec::new();
+
+    for (iface_name, ip) in entries {
+        if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+            continue;
+        }
+        let ip_str = ip.to_string();
+        if !seen_ips.insert(ip_str.clone()) {
+            continue;
+        }
+        let url = format!("{scheme}://{ip_str}:{port}");
+        let is_primary = normalized_primary
+            .as_deref()
+            .map(|p| p == url.to_ascii_lowercase())
+            .unwrap_or(false);
+        let primary_rank = if is_primary { 0 } else { 1 };
+        let tier = lan_ip_sort_tier(ip);
+        let name = iface_name.trim().to_string();
+        rows.push((
+            primary_rank,
+            tier,
+            name.to_ascii_lowercase(),
+            LanAddressInfo {
+                interface_name: name,
+                ip: ip_str,
+                url,
+            },
+        ));
+    }
+
+    rows.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.ip.cmp(&b.3.ip))
+    });
+    rows.into_iter().map(|r| r.3).collect()
+}
+
+/// 枚举本机可访问的局域网/虚拟组网 IPv4 地址（仅在网关监听非纯回环地址时启用）
+fn collect_lan_addresses(overview: &GatewayOverview) -> Vec<LanAddressInfo> {
+    let primary_lan = overview
+        .endpoints
+        .iter()
+        .find(|e| e.endpoint_type.eq_ignore_ascii_case("lan"));
+
+    // 若网关仅绑定本机回环且官方未通告任何 lan 端点，则不枚举其他网卡地址以免误导
+    if primary_lan.is_none() && is_loopback_listen_host(&overview.listen_host) {
+        return Vec::new();
+    }
+
+    let (scheme, port) = primary_lan
+        .and_then(|e| parse_scheme_and_port(&e.url))
+        .unwrap_or(("http", overview.listen_port));
+    if port == 0 {
+        return Vec::new();
+    }
+
+    let Ok(ifaces) = if_addrs::get_if_addrs() else {
+        return Vec::new();
+    };
+    let entries = ifaces
+        .into_iter()
+        .filter_map(|iface| match iface.addr {
+            if_addrs::IfAddr::V4(v4) if !iface.is_loopback() => Some((iface.name, v4.ip)),
+            _ => None,
+        })
+        .collect();
+
+    build_lan_address_list(entries, scheme, port, primary_lan.map(|e| e.url.as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2663,5 +2794,32 @@ mod tests {
         assert!(is_cargo_target_dir(&dbg));
         assert!(!is_cargo_target_dir(&tools));
         assert!(!is_cargo_target_dir(&desktop));
+    }
+
+    #[test]
+    fn builds_deduped_sorted_lan_address_list() {
+        use std::net::Ipv4Addr;
+
+        let entries = vec![
+            ("Loopback".to_string(), Ipv4Addr::new(127, 0, 0, 1)),
+            ("APIPA".to_string(), Ipv4Addr::new(169, 254, 12, 34)),
+            ("ZeroTier".to_string(), Ipv4Addr::new(10, 147, 20, 8)),
+            ("WLAN".to_string(), Ipv4Addr::new(192, 168, 1, 100)),
+            ("WLAN-dup".to_string(), Ipv4Addr::new(192, 168, 1, 100)),
+            ("Tailscale".to_string(), Ipv4Addr::new(100, 88, 12, 5)),
+        ];
+        let list = build_lan_address_list(
+            entries,
+            "http",
+            58900,
+            Some("http://10.147.20.8:58900"),
+        );
+        assert_eq!(list.len(), 3);
+        // 官方主局域网地址应排在第一位
+        assert_eq!(list[0].ip, "10.147.20.8");
+        assert_eq!(list[0].interface_name, "ZeroTier");
+        // 其余按 192.168 > 100.64 排序，且已过滤 127.x / 169.254.x 与重复 IP
+        assert_eq!(list[1].ip, "192.168.1.100");
+        assert_eq!(list[2].ip, "100.88.12.5");
     }
 }

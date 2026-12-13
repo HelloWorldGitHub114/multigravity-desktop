@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Activity,
+  Copy as RestoreIcon,
   Loader2,
+  Minus,
   Monitor,
   Moon,
   Play,
@@ -12,6 +15,7 @@ import {
   Square,
   Sun,
   Terminal,
+  X,
 } from "lucide-react";
 import multigravityLogo from "./assets/multigravity.svg";
 import { desktopApi } from "./lib/api";
@@ -30,8 +34,6 @@ import { SettingsPage } from "./pages/SettingsPage";
 type TabId = "overview" | "pair" | "devices" | "logs" | "settings";
 type ThemeMode = "system" | "light" | "dark";
 type ActiveOp = "start" | "stop" | "restart" | "takeover" | "uninstall" | "update" | null;
-
-const TAB_ORDER: TabId[] = ["overview", "pair", "devices", "logs", "settings"];
 
 const TAB_TITLES: Record<TabId, string> = {
   overview: "运行总览",
@@ -56,17 +58,21 @@ export function formatGatewayStatusLabel(overview: GatewayOverview | null): stri
   return overview.ownership === "running_managed" ? "托管运行中" : "外部实例运行中";
 }
 
+function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
 export function App() {
   const [tab, setTab] = useState<TabId>("overview");
-  const [navDir, setNavDir] = useState<"down" | "up">("down");
   const [overview, setOverview] = useState<GatewayOverview | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [activeOp, setActiveOp] = useState<ActiveOp>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [appVersion, setAppVersion] = useState<string>("0.1.0");
   const [pendingRestart, setPendingRestart] = useState(false);
+  const [isMaximized, setIsMaximized] = useState(false);
 
-  // 共享更新检查缓存（10 分钟有效），供侧边栏小圆点与设置页状态机共用
+  // 共享更新检查缓存（10 分钟有效），供导航更新点与设置页状态机共用
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckView | null>(null);
   const [updateCheckedAt, setUpdateCheckedAt] = useState<number>(0);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -89,7 +95,35 @@ export function App() {
     void desktopApi.getAppVersion().then(setAppVersion);
   }, []);
 
-  // 三档主题：跟随系统 / 浅色 / 深色，跟随系统时响应系统外观切换
+  // 同步无框窗口最大化状态，切换最大化/还原图标
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    const win = getCurrentWindow();
+    const syncMax = () => {
+      void win
+        .isMaximized()
+        .then((v) => {
+          if (!disposed) setIsMaximized(v);
+        })
+        .catch(() => {});
+    };
+    syncMax();
+    let unlisten: (() => void) | null = null;
+    void win
+      .onResized(() => syncMax())
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  // 三档主题：跟随系统 / 浅色 / 深色
   useEffect(() => {
     localStorage.setItem("mgy-desktop-theme", themeMode);
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -117,6 +151,21 @@ export function App() {
       : themeMode === "light"
         ? "外观：浅色（点击切换深色）"
         : "外观：深色（点击切换跟随系统）";
+
+  const handleMinimize = () => {
+    if (!isTauriRuntime()) return;
+    void getCurrentWindow().minimize().catch(() => {});
+  };
+
+  const handleToggleMaximize = () => {
+    if (!isTauriRuntime()) return;
+    void getCurrentWindow().toggleMaximize().catch(() => {});
+  };
+
+  const handleCloseToTray = () => {
+    if (!isTauriRuntime()) return;
+    void getCurrentWindow().close().catch(() => {});
+  };
 
   const refreshOverview = useCallback(async (checkService = false, isPoll = false) => {
     if (isPoll && (overviewInFlightRef.current || actionBusyRef.current)) {
@@ -198,13 +247,13 @@ export function App() {
         } else {
           unlisten = fn;
         }
-      });
+      })
+      .catch(() => {});
 
     const interval = window.setInterval(() => {
       void refreshOverview(false, true);
     }, 4000);
 
-    // 窗口重新获得焦点时自动静默刷新一次完整服务状态，替代手动“刷新状态”按钮
     const onFocus = () => {
       void refreshOverview(true, true);
     };
@@ -257,7 +306,6 @@ export function App() {
     }
   };
 
-  // 在 actionBusyRef 锁内串行执行更新或「停止网关 → 更新 → 自动重启」，防轮询中途回写闪烁
   const runUpdateFlow = async (withStopRestart: boolean): Promise<UpdateApplyView> => {
     if (actionBusyRef.current) {
       throw new Error("当前有其他操作正在执行，请稍候。");
@@ -299,14 +347,9 @@ export function App() {
     }
   };
 
-  const switchTab = useCallback(
-    (next: TabId) => {
-      if (next === tab) return;
-      setNavDir(TAB_ORDER.indexOf(next) >= TAB_ORDER.indexOf(tab) ? "down" : "up");
-      setTab(next);
-    },
-    [tab],
-  );
+  const switchTab = useCallback((next: TabId) => {
+    setTab(next);
+  }, []);
 
   const handleGoToSettings = (autoCheck = false) => {
     switchTab("settings");
@@ -320,66 +363,83 @@ export function App() {
     setLogs([]);
   };
 
+  const handleStartGateway = () => void runAction("start", desktopApi.startGateway);
+  const canStartGateway = Boolean(
+    overview?.mgy_found && overview?.ownership !== "running_external",
+  );
+
   const statusLabel = formatGatewayStatusLabel(overview);
+  const isManagedOnline = Boolean(
+    overview?.gateway_online && overview.ownership === "running_managed",
+  );
+  const isExternalOnline = Boolean(
+    overview?.gateway_online && overview.ownership === "running_external",
+  );
   const hasUpdateDot = Boolean(updateCheck?.update_available);
-  const activeTabIndex = TAB_ORDER.indexOf(tab);
+
+  const statusDotClass = isManagedOnline
+    ? "dot dot-ok dot-live"
+    : isExternalOnline
+      ? "dot dot-warn"
+      : "dot dot-off";
+
+  const overviewMeta = overview
+    ? [
+        `${overview.listen_host}:${overview.listen_port}`,
+        overview.running_version ? `v${overview.running_version}` : overview.mgy_version ? `v${overview.mgy_version}` : "",
+        overview.gateway_name,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    : "";
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand" title={`网关状态：${statusLabel}`}>
-          <div className="brand-icon-wrap">
-            <img className="brand-mark" src={multigravityLogo} alt="Multigravity" />
-          </div>
-          <div className="brand-title">Multigravity</div>
+      <aside className="sidebar-rail" data-tauri-drag-region>
+        <div className="rail-brand" data-tauri-drag-region title="Multigravity Desktop">
+          <img className="rail-brand-mark" src={multigravityLogo} alt="Multigravity" />
         </div>
 
-        <nav className="nav-list" aria-label="主导航">
-          <div
-            className="nav-indicator"
-            style={{ transform: `translateY(${activeTabIndex * 40}px)` }}
-            aria-hidden="true"
-          />
+        <nav className="rail-nav" aria-label="主导航">
           <button
-            className={`nav-item ${tab === "overview" ? "active" : ""}`}
+            className={`rail-nav-btn ${tab === "overview" ? "active" : ""}`}
             onClick={() => switchTab("overview")}
           >
-            <Activity size={15} />
-            <span>运行总览</span>
+            <Activity size={16} />
+            <span>总览</span>
           </button>
           <button
-            className={`nav-item ${tab === "pair" ? "active" : ""}`}
+            className={`rail-nav-btn ${tab === "pair" ? "active" : ""}`}
             onClick={() => switchTab("pair")}
           >
-            <QrCode size={15} />
-            <span>扫码配对</span>
+            <QrCode size={16} />
+            <span>配对</span>
           </button>
           <button
-            className={`nav-item ${tab === "devices" ? "active" : ""}`}
+            className={`rail-nav-btn ${tab === "devices" ? "active" : ""}`}
             onClick={() => switchTab("devices")}
           >
-            <Smartphone size={15} />
-            <span>已配对设备</span>
+            <Smartphone size={16} />
+            <span>设备</span>
           </button>
           <button
-            className={`nav-item ${tab === "logs" ? "active" : ""}`}
+            className={`rail-nav-btn ${tab === "logs" ? "active" : ""}`}
             onClick={() => switchTab("logs")}
           >
-            <Terminal size={15} />
-            <span>实时日志</span>
+            <Terminal size={16} />
+            <span>日志</span>
           </button>
           <button
-            className={`nav-item ${tab === "settings" ? "active" : ""}`}
+            className={`rail-nav-btn ${tab === "settings" ? "active" : ""}`}
             onClick={() => switchTab("settings")}
           >
-            <Settings size={15} />
+            <Settings size={16} />
             <span>设置</span>
-            {hasUpdateDot && <span className="nav-dot" title="发现 mgy 新版本" />}
+            {hasUpdateDot && <span className="rail-update-dot" title="发现 mgy 新版本" />}
           </button>
         </nav>
 
-        <div className="sidebar-footer">
-          <span className="version-caption mono">v{appVersion}</span>
+        <div className="rail-footer">
           <button
             className="btn btn-ghost btn-icon"
             title={themeTitle}
@@ -394,58 +454,108 @@ export function App() {
               <Moon size={14} />
             )}
           </button>
+          <span className="rail-ver mono">{appVersion}</span>
         </div>
       </aside>
 
       <main className="main-pane">
-        <header className="topbar">
-          <h1 key={tab} className={`topbar-title title-enter-${navDir}`}>
-            {TAB_TITLES[tab]}
-          </h1>
+        <div
+          className="window-dragbar"
+          data-tauri-drag-region
+          onDoubleClick={handleToggleMaximize}
+        >
+          <div className="win-ctrls" aria-label="窗口控制">
+            <button
+              className="win-ctrl"
+              title="最小化"
+              aria-label="最小化"
+              onClick={handleMinimize}
+            >
+              <Minus size={13} />
+            </button>
+            <button
+              className="win-ctrl"
+              title={isMaximized ? "还原窗口" : "最大化"}
+              aria-label={isMaximized ? "还原窗口" : "最大化"}
+              onClick={handleToggleMaximize}
+            >
+              {isMaximized ? <RestoreIcon size={11} /> : <Square size={11} />}
+            </button>
+            <button
+              className="win-ctrl win-ctrl-close"
+              title="关闭窗口并驻留托盘"
+              aria-label="关闭窗口并驻留托盘"
+              onClick={handleCloseToTray}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
 
-          <div className="topbar-actions">
-            {overview?.ownership === "running_managed" ? (
-              <>
-                <button
-                  className="btn"
-                  disabled={busy}
-                  onClick={() => void runAction("restart", desktopApi.restartGateway)}
-                >
-                  {activeOp === "restart" ? (
-                    <Loader2 size={13} className="spin" />
-                  ) : (
-                    <RotateCw size={13} />
-                  )}
-                  {activeOp === "restart" ? "正在重启…" : "重启"}
-                </button>
-                <button
-                  className="btn btn-danger"
-                  disabled={busy}
-                  onClick={() => void runAction("stop", desktopApi.stopGateway)}
-                >
-                  {activeOp === "stop" ? (
-                    <Loader2 size={13} className="spin" />
-                  ) : (
-                    <Square size={12} />
-                  )}
-                  {activeOp === "stop" ? "正在停止…" : "停止"}
-                </button>
-              </>
-            ) : (
-              <button
-                className="btn btn-primary"
-                disabled={busy || !overview?.mgy_found || overview?.ownership === "running_external"}
-                onClick={() => void runAction("start", desktopApi.startGateway)}
-              >
-                {activeOp === "start" ? (
-                  <Loader2 size={13} className="spin" />
-                ) : (
-                  <Play size={12} className="btn-start-icon" />
+        <header className="page-header">
+          <div style={{ minWidth: 0 }}>
+            <h1 className="page-title">{TAB_TITLES[tab]}</h1>
+            {tab === "overview" && (
+              <div className="page-subtitle">
+                <span className={statusDotClass} />
+                <span>{statusLabel}</span>
+                {overviewMeta && (
+                  <>
+                    <span style={{ color: "var(--text-muted)" }}>·</span>
+                    <span className="mono" style={{ color: "var(--text-muted)" }}>
+                      {overviewMeta}
+                    </span>
+                  </>
                 )}
-                {activeOp === "start" ? "正在启动…" : "启动网关"}
-              </button>
+              </div>
             )}
           </div>
+
+          {tab === "overview" && (
+            <div className="page-header-actions">
+              {overview?.ownership === "running_managed" ? (
+                <>
+                  <button
+                    className="btn"
+                    disabled={busy}
+                    onClick={() => void runAction("restart", desktopApi.restartGateway)}
+                  >
+                    {activeOp === "restart" ? (
+                      <Loader2 size={13} className="spin" />
+                    ) : (
+                      <RotateCw size={13} />
+                    )}
+                    {activeOp === "restart" ? "正在重启…" : "重启"}
+                  </button>
+                  <button
+                    className="btn btn-danger"
+                    disabled={busy}
+                    onClick={() => void runAction("stop", desktopApi.stopGateway)}
+                  >
+                    {activeOp === "stop" ? (
+                      <Loader2 size={13} className="spin" />
+                    ) : (
+                      <Square size={11} />
+                    )}
+                    {activeOp === "stop" ? "正在停止…" : "停止"}
+                  </button>
+                </>
+              ) : (
+                <button
+                  className="btn btn-primary"
+                  disabled={busy || !canStartGateway}
+                  onClick={handleStartGateway}
+                >
+                  {activeOp === "start" ? (
+                    <Loader2 size={13} className="spin" />
+                  ) : (
+                    <Play size={11} className="btn-start-icon" />
+                  )}
+                  {activeOp === "start" ? "正在启动…" : "启动网关"}
+                </button>
+              )}
+            </div>
+          )}
         </header>
 
         <div className="content-scroll">
@@ -468,7 +578,7 @@ export function App() {
 
           <div
             key={tab}
-            className={`page-stage page-enter-${navDir}${tab === "logs" ? " page-stage-fill" : ""}`}
+            className={`page-stage${tab === "logs" ? " page-stage-fill" : ""}`}
           >
             {tab === "overview" && (
               <OverviewPage
@@ -483,6 +593,10 @@ export function App() {
             {tab === "pair" && (
               <PairPage
                 overview={overview}
+                busy={busy}
+                canStartGateway={canStartGateway}
+                startingGateway={activeOp === "start"}
+                onStartGateway={handleStartGateway}
                 onPaired={() => void refreshOverview(false, false)}
               />
             )}
@@ -498,6 +612,10 @@ export function App() {
               <LogsPage
                 logs={logs}
                 gatewayOnline={Boolean(overview?.gateway_online)}
+                busy={busy}
+                canStartGateway={canStartGateway}
+                startingGateway={activeOp === "start"}
+                onStartGateway={handleStartGateway}
                 onClear={() => void handleClearLogs()}
               />
             )}

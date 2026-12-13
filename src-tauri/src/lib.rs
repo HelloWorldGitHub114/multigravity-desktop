@@ -314,8 +314,10 @@ fn ensure_main_window(app: &AppHandle) {
 
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Multigravity Desktop")
-        .inner_size(980.0, 680.0)
-        .min_inner_size(820.0, 540.0)
+        .inner_size(940.0, 620.0)
+        .min_inner_size(780.0, 520.0)
+        .decorations(false)
+        .shadow(true)
         .resizable(true)
         .center();
 

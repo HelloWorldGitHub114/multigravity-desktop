@@ -3,6 +3,12 @@ export interface EndpointInfo {
   url: string;
 }
 
+export interface LanAddressInfo {
+  interface_name: string;
+  ip: string;
+  url: string;
+}
+
 export interface GatewayOverview {
   mgy_path: string;
   mgy_found: boolean;
@@ -25,6 +31,7 @@ export interface GatewayOverview {
   upstream_port: number;
   upstream_reason: string;
   endpoints: EndpointInfo[];
+  lan_addresses: LanAddressInfo[];
   paired_device_count: number | null;
   trust_lan: boolean;
   data_dir: string;
