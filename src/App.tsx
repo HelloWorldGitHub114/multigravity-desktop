@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import multigravityLogo from "./assets/multigravity.svg";
 import { desktopApi } from "./lib/api";
+import { SettingsSaveQueue } from "./lib/settingsQueue";
 import type {
   GatewayOverview,
   LogEntry,
@@ -104,8 +105,30 @@ export function App() {
   const overviewRef = useRef<GatewayOverview | null>(null);
   const actionBusyRef = useRef(false);
   const clearedBeforeSeqRef = useRef(0);
-  const beforeCloseFlushRef = useRef<(() => Promise<void>) | null>(null);
-  const closingRef = useRef(false);
+  const closingPromiseRef = useRef<Promise<void> | null>(null);
+  const lastSavedPortRef = useRef<number | null>(null);
+  const prefsSyncedCallbackRef = useRef<((saved: import("./lib/types").AppPreferences, isLatest: boolean) => void) | null>(null);
+  const envSyncedCallbackRef = useRef<((saved: import("./lib/types").EnvSettings) => void) | null>(null);
+  const refreshOverviewRef = useRef<((checkService?: boolean, isPoll?: boolean) => Promise<GatewayOverview | null>) | null>(null);
+
+  const settingsQueueRef = useRef<SettingsSaveQueue | null>(null);
+  if (settingsQueueRef.current === null) {
+    settingsQueueRef.current = new SettingsSaveQueue({
+      onEnvSaved: (saved) => {
+        lastSavedPortRef.current = saved.port;
+        envSyncedCallbackRef.current?.(saved);
+        if (overviewRef.current?.ownership === "running_external") {
+          setExternalPendingRestart(true);
+        }
+        void refreshOverviewRef.current?.(false, false);
+      },
+      onPrefsSaved: (saved, isLatest) => {
+        prefsSyncedCallbackRef.current?.(saved, isLatest);
+        void refreshOverviewRef.current?.(false, false);
+      },
+    });
+  }
+  const settingsQueue = settingsQueueRef.current;
   const startupUpdateKeyRef = useRef<string>("");
   const updateCheckSeqRef = useRef(0);
   const checkingUpdateRef = useRef(false);
@@ -124,10 +147,6 @@ export function App() {
     ? `${overview.mgy_path}|${overview.mgy_version}`
     : "";
   currentUpdateKeyRef.current = currentUpdateKey;
-
-  const registerBeforeCloseFlush = useCallback((fn: (() => Promise<void>) | null) => {
-    beforeCloseFlushRef.current = fn;
-  }, []);
 
   useEffect(() => {
     void desktopApi.getAppVersion().then(setAppVersion);
@@ -156,20 +175,25 @@ export function App() {
       })
       .catch(() => {});
 
-    // 拦截窗口关闭请求，先把设置页防抖中的偏好与 .env 变更落盘，再显式销毁窗口释放内存
+    // 拦截窗口关闭请求：排空期间始终 preventDefault 并共享同一完成 Promise，确保只销毁一次且不丢待落盘设置
     let unlistenClose: (() => void) | null = null;
     void win
       .onCloseRequested(async (event) => {
-        if (closingRef.current) return;
-        const flusher = beforeCloseFlushRef.current;
-        if (!flusher) return;
+        if (closingPromiseRef.current !== null) {
+          event.preventDefault();
+          return;
+        }
+        if (!settingsQueue.hasPendingWork()) {
+          return;
+        }
         event.preventDefault();
-        closingRef.current = true;
+        const drainPromise = Promise.race([
+          settingsQueue.drainAll().catch(() => {}),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+        ]);
+        closingPromiseRef.current = drainPromise;
         try {
-          await Promise.race([
-            flusher().catch(() => {}),
-            new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
-          ]);
+          await drainPromise;
         } finally {
           await win.destroy().catch(() => {});
         }
@@ -185,7 +209,7 @@ export function App() {
       if (unlistenResize) unlistenResize();
       if (unlistenClose) unlistenClose();
     };
-  }, []);
+  }, [settingsQueue]);
 
   // 三档主题：跟随系统 / 浅色 / 深色
   useEffect(() => {
@@ -261,6 +285,7 @@ export function App() {
     },
     [],
   );
+  refreshOverviewRef.current = refreshOverview;
 
   const clearUpdateCache = useCallback(() => {
     updateCheckSeqRef.current += 1;
@@ -440,7 +465,7 @@ export function App() {
     }
   };
 
-  const runUpdateFlow = async (withStopRestart: boolean): Promise<UpdateApplyView> => {
+  const runUpdateFlow = async (): Promise<UpdateApplyView> => {
     if (actionBusyRef.current) {
       throw new Error("当前有其他操作正在执行，请稍候。");
     }
@@ -452,10 +477,14 @@ export function App() {
     updateCheckSeqRef.current += 1;
     const myUpdateSeq = updateCheckSeqRef.current;
     const targetPath = overviewRef.current?.mgy_path ?? "";
+    const targetVersion =
+      updateCheckRef.current?.current_version || overviewRef.current?.mgy_version || "";
     try {
-      const res = withStopRestart
-        ? await desktopApi.stopAndApplyMgyUpdate()
-        : await desktopApi.applyMgyUpdate();
+      // 传入期望的可执行文件路径与版本，由后端在 lifecycle 锁内校验目标身份并自动判定是否需要停机重启
+      const res = await desktopApi.applyMgyUpdate(
+        targetPath || undefined,
+        targetVersion || undefined,
+      );
       const refreshed = await refreshOverview(false, false);
       const stillSameTarget =
         updateCheckSeqRef.current === myUpdateSeq &&
@@ -788,6 +817,7 @@ export function App() {
               <SettingsPage
                 overview={overview}
                 busy={busy}
+                settingsQueue={settingsQueue}
                 updateCheck={updateCheck}
                 updateCheckedAt={updateCheckedAt}
                 checkingUpdate={checkingUpdate}
@@ -795,15 +825,14 @@ export function App() {
                 autoCheckNonce={settingsCheckNonce}
                 pendingRestart={effectivePendingRestart}
                 onCheckUpdate={(force) => void checkForMgyUpdate(force)}
-                onApplyUpdate={(withStopRestart) => runUpdateFlow(withStopRestart)}
-                onEnvDirty={() => {
-                  if (overviewRef.current?.ownership === "running_external") {
-                    setExternalPendingRestart(true);
-                  }
-                }}
+                onApplyUpdate={() => runUpdateFlow()}
                 onClearUpdateCache={clearUpdateCache}
-                onRegisterBeforeCloseFlush={registerBeforeCloseFlush}
-                onSaved={() => void refreshOverview(false, false)}
+                onRegisterEnvSync={(cb) => {
+                  envSyncedCallbackRef.current = cb;
+                }}
+                onRegisterPrefsSync={(cb) => {
+                  prefsSyncedCallbackRef.current = cb;
+                }}
                 onRestart={() => void runAction("restart", desktopApi.restartGateway)}
               />
             )}

@@ -100,10 +100,14 @@ async fn wait_pairing_session(
     session_id: String,
     timeout_sec: u32,
 ) -> Result<PairWaitResult, String> {
+    // 派发前同步预留代际票据，保证主线程窗口销毁信号绝不会被排队中的阻塞任务覆盖
+    let ticket = state.manager.reserve_pair_wait_ticket()?;
     let mgr = Arc::clone(&state.manager);
-    tauri::async_runtime::spawn_blocking(move || mgr.wait_pairing_session(&session_id, timeout_sec))
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.wait_pairing_session_with_ticket(&session_id, timeout_sec, ticket)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -155,7 +159,7 @@ fn export_logs(state: State<'_, AppState>) -> String {
 
 #[tauri::command]
 fn get_env_settings(state: State<'_, AppState>) -> Result<EnvSettings, String> {
-    let dir = state.manager.active_data_dir();
+    let dir = state.manager.active_data_dir_strict()?;
     load_env_settings_strict(&dir)
 }
 
@@ -163,11 +167,24 @@ fn get_env_settings(state: State<'_, AppState>) -> Result<EnvSettings, String> {
 fn save_env_settings_cmd(
     state: State<'_, AppState>,
     patch: EnvSettingsPatch,
+    draft_seq: Option<u64>,
 ) -> Result<EnvSettings, String> {
-    let dir = state.manager.active_data_dir();
+    let dir = state.manager.active_data_dir_strict()?;
     let saved = save_env_settings(&dir, &patch)?;
     state.manager.mark_env_config_saved();
+    if let Some(seq) = draft_seq {
+        state.manager.clear_staged_env_up_to(seq);
+    }
     Ok(saved)
+}
+
+#[tauri::command]
+fn stage_pending_env(
+    state: State<'_, AppState>,
+    seq: u64,
+    patch: Option<EnvSettingsPatch>,
+) {
+    state.manager.stage_pending_env(seq, patch);
 }
 
 #[tauri::command]
@@ -179,8 +196,22 @@ fn get_app_preferences(state: State<'_, AppState>) -> AppPreferences {
 fn save_app_preferences_cmd(
     state: State<'_, AppState>,
     prefs: AppPreferences,
+    draft_seq: Option<u64>,
 ) -> Result<AppPreferences, String> {
-    state.manager.update_preferences(prefs)
+    let saved = state.manager.update_preferences(prefs)?;
+    if let Some(seq) = draft_seq {
+        state.manager.clear_staged_prefs_up_to(seq);
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+fn stage_pending_prefs(
+    state: State<'_, AppState>,
+    seq: u64,
+    prefs: Option<AppPreferences>,
+) {
+    state.manager.stage_pending_prefs(seq, prefs);
 }
 
 #[tauri::command]
@@ -211,22 +242,30 @@ async fn check_mgy_update(state: State<'_, AppState>) -> Result<UpdateCheckView,
 async fn apply_mgy_update(
     app: AppHandle,
     state: State<'_, AppState>,
+    expected_path: Option<String>,
+    expected_version: Option<String>,
 ) -> Result<UpdateApplyView, String> {
     let mgr = Arc::clone(&state.manager);
-    tauri::async_runtime::spawn_blocking(move || mgr.apply_mgy_update(&app))
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.apply_mgy_update_verified(&app, expected_path.as_deref(), expected_version.as_deref())
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
 async fn stop_and_apply_mgy_update(
     app: AppHandle,
     state: State<'_, AppState>,
+    expected_path: Option<String>,
+    expected_version: Option<String>,
 ) -> Result<UpdateApplyView, String> {
     let mgr = Arc::clone(&state.manager);
-    tauri::async_runtime::spawn_blocking(move || mgr.stop_and_apply_mgy_update(&app))
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.apply_mgy_update_verified(&app, expected_path.as_deref(), expected_version.as_deref())
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 /// 仅允许定位三个已知受控路径（mgy 可执行文件 / 数据目录 / .env 文件），避免暴露任意文件系统路径
@@ -399,6 +438,8 @@ impl ShutdownCoordinator {
         guard.started = true;
         drop(guard);
 
+        // 先同步落盘所有防抖中的设置草稿（覆盖托盘退出与 macOS Cmd+Q / Dock Quit），再停机受管网关
+        mgr.flush_staged_settings();
         mgr.stop_managed_for_shutdown(app, max_wait);
 
         let mut done_guard = self.state.lock().unwrap();
@@ -436,8 +477,9 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_opener::init())
         .on_window_event(move |window, event| {
-            // 原生窗口销毁会绕过 React unmount，须在 Rust 侧立即取消在途扫码配对等待子进程
+            // 原生窗口销毁会绕过 React unmount：先同步推进代际作废排队中的配对等待，再异步回收已有子进程
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                win_event_mgr.bump_pair_wait_gen();
                 let mgr = Arc::clone(&win_event_mgr);
                 std::thread::spawn(move || mgr.cancel_pair_wait());
             }
@@ -576,8 +618,10 @@ pub fn run() {
             export_logs,
             get_env_settings,
             save_env_settings_cmd,
+            stage_pending_env,
             get_app_preferences,
             save_app_preferences_cmd,
+            stage_pending_prefs,
             get_autostart_enabled,
             set_autostart_enabled,
             check_mgy_update,

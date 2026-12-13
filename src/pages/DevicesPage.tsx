@@ -19,6 +19,7 @@ export function DevicesPage({
   const [devices, setDevices] = useState<PairedDeviceView[]>([]);
   const [listSource, setListSource] = useState<"online" | "offline" | null>(null);
   const [listWarnings, setListWarnings] = useState<string[]>([]);
+  const [listStale, setListStale] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
@@ -49,6 +50,7 @@ export function DevicesPage({
       setDevices([]);
       setListSource(null);
       setListWarnings([]);
+      setListStale(false);
       return;
     }
     setLoading(true);
@@ -59,11 +61,12 @@ export function DevicesPage({
       setDevices(res.devices);
       setListSource(res.source);
       setListWarnings(res.warnings ?? []);
+      setListStale(false);
     } catch (e) {
       if (loadSeqRef.current !== mySeq) return;
+      // 刷新失败时保留原有只读来源与告警标记，并锁定吊销操作直到下一次成功拉取
       setError(String(e));
-      setListSource(null);
-      setListWarnings([]);
+      setListStale(true);
     } finally {
       if (loadSeqRef.current === mySeq) {
         setLoading(false);
@@ -85,7 +88,7 @@ export function DevicesPage({
     Boolean(overview?.control_endpoint_unavailable);
   const isReadOnlyOffline = listSource === "offline" && controlEndpointUnavailable;
   const actionLocked = loading || clearingAll || revokingId !== null;
-  const revokeLocked = actionLocked || isReadOnlyOffline;
+  const revokeLocked = actionLocked || isReadOnlyOffline || listStale || listSource === null;
 
   const handleRevoke = async (id: string) => {
     setRevokingId(id);

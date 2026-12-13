@@ -116,6 +116,8 @@ export interface LogEntry {
 export interface EnvSettings {
   env_path: string;
   port: number;
+  default_port: number;
+  port_is_explicit: boolean;
   host: string;
   enable_ipv6: boolean;
   trust_lan: boolean;

@@ -70,7 +70,25 @@ jobs:
             MAKE_LATEST="false"
           else
             IS_PRERELEASE="false"
-            MAKE_LATEST="true"
+            MAKE_LATEST="$(TAG_ENV="$TAG" python3 - <<'PY'
+import os, re, subprocess
+target = os.environ["TAG_ENV"]
+m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", target)
+if not m:
+    print("false")
+    raise SystemExit(0)
+target_ver = tuple(int(x) for x in m.groups())
+raw_tags = subprocess.check_output(["git", "tag", "-l", "v*"], text=True).splitlines()
+highest = target_ver
+for t in raw_tags:
+    tm = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", t.strip())
+    if tm:
+        v = tuple(int(x) for x in tm.groups())
+        if v > highest:
+            highest = v
+print("true" if target_ver >= highest else "false")
+PY
+            )"
           fi
 
           {

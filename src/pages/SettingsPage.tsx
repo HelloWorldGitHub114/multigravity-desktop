@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, Loader2, RefreshCw } from "lucide-react";
 import { desktopApi } from "../lib/api";
+import type { SettingsQueueSnapshot, SettingsSaveQueue } from "../lib/settingsQueue";
 import type {
   AppPreferences,
   EnvSettings,
@@ -13,6 +14,7 @@ import type {
 interface Props {
   overview: GatewayOverview | null;
   busy: boolean;
+  settingsQueue: SettingsSaveQueue;
   updateCheck: UpdateCheckView | null;
   updateCheckedAt: number;
   checkingUpdate: boolean;
@@ -20,15 +22,12 @@ interface Props {
   autoCheckNonce: number;
   pendingRestart: boolean;
   onCheckUpdate: (force: boolean) => void;
-  onApplyUpdate: (withStopRestart: boolean) => Promise<UpdateApplyView>;
-  onEnvDirty: () => void;
+  onApplyUpdate: () => Promise<UpdateApplyView>;
   onClearUpdateCache: () => void;
-  onRegisterBeforeCloseFlush: (fn: (() => Promise<void>) | null) => void;
-  onSaved: () => void;
+  onRegisterEnvSync: (cb: ((saved: EnvSettings) => void) | null) => void;
+  onRegisterPrefsSync: (cb: ((saved: AppPreferences, isLatest: boolean) => void) | null) => void;
   onRestart: () => void;
 }
-
-type SaveState = "idle" | "saving" | "saved";
 
 const LOG_LEVELS = ["debug", "info", "warn", "error"] as const;
 
@@ -48,6 +47,7 @@ function formatInstallSourceLabel(src: string): string {
 export function SettingsPage({
   overview,
   busy,
+  settingsQueue,
   updateCheck,
   updateCheckedAt,
   checkingUpdate,
@@ -56,10 +56,9 @@ export function SettingsPage({
   pendingRestart,
   onCheckUpdate,
   onApplyUpdate,
-  onEnvDirty,
   onClearUpdateCache,
-  onRegisterBeforeCloseFlush,
-  onSaved,
+  onRegisterEnvSync,
+  onRegisterPrefsSync,
   onRestart,
 }: Props) {
   const [env, setEnv] = useState<EnvSettings | null>(null);
@@ -68,34 +67,58 @@ export function SettingsPage({
   const [prefs, setPrefs] = useState<AppPreferences | null>(null);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
   const [autostart, setAutostart] = useState(false);
-  const [envSaveState, setEnvSaveState] = useState<SaveState>("idle");
-  const [prefsSaveState, setPrefsSaveState] = useState<SaveState>("idle");
+  const [queueState, setQueueState] = useState<SettingsQueueSnapshot>(() =>
+    settingsQueue.getSnapshot(),
+  );
   const [error, setError] = useState<string | null>(null);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
-  const [applyResult, setApplyResult] = useState<UpdateApplyView | null>(null);
+  const [applyOutcome, setApplyOutcome] = useState<{
+    targetPath: string;
+    view: UpdateApplyView;
+  } | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
-  const envSavingRef = useRef(false);
-  const envFlushPromiseRef = useRef<Promise<void>>(Promise.resolve());
-  const pendingEnvPatchRef = useRef<EnvSettingsPatch | null>(null);
-  const debouncedEnvPatchRef = useRef<EnvSettingsPatch>({});
-  const debouncedPortRef = useRef<number | null>(null);
-  const envTimerRef = useRef<number | null>(null);
-  const portTimerRef = useRef<number | null>(null);
-
-  const prefsSavingRef = useRef(false);
-  const prefsFlushPromiseRef = useRef<Promise<void>>(Promise.resolve());
-  const pendingPrefsRef = useRef<AppPreferences | null>(null);
-  const prefsDraftSeqRef = useRef(0);
-  const prefsTimerRef = useRef<number | null>(null);
   const envLatestRef = useRef<EnvSettings | null>(null);
   const lastSavedPortRef = useRef<number>(58900);
   const prefsLatestRef = useRef<AppPreferences | null>(null);
   const prevCustomPathRef = useRef<string | null>(null);
+  const prevResolvedPathRef = useRef<string | null>(null);
   const overviewPathRef = useRef<string>("");
   const onCheckUpdateRef = useRef(onCheckUpdate);
   onCheckUpdateRef.current = onCheckUpdate;
   overviewPathRef.current = overview?.mgy_path ?? "";
+
+  useEffect(() => {
+    setQueueState(settingsQueue.getSnapshot());
+    return settingsQueue.subscribe(() => {
+      setQueueState(settingsQueue.getSnapshot());
+    });
+  }, [settingsQueue]);
+
+  useEffect(() => {
+    onRegisterEnvSync((saved) => {
+      lastSavedPortRef.current = saved.port;
+      if (envLatestRef.current) {
+        const merged = {
+          ...envLatestRef.current,
+          port_is_explicit: saved.port_is_explicit,
+          default_port: saved.default_port,
+        };
+        envLatestRef.current = merged;
+        setEnv(merged);
+      }
+    });
+    onRegisterPrefsSync((saved, isLatest) => {
+      if (isLatest) {
+        setPrefs(saved);
+        prefsLatestRef.current = saved;
+      }
+    });
+    return () => {
+      onRegisterEnvSync(null);
+      onRegisterPrefsSync(null);
+    };
+  }, [onRegisterEnvSync, onRegisterPrefsSync]);
 
   const reloadEnv = useCallback(async () => {
     setEnvLoadError(null);
@@ -143,32 +166,10 @@ export function SettingsPage({
 
     return () => {
       active = false;
-      const patchToFlush: EnvSettingsPatch = { ...debouncedEnvPatchRef.current };
-      debouncedEnvPatchRef.current = {};
-      if (debouncedPortRef.current !== null) {
-        patchToFlush.port = debouncedPortRef.current;
-        debouncedPortRef.current = null;
-      }
-      if (envTimerRef.current !== null) {
-        window.clearTimeout(envTimerRef.current);
-        envTimerRef.current = null;
-      }
-      if (portTimerRef.current !== null) {
-        window.clearTimeout(portTimerRef.current);
-        portTimerRef.current = null;
-      }
-      if (Object.keys(patchToFlush).length > 0) {
-        void desktopApi.saveEnvSettings(patchToFlush).catch(() => {});
-      }
-      if (prefsTimerRef.current !== null) {
-        window.clearTimeout(prefsTimerRef.current);
-        prefsTimerRef.current = null;
-        if (prefsLatestRef.current) {
-          void desktopApi.saveAppPreferences(prefsLatestRef.current).catch(() => {});
-        }
-      }
+      // 切页时把防抖草稿立即交由应用级串行队列落盘，不绕过队列也不解除窗口关闭落盘保护
+      settingsQueue.flushDebouncedToQueue();
     };
-  }, []);
+  }, [settingsQueue]);
 
   const supportsUpdateV1 = Boolean(
     overview?.mgy_found && overview?.capabilities.includes("update.v1"),
@@ -184,50 +185,20 @@ export function SettingsPage({
     if (!prefsLoaded) return;
     const customPath = prefs?.mgy_path ?? "";
     if (prevCustomPathRef.current !== null && prevCustomPathRef.current !== customPath) {
-      setApplyResult(null);
+      setApplyOutcome(null);
       onClearUpdateCache();
     }
     prevCustomPathRef.current = customPath;
   }, [prefsLoaded, prefs?.mgy_path, onClearUpdateCache]);
 
-  const flushEnvPatch = useCallback(
-    async (patch: EnvSettingsPatch) => {
-      if (Object.keys(patch).length === 0) return envFlushPromiseRef.current;
-      pendingEnvPatchRef.current = {
-        ...(pendingEnvPatchRef.current ?? {}),
-        ...patch,
-      };
-      if (envSavingRef.current) return envFlushPromiseRef.current;
-
-      envSavingRef.current = true;
-      setEnvSaveState("saving");
-      setError(null);
-
-      const work = (async () => {
-        try {
-          while (pendingEnvPatchRef.current) {
-            const current = pendingEnvPatchRef.current;
-            pendingEnvPatchRef.current = null;
-            const saved = await desktopApi.saveEnvSettings(current);
-            if (current.port !== undefined) {
-              lastSavedPortRef.current = saved.port;
-            }
-          }
-          setEnvSaveState("saved");
-          onEnvDirty();
-          onSaved();
-        } catch (e) {
-          setError(String(e));
-          setEnvSaveState("idle");
-        } finally {
-          envSavingRef.current = false;
-        }
-      })();
-      envFlushPromiseRef.current = work;
-      return work;
-    },
-    [onSaved, onEnvDirty],
-  );
+  // 自动探测或路径变动导致实际解析的 mgy 身份变化时，立即失效旧更新结果
+  useEffect(() => {
+    const resolvedPath = overview?.mgy_path ?? "";
+    if (prevResolvedPathRef.current !== null && prevResolvedPathRef.current !== resolvedPath) {
+      setApplyOutcome(null);
+    }
+    prevResolvedPathRef.current = resolvedPath;
+  }, [overview?.mgy_path]);
 
   const commitEnvPatch = useCallback(
     (patch: EnvSettingsPatch, debounceMs = 0) => {
@@ -235,124 +206,19 @@ export function SettingsPage({
       const next: EnvSettings = { ...envLatestRef.current, ...patch };
       setEnv(next);
       envLatestRef.current = next;
-      if (debounceMs > 0) {
-        debouncedEnvPatchRef.current = { ...debouncedEnvPatchRef.current, ...patch };
-        if (envTimerRef.current !== null) {
-          window.clearTimeout(envTimerRef.current);
-        }
-        envTimerRef.current = window.setTimeout(() => {
-          envTimerRef.current = null;
-          const queued = debouncedEnvPatchRef.current;
-          debouncedEnvPatchRef.current = {};
-          void flushEnvPatch(queued);
-        }, debounceMs);
-      } else {
-        const merged = { ...debouncedEnvPatchRef.current, ...patch };
-        debouncedEnvPatchRef.current = {};
-        if (envTimerRef.current !== null) {
-          window.clearTimeout(envTimerRef.current);
-          envTimerRef.current = null;
-        }
-        void flushEnvPatch(merged);
-      }
+      settingsQueue.scheduleEnvPatch(patch, debounceMs);
     },
-    [flushEnvPatch],
-  );
-
-  const flushPrefsSave = useCallback(
-    async (target: AppPreferences) => {
-      pendingPrefsRef.current = target;
-      if (prefsSavingRef.current) return prefsFlushPromiseRef.current;
-
-      prefsSavingRef.current = true;
-      setPrefsSaveState("saving");
-      setError(null);
-
-      const work = (async () => {
-        try {
-          while (pendingPrefsRef.current) {
-            const current = pendingPrefsRef.current;
-            pendingPrefsRef.current = null;
-            const reqSeq = prefsDraftSeqRef.current;
-            const saved = await desktopApi.saveAppPreferences(current);
-            // 仅当期间无更新输入草稿时才回写服务端结果，防止晚到响应覆盖新输入
-            if (prefsDraftSeqRef.current === reqSeq && pendingPrefsRef.current === null) {
-              setPrefs(saved);
-              prefsLatestRef.current = saved;
-            }
-          }
-          setPrefsSaveState("saved");
-          onSaved();
-        } catch (e) {
-          setError(String(e));
-          setPrefsSaveState("idle");
-        } finally {
-          prefsSavingRef.current = false;
-        }
-      })();
-      prefsFlushPromiseRef.current = work;
-      return work;
-    },
-    [onSaved],
+    [settingsQueue],
   );
 
   const commitPrefs = useCallback(
     (next: AppPreferences, debounceMs = 0) => {
-      prefsDraftSeqRef.current += 1;
       setPrefs(next);
       prefsLatestRef.current = next;
-      if (prefsTimerRef.current !== null) {
-        window.clearTimeout(prefsTimerRef.current);
-        prefsTimerRef.current = null;
-      }
-      if (debounceMs > 0) {
-        prefsTimerRef.current = window.setTimeout(() => {
-          prefsTimerRef.current = null;
-          if (prefsLatestRef.current) {
-            void flushPrefsSave(prefsLatestRef.current);
-          }
-        }, debounceMs);
-      } else {
-        void flushPrefsSave(next);
-      }
+      settingsQueue.schedulePrefs(next, debounceMs);
     },
-    [flushPrefsSave],
+    [settingsQueue],
   );
-
-  useEffect(() => {
-    const drainAll = async () => {
-      const pendingPatch: EnvSettingsPatch = { ...debouncedEnvPatchRef.current };
-      debouncedEnvPatchRef.current = {};
-      if (envTimerRef.current !== null) {
-        window.clearTimeout(envTimerRef.current);
-        envTimerRef.current = null;
-      }
-      if (portTimerRef.current !== null) {
-        window.clearTimeout(portTimerRef.current);
-        portTimerRef.current = null;
-      }
-      if (debouncedPortRef.current !== null) {
-        pendingPatch.port = debouncedPortRef.current;
-        debouncedPortRef.current = null;
-      }
-      const envPromise =
-        Object.keys(pendingPatch).length > 0
-          ? flushEnvPatch(pendingPatch)
-          : envFlushPromiseRef.current;
-
-      let prefsPromise = prefsFlushPromiseRef.current;
-      if (prefsTimerRef.current !== null) {
-        window.clearTimeout(prefsTimerRef.current);
-        prefsTimerRef.current = null;
-        if (prefsLatestRef.current) {
-          prefsPromise = flushPrefsSave(prefsLatestRef.current);
-        }
-      }
-      await Promise.allSettled([envPromise, prefsPromise]);
-    };
-    onRegisterBeforeCloseFlush(drainAll);
-    return () => onRegisterBeforeCloseFlush(null);
-  }, [onRegisterBeforeCloseFlush, flushEnvPatch, flushPrefsSave]);
 
   const handleToggleAutostart = async (next: boolean) => {
     setError(null);
@@ -367,28 +233,16 @@ export function SettingsPage({
   const handlePortChange = (raw: string) => {
     setPortInput(raw);
     if (!env) return;
-    if (portTimerRef.current !== null) {
-      window.clearTimeout(portTimerRef.current);
-      portTimerRef.current = null;
-    }
     const trimmed = raw.trim();
     const parsed = Number(trimmed);
     if (trimmed !== "" && Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
-      debouncedPortRef.current = parsed;
       const next = { ...(envLatestRef.current ?? env), port: parsed };
       setEnv(next);
       envLatestRef.current = next;
-      portTimerRef.current = window.setTimeout(() => {
-        portTimerRef.current = null;
-        const p = debouncedPortRef.current;
-        debouncedPortRef.current = null;
-        if (p !== null) {
-          void flushEnvPatch({ port: p });
-        }
-      }, 450);
+      settingsQueue.schedulePort(parsed, 450);
     } else {
-      // 非法端口草稿不进入待保存状态，保持最后一次成功保存的端口值
-      debouncedPortRef.current = null;
+      // 非法端口草稿不进入待保存状态，立即取消端口待保存任务并保留最后一次成功保存值
+      settingsQueue.cancelDebouncedPort();
       const reverted = { ...(envLatestRef.current ?? env), port: lastSavedPortRef.current };
       setEnv(reverted);
       envLatestRef.current = reverted;
@@ -397,12 +251,7 @@ export function SettingsPage({
 
   const handlePortBlur = () => {
     if (!env) return;
-    const hadPortTimer = portTimerRef.current !== null;
-    if (portTimerRef.current !== null) {
-      window.clearTimeout(portTimerRef.current);
-      portTimerRef.current = null;
-    }
-    debouncedPortRef.current = null;
+    const hadPortTimer = settingsQueue.hasDebouncedPort();
     const trimmed = portInput.trim();
     const parsed = Number(trimmed);
     if (trimmed !== "" && Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
@@ -410,9 +259,10 @@ export function SettingsPage({
         const next = { ...(envLatestRef.current ?? env), port: parsed };
         setEnv(next);
         envLatestRef.current = next;
-        void flushEnvPatch({ port: parsed });
+        settingsQueue.schedulePort(parsed, 0);
       }
     } else {
+      settingsQueue.cancelDebouncedPort();
       const safePort = lastSavedPortRef.current;
       const reverted = { ...(envLatestRef.current ?? env), port: safePort };
       setEnv(reverted);
@@ -421,14 +271,14 @@ export function SettingsPage({
     }
   };
 
-  const handleRunUpdate = async (withStopRestart: boolean) => {
+  const handleRunUpdate = async () => {
     const startPath = overviewPathRef.current;
     setApplyingUpdate(true);
     setError(null);
     try {
-      const res = await onApplyUpdate(withStopRestart);
+      const res = await onApplyUpdate();
       if (overviewPathRef.current === startPath) {
-        setApplyResult(res);
+        setApplyOutcome({ targetPath: startPath, view: res });
       }
     } catch (e) {
       if (overviewPathRef.current === startPath) {
@@ -458,6 +308,11 @@ export function SettingsPage({
       </div>
     );
   }
+
+  const currentResolvedPath = overview?.mgy_path ?? "";
+  const applyResult =
+    applyOutcome && applyOutcome.targetPath === currentResolvedPath ? applyOutcome.view : null;
+  const prefsBusy = queueState.prefsSaveState === "saving";
 
   const renderUpdateRow = () => {
     const releaseUrl =
@@ -522,18 +377,18 @@ export function SettingsPage({
       return (
         <div className="form-row" style={{ background: "var(--warn-soft)", flexWrap: "wrap" }}>
           <div className="form-row-copy">
-            <div className="form-label">网关正在运行，需要先停止才能替换程序</div>
+            <div className="form-label">程序正在被占用，需要先停止占用进程才能替换</div>
             <div className="form-desc">
               {overview.ownership === "running_managed"
-                ? "点击右侧按钮将自动停止网关、完成更新并重新启动。"
+                ? "点击右侧按钮将由后端自动停止受管网关、完成更新并重新启动。"
                 : "当前为外部实例占用，请先停止外部 mgy 进程后再重试。"}
             </div>
           </div>
           {overview.ownership === "running_managed" && (
             <button
               className="btn btn-sm btn-primary"
-              disabled={busy || prefsSaveState === "saving"}
-              onClick={() => void handleRunUpdate(true)}
+              disabled={busy || prefsBusy}
+              onClick={() => void handleRunUpdate()}
             >
               停止网关并更新
             </button>
@@ -559,8 +414,8 @@ export function SettingsPage({
           <span style={{ fontSize: 12.5, flex: 1 }}>{applyResult.message}</span>
           <button
             className="btn btn-sm"
-            disabled={busy || prefsSaveState === "saving"}
-            onClick={() => void handleRunUpdate(overview.ownership === "running_managed")}
+            disabled={busy || prefsBusy}
+            onClick={() => void handleRunUpdate()}
           >
             重试
           </button>
@@ -648,8 +503,8 @@ export function SettingsPage({
             </button>
             <button
               className="btn btn-sm btn-primary"
-              disabled={busy || prefsSaveState === "saving"}
-              onClick={() => void handleRunUpdate(overview.ownership === "running_managed")}
+              disabled={busy || prefsBusy}
+              onClick={() => void handleRunUpdate()}
             >
               <Download size={13} />
               更新到 v{updateCheck.latest_version}
@@ -702,55 +557,74 @@ export function SettingsPage({
     );
   };
 
+  const combinedError = error || queueState.prefsError || queueState.envError;
+
   return (
     <div>
-      {error && (
+      {combinedError && (
         <div className="banner banner-danger">
           <div className="banner-body">
             <div>
               <div className="banner-title">操作失败</div>
-              <div className="banner-desc">{error}</div>
+              <div className="banner-desc">{combinedError}</div>
             </div>
           </div>
-        </div>
-      )}
-
-      {pendingRestart &&
-        (overview?.gateway_online || overview?.control_endpoint_unavailable) && (
-        <div className="banner banner-warn">
-          <div className="banner-body">
-            <div>
-              <div className="banner-title">有尚未生效的修改</div>
-              <div className="banner-desc">
-                {overview.ownership === "running_managed"
-                  ? "重启本地网关后，新版本或新配置会立即生效。"
-                  : "当前网关由外部进程运行，请接管或手动重启外部 mgy 后生效。"}
-              </div>
-            </div>
-          </div>
-          {overview.ownership === "running_managed" && (
+          {(queueState.hasFailedEnv || queueState.hasFailedPrefs) && (
             <button
-              className="btn btn-sm btn-primary"
-              disabled={busy}
-              onClick={onRestart}
+              className="btn btn-sm"
+              onClick={() => {
+                if (queueState.hasFailedPrefs) {
+                  void settingsQueue.retryPrefsSave().catch(() => {});
+                }
+                if (queueState.hasFailedEnv) {
+                  void settingsQueue.retryEnvSave().catch(() => {});
+                }
+              }}
             >
-              <RefreshCw size={13} />
-              重启网关
+              重试保存
             </button>
           )}
         </div>
       )}
 
+      {pendingRestart &&
+        (overview?.gateway_online || overview?.control_endpoint_unavailable) && (
+          <div className="banner banner-warn">
+            <div className="banner-body">
+              <div>
+                <div className="banner-title">有尚未生效的修改</div>
+                <div className="banner-desc">
+                  {overview.ownership === "running_managed"
+                    ? "重启本地网关后，新版本或新配置会立即生效。"
+                    : "当前网关由外部进程运行，请接管或手动重启外部 mgy 后生效。"}
+                </div>
+              </div>
+            </div>
+            {overview.ownership === "running_managed" && (
+              <button
+                className="btn btn-sm btn-primary"
+                disabled={busy}
+                onClick={onRestart}
+              >
+                <RefreshCw size={13} />
+                重启网关
+              </button>
+            )}
+          </div>
+        )}
+
       <div className="section">
         <div className="section-header">
           <h2 className="section-title">桌面端与 mgy 程序</h2>
-          {prefsSaveState !== "idle" && (
+          {queueState.prefsSaveState !== "idle" && (
             <span
               className="section-hint"
               style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
             >
-              {prefsSaveState === "saving" ? (
+              {queueState.prefsSaveState === "saving" ? (
                 "正在保存…"
+              ) : queueState.prefsSaveState === "error" ? (
+                "保存失败（待重试）"
               ) : (
                 <>
                   <Check size={13} style={{ color: "var(--ok)" }} />
@@ -813,7 +687,7 @@ export function SettingsPage({
                     commitPrefs({ ...prefs, mgy_path: e.target.value || null }, 500)
                   }
                   onBlur={() => {
-                    if (prefsTimerRef.current !== null && prefsLatestRef.current) {
+                    if (settingsQueue.hasDebouncedPrefs() && prefsLatestRef.current) {
                       commitPrefs(prefsLatestRef.current, 0);
                     }
                   }}
@@ -829,13 +703,15 @@ export function SettingsPage({
       <div className="section">
         <div className="section-header">
           <h2 className="section-title">网关常用配置（.env）</h2>
-          {envSaveState !== "idle" && (
+          {queueState.envSaveState !== "idle" && (
             <span
               className="section-hint"
               style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
             >
-              {envSaveState === "saving" ? (
+              {queueState.envSaveState === "saving" ? (
                 "正在保存…"
+              ) : queueState.envSaveState === "error" ? (
+                "保存失败（待重试）"
               ) : (
                 <>
                   <Check size={13} style={{ color: "var(--ok)" }} />
@@ -863,7 +739,11 @@ export function SettingsPage({
               <div className="form-row">
                 <div className="form-row-copy" title="环境变量：MULTIGRAVITY_PORT">
                   <div className="form-label">监听端口</div>
-                  <div className="form-desc">默认 58900</div>
+                  <div className="form-desc">
+                    {env.port_is_explicit
+                      ? `已显式配置（默认 ${env.default_port}）`
+                      : `当前使用默认端口 ${env.default_port}（未显式覆盖）`}
+                  </div>
                 </div>
                 <input
                   type="number"
@@ -877,127 +757,127 @@ export function SettingsPage({
                 />
               </div>
 
-          <div className="form-row">
-            <div className="form-row-copy" title="环境变量：MULTIGRAVITY_HOST">
-              <div className="form-label">监听地址</div>
-              <div className="form-desc">留空监听全网卡，127.0.0.1 仅允许本机访问</div>
-            </div>
-            <input
-              className="input mono"
-              style={{ width: 200 }}
-              placeholder="留空为全网卡"
-              value={env.host}
-              onChange={(e) => commitEnvPatch({ host: e.target.value }, 450)}
-              onBlur={() => {
-                if (envTimerRef.current !== null) {
-                  commitEnvPatch({ host: envLatestRef.current?.host ?? env.host }, 0);
-                }
-              }}
-            />
-          </div>
+              <div className="form-row">
+                <div className="form-row-copy" title="环境变量：MULTIGRAVITY_HOST">
+                  <div className="form-label">监听地址</div>
+                  <div className="form-desc">留空监听全网卡，127.0.0.1 仅允许本机访问</div>
+                </div>
+                <input
+                  className="input mono"
+                  style={{ width: 200 }}
+                  placeholder="留空为全网卡"
+                  value={env.host}
+                  onChange={(e) => commitEnvPatch({ host: e.target.value }, 450)}
+                  onBlur={() => {
+                    if (settingsQueue.hasDebouncedEnv()) {
+                      commitEnvPatch({ host: envLatestRef.current?.host ?? env.host }, 0);
+                    }
+                  }}
+                />
+              </div>
 
-          <div className="form-row">
-            <div className="form-row-copy" title="环境变量：MULTIGRAVITY_ENABLE_IPV6">
-              <div className="form-label">启用 IPv4 / IPv6 双栈监听</div>
-              <div className="form-desc">同时接受 IPv4 与 IPv6 局域网连接</div>
-            </div>
-            <label className="toggle">
-              <input
-                type="checkbox"
-                checked={env.enable_ipv6}
-                onChange={(e) => commitEnvPatch({ enable_ipv6: e.target.checked })}
-              />
-              <span className="toggle-track" />
-            </label>
-          </div>
-
-          <div className="form-row">
-            <div className="form-row-copy" title="环境变量：MULTIGRAVITY_TRUST_LAN">
-              <div className="form-label">信任局域网免配对访问</div>
-              <div className="form-desc">建议保持关闭以确保连接安全</div>
-            </div>
-            <label className="toggle">
-              <input
-                type="checkbox"
-                checked={env.trust_lan}
-                onChange={(e) => commitEnvPatch({ trust_lan: e.target.checked })}
-              />
-              <span className="toggle-track" />
-            </label>
-          </div>
-
-          <div className="form-row">
-            <div className="form-row-copy" title="环境变量：MULTIGRAVITY_LOG_LEVEL">
-              <div className="form-label">日志级别</div>
-              <div className="form-desc">控制网关输出日志的详细程度</div>
-            </div>
-            <div className="seg-ctrl" role="group" aria-label="日志级别">
-              {LOG_LEVELS.map((lv) => (
-                <button
-                  key={lv}
-                  type="button"
-                  className={`seg-opt ${env.log_level === lv ? "active" : ""}`}
-                  onClick={() => commitEnvPatch({ log_level: lv })}
-                >
-                  {lv}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="form-row">
-            <div className="form-row-copy" title="环境变量：QUOTA_ALERT_ENABLED">
-              <div className="form-label">后台配额告警轮询</div>
-              <div className="form-desc">配额将耗尽时向已配对设备推送提醒</div>
-            </div>
-            <label className="toggle">
-              <input
-                type="checkbox"
-                checked={env.quota_alert_enabled}
-                onChange={(e) =>
-                  commitEnvPatch({ quota_alert_enabled: e.target.checked })
-                }
-              />
-              <span className="toggle-track" />
-            </label>
-          </div>
-
-          <div className="form-row">
-            <div className="form-row-copy" title="环境变量：APNS_ENABLED / LIVE_ACTIVITY_PUSH_ENABLED">
-              <div className="form-label">iOS 推送与灵动岛</div>
-              <div className="form-desc">开启远程通知及锁屏实时进度更新</div>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 18 }}>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <span className="toggle">
+              <div className="form-row">
+                <div className="form-row-copy" title="环境变量：MULTIGRAVITY_ENABLE_IPV6">
+                  <div className="form-label">启用 IPv4 / IPv6 双栈监听</div>
+                  <div className="form-desc">同时接受 IPv4 与 IPv6 局域网连接</div>
+                </div>
+                <label className="toggle">
                   <input
                     type="checkbox"
-                    checked={env.apns_enabled}
+                    checked={env.enable_ipv6}
+                    onChange={(e) => commitEnvPatch({ enable_ipv6: e.target.checked })}
+                  />
+                  <span className="toggle-track" />
+                </label>
+              </div>
+
+              <div className="form-row">
+                <div className="form-row-copy" title="环境变量：MULTIGRAVITY_TRUST_LAN">
+                  <div className="form-label">信任局域网免配对访问</div>
+                  <div className="form-desc">建议保持关闭以确保连接安全</div>
+                </div>
+                <label className="toggle">
+                  <input
+                    type="checkbox"
+                    checked={env.trust_lan}
+                    onChange={(e) => commitEnvPatch({ trust_lan: e.target.checked })}
+                  />
+                  <span className="toggle-track" />
+                </label>
+              </div>
+
+              <div className="form-row">
+                <div className="form-row-copy" title="环境变量：MULTIGRAVITY_LOG_LEVEL">
+                  <div className="form-label">日志级别</div>
+                  <div className="form-desc">控制网关输出日志的详细程度</div>
+                </div>
+                <div className="seg-ctrl" role="group" aria-label="日志级别">
+                  {LOG_LEVELS.map((lv) => (
+                    <button
+                      key={lv}
+                      type="button"
+                      className={`seg-opt ${env.log_level === lv ? "active" : ""}`}
+                      onClick={() => commitEnvPatch({ log_level: lv })}
+                    >
+                      {lv}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="form-row">
+                <div className="form-row-copy" title="环境变量：QUOTA_ALERT_ENABLED">
+                  <div className="form-label">后台配额告警轮询</div>
+                  <div className="form-desc">配额将耗尽时向已配对设备推送提醒</div>
+                </div>
+                <label className="toggle">
+                  <input
+                    type="checkbox"
+                    checked={env.quota_alert_enabled}
                     onChange={(e) =>
-                      commitEnvPatch({ apns_enabled: e.target.checked })
+                      commitEnvPatch({ quota_alert_enabled: e.target.checked })
                     }
                   />
                   <span className="toggle-track" />
-                </span>
-                <span style={{ fontSize: 12.5 }}>APNs</span>
-              </label>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                <span className="toggle">
-                  <input
-                    type="checkbox"
-                    checked={env.live_activity_push_enabled}
-                    onChange={(e) =>
-                      commitEnvPatch({
-                        live_activity_push_enabled: e.target.checked,
-                      })
-                    }
-                  />
-                  <span className="toggle-track" />
-                </span>
-                <span style={{ fontSize: 12.5 }}>灵动岛</span>
-              </label>
-            </div>
-          </div>
+                </label>
+              </div>
+
+              <div className="form-row">
+                <div className="form-row-copy" title="环境变量：APNS_ENABLED / LIVE_ACTIVITY_PUSH_ENABLED">
+                  <div className="form-label">iOS 推送与灵动岛</div>
+                  <div className="form-desc">开启远程通知及锁屏实时进度更新</div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 18 }}>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <span className="toggle">
+                      <input
+                        type="checkbox"
+                        checked={env.apns_enabled}
+                        onChange={(e) =>
+                          commitEnvPatch({ apns_enabled: e.target.checked })
+                        }
+                      />
+                      <span className="toggle-track" />
+                    </span>
+                    <span style={{ fontSize: 12.5 }}>APNs</span>
+                  </label>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <span className="toggle">
+                      <input
+                        type="checkbox"
+                        checked={env.live_activity_push_enabled}
+                        onChange={(e) =>
+                          commitEnvPatch({
+                            live_activity_push_enabled: e.target.checked,
+                          })
+                        }
+                      />
+                      <span className="toggle-track" />
+                    </span>
+                    <span style={{ fontSize: 12.5 }}>灵动岛</span>
+                  </label>
+                </div>
+              </div>
             </>
           )}
         </div>
