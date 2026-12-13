@@ -62,6 +62,13 @@ function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+function isMacOs(): boolean {
+  return (
+    typeof navigator !== "undefined" &&
+    /Mac/i.test(navigator.platform || navigator.userAgent)
+  );
+}
+
 export function App() {
   const [tab, setTab] = useState<TabId>("overview");
   const [overview, setOverview] = useState<GatewayOverview | null>(null);
@@ -393,8 +400,10 @@ export function App() {
         .join(" · ")
     : "";
 
+  const isMac = isMacOs();
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell${isMac ? " is-macos" : ""}`}>
       <aside className="sidebar-rail" data-tauri-drag-region>
         <div className="rail-brand" data-tauri-drag-region title="Multigravity Desktop">
           <img className="rail-brand-mark" src={multigravityLogo} alt="Multigravity" />
@@ -464,32 +473,34 @@ export function App() {
           data-tauri-drag-region
           onDoubleClick={handleToggleMaximize}
         >
-          <div className="win-ctrls" aria-label="窗口控制">
-            <button
-              className="win-ctrl"
-              title="最小化"
-              aria-label="最小化"
-              onClick={handleMinimize}
-            >
-              <Minus size={13} />
-            </button>
-            <button
-              className="win-ctrl"
-              title={isMaximized ? "还原窗口" : "最大化"}
-              aria-label={isMaximized ? "还原窗口" : "最大化"}
-              onClick={handleToggleMaximize}
-            >
-              {isMaximized ? <RestoreIcon size={11} /> : <Square size={11} />}
-            </button>
-            <button
-              className="win-ctrl win-ctrl-close"
-              title="关闭窗口并驻留托盘"
-              aria-label="关闭窗口并驻留托盘"
-              onClick={handleCloseToTray}
-            >
-              <X size={13} />
-            </button>
-          </div>
+          {!isMac && (
+            <div className="win-ctrls" aria-label="窗口控制">
+              <button
+                className="win-ctrl"
+                title="最小化"
+                aria-label="最小化"
+                onClick={handleMinimize}
+              >
+                <Minus size={13} />
+              </button>
+              <button
+                className="win-ctrl"
+                title={isMaximized ? "还原窗口" : "最大化"}
+                aria-label={isMaximized ? "还原窗口" : "最大化"}
+                onClick={handleToggleMaximize}
+              >
+                {isMaximized ? <RestoreIcon size={11} /> : <Square size={11} />}
+              </button>
+              <button
+                className="win-ctrl win-ctrl-close"
+                title="关闭窗口并驻留托盘"
+                aria-label="关闭窗口并驻留托盘"
+                onClick={handleCloseToTray}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
         </div>
 
         <header className="page-header">

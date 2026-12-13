@@ -305,6 +305,26 @@ fn attach_kill_on_close_job(child: &Child) -> Option<WinJobGuard> {
     }
 }
 
+/// Linux 内核级父进程死亡信号保护：桌面端被 SIGKILL 强杀时，内核立即向子进程投递 SIGTERM 避免遗留孤儿 mgy
+#[cfg(target_os = "linux")]
+fn attach_linux_parent_death_signal(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    let parent_pid = unsafe { libc::getpid() };
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // 覆盖 fork 到 prctl 之间父进程恰巧退出的竞态窗口
+            if libc::getppid() != parent_pid {
+                libc::raise(libc::SIGTERM);
+            }
+            Ok(())
+        });
+    }
+}
+
 pub struct GatewayManager {
     prefs: Mutex<AppPreferences>,
     /// 串行化启停、重启、接管、服务卸载与应用更新，避免并发竞态拉起双实例或覆盖句柄
@@ -833,6 +853,10 @@ impl GatewayManager {
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
+        #[cfg(target_os = "linux")]
+        {
+            attach_linux_parent_death_signal(&mut cmd);
+        }
 
         let mut child = cmd
             .spawn()
@@ -1189,6 +1213,10 @@ impl GatewayManager {
         #[cfg(windows)]
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            attach_linux_parent_death_signal(&mut cmd);
         }
 
         let mut child = cmd
@@ -2520,9 +2548,85 @@ fn save_app_preferences(prefs: &AppPreferences) -> Result<(), String> {
     fs::write(&path, body).map_err(|e| format!("保存应用设置失败: {e}"))
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_LAUNCH_AGENT_LABEL: &str = "io.github.helloworldgithub114.multigravity-desktop";
+
+#[cfg(any(target_os = "macos", test))]
+fn escape_xml_text(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// 生成 macOS LaunchAgent plist 内容（支持 --minimized 静默驻留托盘）
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_launch_agent_plist(exe_path: &Path) -> String {
+    let exe_escaped = escape_xml_text(&exe_path.to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{MACOS_LAUNCH_AGENT_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe_escaped}</string>
+        <string>--minimized</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// 生成 Linux XDG Autostart .desktop 文件内容
+#[cfg(any(target_os = "linux", test))]
+fn build_linux_desktop_entry(exe_path: &Path) -> String {
+    let raw = exe_path.to_string_lossy();
+    let escaped = raw
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('`', "\\`");
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Multigravity Desktop\nComment=Companion desktop client for Multigravity gateway\nExec=\"{escaped}\" --minimized\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn macos_launch_agent_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join(format!("{MACOS_LAUNCH_AGENT_LABEL}.plist")),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_autostart_desktop_path() -> Option<PathBuf> {
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(
+        config_dir
+            .join("autostart")
+            .join("multigravity-desktop.desktop"),
+    )
+}
+
 /// Windows 原生 HKCU Run 键管理开机自启（比对当前 exe 路径，移动便携目录后不误报已开启）
 #[cfg(windows)]
-pub fn get_windows_autostart() -> bool {
+pub fn get_autostart_enabled() -> bool {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
     };
@@ -2574,13 +2678,42 @@ pub fn get_windows_autostart() -> bool {
     }
 }
 
-#[cfg(not(windows))]
-pub fn get_windows_autostart() -> bool {
+#[cfg(target_os = "macos")]
+pub fn get_autostart_enabled() -> bool {
+    let (Some(plist_path), Ok(exe)) = (macos_launch_agent_path(), std::env::current_exe()) else {
+        return false;
+    };
+    let Ok(raw) = fs::read_to_string(plist_path) else {
+        return false;
+    };
+    let expected = escape_xml_text(&exe.to_string_lossy());
+    raw.contains(&format!("<string>{expected}</string>"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn get_autostart_enabled() -> bool {
+    let (Some(desktop_path), Ok(exe)) = (linux_autostart_desktop_path(), std::env::current_exe())
+    else {
+        return false;
+    };
+    let Ok(raw) = fs::read_to_string(desktop_path) else {
+        return false;
+    };
+    let expected = build_linux_desktop_entry(&exe);
+    let expected_exec = expected
+        .lines()
+        .find(|l| l.starts_with("Exec="))
+        .unwrap_or_default();
+    raw.lines().any(|l| l.trim() == expected_exec)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub fn get_autostart_enabled() -> bool {
     false
 }
 
 #[cfg(windows)]
-pub fn set_windows_autostart(enabled: bool) -> Result<bool, String> {
+pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_WRITE,
         REG_SZ,
@@ -2618,8 +2751,48 @@ pub fn set_windows_autostart(enabled: bool) -> Result<bool, String> {
     }
 }
 
-#[cfg(not(windows))]
-pub fn set_windows_autostart(_enabled: bool) -> Result<bool, String> {
+#[cfg(target_os = "macos")]
+pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+    let plist_path =
+        macos_launch_agent_path().ok_or_else(|| "无法定位用户 LaunchAgents 目录".to_string())?;
+    if !enabled {
+        match fs::remove_file(&plist_path) {
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("移除开机自启项失败: {e}")),
+        }
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    if let Some(parent) = plist_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 LaunchAgents 目录失败: {e}"))?;
+    }
+    let content = build_macos_launch_agent_plist(&exe);
+    fs::write(&plist_path, content).map_err(|e| format!("写入开机自启 plist 失败: {e}"))?;
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+    let desktop_path = linux_autostart_desktop_path()
+        .ok_or_else(|| "无法定位 XDG autostart 配置目录".to_string())?;
+    if !enabled {
+        match fs::remove_file(&desktop_path) {
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("移除开机自启项失败: {e}")),
+        }
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    if let Some(parent) = desktop_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 autostart 目录失败: {e}"))?;
+    }
+    let content = build_linux_desktop_entry(&exe);
+    fs::write(&desktop_path, content).map_err(|e| format!("写入开机自启 .desktop 失败: {e}"))?;
+    Ok(true)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub fn set_autostart_enabled(_enabled: bool) -> Result<bool, String> {
     Err("当前平台暂未接入系统登录项管理".to_string())
 }
 
@@ -2821,5 +2994,20 @@ mod tests {
         // 其余按 192.168 > 100.64 排序，且已过滤 127.x / 169.254.x 与重复 IP
         assert_eq!(list[1].ip, "192.168.1.100");
         assert_eq!(list[2].ip, "100.88.12.5");
+    }
+
+    #[test]
+    fn generates_valid_macos_and_linux_autostart_manifests() {
+        let mac_path = Path::new("/Applications/Multigravity & Desktop.app/Contents/MacOS/app");
+        let plist = build_macos_launch_agent_plist(mac_path);
+        assert!(plist.contains(MACOS_LAUNCH_AGENT_LABEL));
+        assert!(plist.contains("Multigravity &amp; Desktop.app"));
+        assert!(plist.contains("<string>--minimized</string>"));
+        assert!(plist.contains("<key>RunAtLoad</key>"));
+
+        let linux_path = Path::new("/opt/Multigravity Desktop/multigravity-desktop");
+        let desktop = build_linux_desktop_entry(linux_path);
+        assert!(desktop.contains("Exec=\"/opt/Multigravity Desktop/multigravity-desktop\" --minimized"));
+        assert!(desktop.contains("X-GNOME-Autostart-enabled=true"));
     }
 }

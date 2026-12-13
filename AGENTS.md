@@ -29,7 +29,7 @@ src-tauri/
   tauri.conf.json          # app.windows = []（托盘常驻按需建窗）与多尺寸图标列表
   src/
     main.rs                # 桌面端入口（Windows 下隐藏控制台窗口）
-    lib.rs                 # Tauri 命令注册、托盘菜单、按需建窗/销毁、Windows 单实例唤醒与原生 DPI 图标
+    lib.rs                 # Tauri 命令注册、托盘菜单、按需建窗/销毁、三端单实例唤醒与原生 DPI 图标
     mgy.rs                 # 官方 mgy 探测、受管子进程生命周期、CLI v1 --json 编排与日志管道
     env_config.rs          # .env 白名单解析与原子写回（保留原注释与未知自定义键）
 ```
@@ -37,7 +37,8 @@ src-tauri/
 ## 3. 核心架构与实现约束
 
 1. **单一受管实例与进程安全**
-   - 桌面端以无控制台黑框方式拉起官方 `mgy run -qr=false`（并设置 `MGY_DISABLE_REMOTE_UPDATE=1` 避免手机端远程自重启），实时日志直接读取子进程 stdout/stderr 管道（带缓冲上限与敏感信息脱敏）。
+   - 桌面端以无控制台黑框方式拉起官方 `mgy run -qr=false`（并设置 `MGY_DISABLE_REMOTE_UPDATE=1` 避免手机端远程自重启），Windows 绑定 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`、Linux 绑定 `PR_SET_PDEATHSIG(SIGTERM)` 防止桌面端强杀后遗留孤儿网关；实时日志直接读取子进程 stdout/stderr 管道（带缓冲上限与敏感信息脱敏）。
+   - 三端统一通过 `tauri-plugin-single-instance` 防止双开并唤醒主窗口；开机自启分别落地于 Windows HKCU Run、macOS `LaunchAgents/*.plist` 与 Linux XDG `~/.config/autostart/*.desktop`。
    - 遇到端口上已存在的外部 `mgy` 进程或系统后台服务时，通过 `mgy stop --json` 优雅接管或在界面内卸载系统服务，避免多实例冲突。
    - 阻塞型 CLI / 网络 / 进程控制命令一律通过 `tauri::async_runtime::spawn_blocking` 执行，防止阻塞 UI 事件循环。
 
@@ -53,7 +54,7 @@ src-tauri/
    - 窗口任务栏与系统托盘图标按系统 DPI 加载对应像素帧（`src-tauri/icons/icon.ico` 内含多档原生帧），修改图标时同步更新全部尺寸帧，避免低分辨率位图拉伸发糊。
 
 5. **界面风格与窗口形态基线**
-   - 采用无框融合窗口（`decorations(false)` + DWM 阴影）与左侧 74px 极简带字图标窄轨，右上角窗控融入内容区顶部拖拽条，仅「运行总览」顶部展示完整网关状态与启停主控；
+   - Windows / Linux 采用无框融合窗口（`decorations(false)` + DWM 阴影）与右上角自绘窗控；macOS 采用原生 `TitleBarStyle::Overlay`（隐藏标题、保留左上角原生红绿灯并在 74px 窄轨顶部留出安全区）；仅「运行总览」顶部展示完整网关状态与启停主控；
    - 浅色模式采用无色偏中性亮白层次（`#fafafb` / `#f3f3f6` / `#ffffff`），深色模式采用纯炭黑层次（`#0e0e11` / `#141418` / `#17171c`）；
    - 按钮统一 8px 圆角现代推钮，主操作使用克制靛蓝（`#5b5bd6`），状态色保持精准克制（离线/停止正红 `#e5484d`，在线翠绿）；
    - 同类操作只保留单一直观入口，日志级别筛选与设置项统一使用自绘分段控件替代原生下拉框；局域网多网卡地址默认单行展示主地址、按需原地展开。

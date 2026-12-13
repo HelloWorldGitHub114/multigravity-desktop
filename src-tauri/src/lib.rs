@@ -3,9 +3,8 @@ mod mgy;
 
 use env_config::{load_env_settings, save_env_settings, EnvSettings, EnvSettingsPatch};
 use mgy::{
-    get_windows_autostart, set_windows_autostart, AppPreferences, DevicesListView, GatewayManager,
-    GatewayOverview, LogEntry, PairWaitResult, PairingSessionInfo, ServiceUninstallView,
-    UpdateApplyView, UpdateCheckView,
+    AppPreferences, DevicesListView, GatewayManager, GatewayOverview, LogEntry, PairWaitResult,
+    PairingSessionInfo, ServiceUninstallView, UpdateApplyView, UpdateCheckView,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -184,12 +183,12 @@ fn save_app_preferences_cmd(
 
 #[tauri::command]
 fn get_autostart_enabled() -> bool {
-    get_windows_autostart()
+    mgy::get_autostart_enabled()
 }
 
 #[tauri::command]
 fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
-    set_windows_autostart(enabled)
+    mgy::set_autostart_enabled(enabled)
 }
 
 #[tauri::command]
@@ -312,6 +311,17 @@ fn ensure_main_window(app: &AppHandle) {
         return;
     }
 
+    #[cfg(target_os = "macos")]
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Multigravity Desktop")
+        .inner_size(940.0, 620.0)
+        .min_inner_size(780.0, 520.0)
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .resizable(true)
+        .center();
+
+    #[cfg(not(target_os = "macos"))]
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Multigravity Desktop")
         .inner_size(940.0, 620.0)
@@ -339,104 +349,8 @@ fn ensure_main_window(app: &AppHandle) {
     }
 }
 
-#[cfg(windows)]
-mod single_instance {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use tauri::AppHandle;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
-    };
-    use windows_sys::Win32::System::Threading::{
-        CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject,
-        EVENT_MODIFY_STATE, INFINITE,
-    };
-
-    const MUTEX_NAME: &str = "Local\\MultigravityDesktop_SingleInstance_v1";
-    const EVENT_NAME: &str = "Local\\MultigravityDesktop_ShowMain_v1";
-
-    fn to_wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-    }
-
-    pub struct InstanceGuard {
-        mutex: HANDLE,
-        event: HANDLE,
-    }
-
-    unsafe impl Send for InstanceGuard {}
-    unsafe impl Sync for InstanceGuard {}
-
-    impl Drop for InstanceGuard {
-        fn drop(&mut self) {
-            unsafe {
-                if !self.event.is_null() && self.event != INVALID_HANDLE_VALUE {
-                    CloseHandle(self.event);
-                }
-                if !self.mutex.is_null() && self.mutex != INVALID_HANDLE_VALUE {
-                    CloseHandle(self.mutex);
-                }
-            }
-        }
-    }
-
-    /// 尝试获取单实例锁。若已有实例在运行，触发唤醒事件并返回 None，由调用方直接退出。
-    pub fn acquire_or_signal_existing() -> Option<InstanceGuard> {
-        unsafe {
-            let mutex_w = to_wide(MUTEX_NAME);
-            let mutex = CreateMutexW(std::ptr::null(), 0, mutex_w.as_ptr());
-            if mutex.is_null() {
-                return None;
-            }
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                CloseHandle(mutex);
-                let event_w = to_wide(EVENT_NAME);
-                let existing_ev = OpenEventW(EVENT_MODIFY_STATE, 0, event_w.as_ptr());
-                if !existing_ev.is_null() {
-                    SetEvent(existing_ev);
-                    CloseHandle(existing_ev);
-                }
-                return None;
-            }
-
-            let event_w = to_wide(EVENT_NAME);
-            let event = CreateEventW(std::ptr::null(), 0, 0, event_w.as_ptr());
-            Some(InstanceGuard { mutex, event })
-        }
-    }
-
-    /// 启动零占用后台监听线程，收到第二次启动信号时立即重新拉起主窗口。
-    pub fn start_wakeup_listener(guard: &InstanceGuard, app: AppHandle) {
-        let raw_event = guard.event as usize;
-        if raw_event == 0 {
-            return;
-        }
-        std::thread::spawn(move || {
-            let ev = raw_event as HANDLE;
-            loop {
-                let wait = unsafe { WaitForSingleObject(ev, INFINITE) };
-                if wait != 0 {
-                    break;
-                }
-                let h = app.clone();
-                let _ = app.run_on_main_thread(move || {
-                    super::ensure_main_window(&h);
-                });
-            }
-        });
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(windows)]
-    let _instance_guard = match single_instance::acquire_or_signal_existing() {
-        Some(guard) => Arc::new(guard),
-        None => return,
-    };
-    #[cfg(windows)]
-    let setup_guard = Arc::clone(&_instance_guard);
-
     let manager = Arc::new(GatewayManager::new());
     let tray_mgr = Arc::clone(&manager);
     let startup_mgr = Arc::clone(&manager);
@@ -446,6 +360,13 @@ pub fn run() {
     let minimized_launch = std::env::args().any(|a| a == "--minimized");
 
     let app = tauri::Builder::default()
+        // 三端统一单实例插件（须最先注册）：二次启动时在主线程唤醒已有主窗口
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            let h = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                ensure_main_window(&h);
+            });
+        }))
         .plugin(tauri_plugin_opener::init())
         .manage(AppState { manager })
         .setup(move |app| {
@@ -540,11 +461,7 @@ pub fn run() {
             }
             tray_builder.build(app)?;
 
-            // 监听单实例唤醒信号（用户再次双击 exe 时直接弹出主窗口，避免多开冲突）
-            #[cfg(windows)]
-            single_instance::start_wakeup_listener(&setup_guard, app.handle().clone());
-
-            // 非静默启动时按需创建主窗口；开机 --minimized 启动则全程不拉起 WebView2
+            // 非静默启动时按需创建主窗口；开机 --minimized 启动则全程不拉起 WebView
             if !minimized_launch {
                 ensure_main_window(app.handle());
             }

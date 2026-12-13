@@ -29,6 +29,15 @@
 2. 前往本仓库 [Releases](https://github.com/HelloWorldGitHub114/multigravity-desktop/releases) 下载对应平台的压缩包或安装包并运行。
 3. 程序会自动探测同目录、`PATH` 及常见安装路径下的 `mgy`；若放在自定义目录，在「设置 → `mgy` 程序路径」填入即可。
 
+### 平台支持说明
+
+- **Windows (x64)**：完整支持，提供便携 `.zip` 与 NSIS 安装包（支持无黑框托管、Job Object 防孤儿进程、单实例唤醒、多 DPI 图标与注册表开机自启）。
+- **macOS (Apple Silicon)**：提供 `.dmg` 安装包（支持原生红绿灯融合标题栏、单实例唤醒与 `LaunchAgents` 开机自启）。因开源项目未使用付费 Apple Developer 证书公证，首次拖入「应用程序」后若系统提示无法验证开发者，在终端执行一次以下命令即可放行：
+  ```bash
+  xattr -cr /Applications/"Multigravity Desktop.app"
+  ```
+- **Linux**：支持从源码构建（已接入 XDG 开机自启、单实例唤醒与 `PR_SET_PDEATHSIG` 进程清理）。
+
 ## 本地开发与构建
 
 前置环境：Node.js 20+、`pnpm`、Rust 1.85+ 以及平台对应的 Tauri v2 构建依赖。

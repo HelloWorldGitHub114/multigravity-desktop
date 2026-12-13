@@ -254,6 +254,11 @@ input:focus-visible {
   user-select: none;
 }
 
+/* macOS 使用原生左上角红绿灯融合标题栏，为 74px 窄轨顶部留出安全区 */
+.app-shell.is-macos .sidebar-rail {
+  padding-top: 38px;
+}
+
 .rail-brand {
   width: 42px;
   height: 40px;
