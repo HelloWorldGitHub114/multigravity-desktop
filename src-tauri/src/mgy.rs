@@ -1,4 +1,7 @@
-use crate::env_config::{load_env_settings, resolve_data_dir, resolve_env_path};
+use crate::env_config::{
+    load_effective_launch_config, resolve_data_dir, resolve_env_path,
+    resolve_explicit_env_override,
+};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -96,8 +99,10 @@ pub struct GatewayOverview {
     pub lan_addresses: Vec<LanAddressInfo>,
     pub paired_device_count: Option<usize>,
     pub trust_lan: bool,
+    pub saved_trust_lan: bool,
     pub lan_trust_source: String,
     pub trust_lan_pending_restart: bool,
+    pub config_pending_restart: bool,
     pub data_dir: String,
     pub env_path: String,
     pub service_installed: bool,
@@ -240,8 +245,14 @@ struct ManagedProcess {
     data_dir: PathBuf,
     bound_host: String,
     launched_trust_lan: bool,
+    launched_config_rev: u64,
     #[cfg(windows)]
     _job: WinJobGuard,
+}
+
+struct LogStore {
+    next_seq: u64,
+    ring: VecDeque<LogEntry>,
 }
 
 struct ActivePairWait {
@@ -316,7 +327,7 @@ fn attach_kill_on_close_job(child: &Child) -> Result<WinJobGuard, String> {
 
 /// Linux 内核级父进程死亡信号保护：必须由与应用同生命周期的常驻线程执行 spawn，避免短命线程退出时提前触发 PR_SET_PDEATHSIG
 #[cfg(target_os = "linux")]
-fn spawn_with_linux_pdeathsig(mut cmd: Command) -> std::io::Result<Child> {
+fn spawn_with_linux_pdeathsig(cmd: Command) -> std::io::Result<Child> {
     use std::os::unix::process::CommandExt;
     use std::sync::mpsc;
     use std::sync::OnceLock;
@@ -374,15 +385,16 @@ pub struct GatewayManager {
     prefs: Mutex<AppPreferences>,
     /// 串行化启停、重启、接管、服务卸载与应用更新，避免并发竞态拉起双实例或覆盖句柄
     lifecycle: Mutex<()>,
+    shutting_down: AtomicBool,
     updating_binary: AtomicBool,
+    env_config_rev: AtomicU64,
     managed: Mutex<Option<ManagedProcess>>,
     active_pair_wait: Mutex<Option<ActivePairWait>>,
     pair_wait_gen: AtomicU64,
     binary_meta_cache: Mutex<Option<CachedBinaryMeta>>,
     last_service_state: Mutex<Option<CachedServiceState>>,
     last_overview: Mutex<Option<GatewayOverview>>,
-    logs: Arc<Mutex<VecDeque<LogEntry>>>,
-    next_log_seq: Arc<Mutex<u64>>,
+    log_store: Arc<Mutex<LogStore>>,
 }
 
 impl GatewayManager {
@@ -391,16 +403,36 @@ impl GatewayManager {
         Self {
             prefs: Mutex::new(prefs),
             lifecycle: Mutex::new(()),
+            shutting_down: AtomicBool::new(false),
             updating_binary: AtomicBool::new(false),
+            env_config_rev: AtomicU64::new(0),
             managed: Mutex::new(None),
             active_pair_wait: Mutex::new(None),
             pair_wait_gen: AtomicU64::new(1),
             binary_meta_cache: Mutex::new(None),
             last_service_state: Mutex::new(None),
             last_overview: Mutex::new(None),
-            logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
-            next_log_seq: Arc::new(Mutex::new(1)),
+            log_store: Arc::new(Mutex::new(LogStore {
+                next_seq: 1,
+                ring: VecDeque::with_capacity(MAX_LOG_LINES),
+            })),
         }
+    }
+
+    pub fn mark_env_config_saved(&self) {
+        self.env_config_rev.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.cancel_pair_wait();
+    }
+
+    fn ensure_not_shutting_down(&self) -> Result<(), String> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("应用正在退出，已取消当前网关操作。".to_string());
+        }
+        Ok(())
     }
 
     pub fn get_preferences(&self) -> AppPreferences {
@@ -444,42 +476,44 @@ impl GatewayManager {
         // 入队即脱敏，确保实时推送、内存读取和导出日志统一不暴露凭据
         let safe_msg = sanitize_log_line(cleaned);
         let level = infer_log_level(&safe_msg, stream);
-        let seq = {
-            let mut s = self.next_log_seq.lock().unwrap();
-            let cur = *s;
-            *s += 1;
-            cur
-        };
-        let entry = LogEntry {
-            seq,
-            timestamp: Utc::now().format("%H:%M:%S").to_string(),
-            stream: stream.to_string(),
-            level,
-            message: safe_msg,
-        };
-        {
-            let mut ring = self.logs.lock().unwrap();
-            if ring.len() >= MAX_LOG_LINES {
-                ring.pop_front();
+        let entry = {
+            let mut store = self.log_store.lock().unwrap();
+            let seq = store.next_seq;
+            store.next_seq += 1;
+            let entry = LogEntry {
+                seq,
+                timestamp: Utc::now().format("%H:%M:%S").to_string(),
+                stream: stream.to_string(),
+                level,
+                message: safe_msg,
+            };
+            if store.ring.len() >= MAX_LOG_LINES {
+                store.ring.pop_front();
             }
-            ring.push_back(entry.clone());
-        }
+            store.ring.push_back(entry.clone());
+            entry
+        };
         if let Some(handle) = app {
             let _ = handle.emit("mgy-log", &entry);
         }
     }
 
     pub fn list_logs(&self) -> Vec<LogEntry> {
-        self.logs.lock().unwrap().iter().cloned().collect()
+        self.log_store.lock().unwrap().ring.iter().cloned().collect()
     }
 
-    pub fn clear_logs(&self) {
-        self.logs.lock().unwrap().clear();
+    /// 原子清空日志缓冲并返回已确认的序号截断点，避免清空后前端误删新到达日志
+    pub fn clear_logs(&self) -> u64 {
+        let mut store = self.log_store.lock().unwrap();
+        store.ring.clear();
+        store.next_seq
     }
 
     pub fn export_sanitized_logs(&self) -> String {
-        let ring = self.logs.lock().unwrap();
-        ring.iter()
+        let store = self.log_store.lock().unwrap();
+        store
+            .ring
+            .iter()
             .map(|e| {
                 format!(
                     "{} [{}] {}",
@@ -628,15 +662,15 @@ impl GatewayManager {
         }
 
         let data_dir = self.active_data_dir();
-        let env_cfg = load_env_settings(&data_dir);
+        let effective_cfg = load_effective_launch_config(&data_dir);
         let env_path = resolve_env_path(&data_dir).to_string_lossy().to_string();
         let mgy_bin = self.resolve_mgy_binary();
         let managed_pid = self.poll_managed_pid();
-        let managed_snapshot: Option<(String, bool)> = {
+        let managed_snapshot: Option<(String, bool, u64)> = {
             let guard = self.managed.lock().unwrap();
             guard
                 .as_ref()
-                .map(|p| (p.bound_host.clone(), p.launched_trust_lan))
+                .map(|p| (p.bound_host.clone(), p.launched_trust_lan, p.launched_config_rev))
         };
 
         let mut warnings: Vec<String> = Vec::new();
@@ -697,8 +731,8 @@ impl GatewayManager {
 
         let effective_bind_host = managed_snapshot
             .as_ref()
-            .map(|(h, _)| h.clone())
-            .unwrap_or_else(|| env_cfg.host.trim().to_string());
+            .map(|(h, _, _)| h.clone())
+            .unwrap_or_else(|| effective_cfg.host.clone());
 
         let mut overview = GatewayOverview {
             mgy_path: mgy_path_str,
@@ -721,8 +755,8 @@ impl GatewayManager {
             e2ee_enabled: false,
             listen_host: "127.0.0.1".to_string(),
             effective_bind_host,
-            listen_port: env_cfg.port,
-            workbench_url: format!("http://127.0.0.1:{}/", env_cfg.port),
+            listen_port: effective_cfg.port,
+            workbench_url: format!("http://127.0.0.1:{}/", effective_cfg.port),
             upstream_state: "unknown".to_string(),
             upstream_version: String::new(),
             upstream_port: 0,
@@ -730,9 +764,11 @@ impl GatewayManager {
             endpoints: Vec::new(),
             lan_addresses: Vec::new(),
             paired_device_count: None,
-            trust_lan: env_cfg.trust_lan,
+            trust_lan: effective_cfg.trust_lan,
+            saved_trust_lan: effective_cfg.trust_lan,
             lan_trust_source: "config".to_string(),
             trust_lan_pending_restart: false,
+            config_pending_restart: false,
             data_dir: data_dir.to_string_lossy().to_string(),
             env_path,
             service_installed: false,
@@ -786,26 +822,29 @@ impl GatewayManager {
                                 overview.service_name = cached.name;
                             }
                         }
-                        if overview.gateway_online && managed_pid.is_none() {
+                        if (overview.gateway_online || overview.control_endpoint_unavailable)
+                            && managed_pid.is_none()
+                        {
                             overview.ownership = "running_external".to_string();
                         }
-                        if let Some((_, launched_trust)) = &managed_snapshot {
-                            // 受管进程以启动时捕获的 TrustLAN 为真实生效策略，若 .env 已修改则标记待重启
+                        let current_cfg_rev = self.env_config_rev.load(Ordering::SeqCst);
+                        if let Some((_, launched_trust, launched_rev)) = &managed_snapshot {
+                            // 受管进程以启动时捕获的 TrustLAN 为真实生效策略，若保存配置已变更则标记待重启
                             if overview.lan_trust_source == "config" {
                                 overview.trust_lan = *launched_trust;
                                 overview.lan_trust_source = "runtime".to_string();
                             }
-                            overview.trust_lan_pending_restart = *launched_trust != env_cfg.trust_lan;
+                            overview.trust_lan_pending_restart =
+                                *launched_trust != effective_cfg.trust_lan;
+                            overview.config_pending_restart = overview.trust_lan_pending_restart
+                                || *launched_rev < current_cfg_rev;
                         }
                         if is_loopback_listen_host(&overview.effective_bind_host) {
                             overview
                                 .endpoints
                                 .retain(|ep| !ep.endpoint_type.eq_ignore_ascii_case("lan"));
                         }
-                        if overview.gateway_online
-                            || (overview.control_endpoint_unavailable
-                                && overview.ownership == "running_managed")
-                        {
+                        if overview.gateway_online || overview.control_endpoint_unavailable {
                             overview.lan_addresses = collect_lan_addresses(&overview);
                         }
                         *self.last_overview.lock().unwrap() = Some(overview.clone());
@@ -827,22 +866,25 @@ impl GatewayManager {
         if !matches!(probe_outcome, Some(BinaryProbeOutcome::Failed(_))) {
             self.populate_overview_via_readonly_loopback(&mut overview);
         }
-        if overview.gateway_online && managed_pid.is_none() {
+        if (overview.gateway_online || overview.control_endpoint_unavailable)
+            && managed_pid.is_none()
+        {
             overview.ownership = "running_external".to_string();
         }
-        if let Some((_, launched_trust)) = &managed_snapshot {
+        let current_cfg_rev = self.env_config_rev.load(Ordering::SeqCst);
+        if let Some((_, launched_trust, launched_rev)) = &managed_snapshot {
             overview.trust_lan = *launched_trust;
             overview.lan_trust_source = "runtime".to_string();
-            overview.trust_lan_pending_restart = *launched_trust != env_cfg.trust_lan;
+            overview.trust_lan_pending_restart = *launched_trust != effective_cfg.trust_lan;
+            overview.config_pending_restart =
+                overview.trust_lan_pending_restart || *launched_rev < current_cfg_rev;
         }
         if is_loopback_listen_host(&overview.effective_bind_host) {
             overview
                 .endpoints
                 .retain(|ep| !ep.endpoint_type.eq_ignore_ascii_case("lan"));
         }
-        if overview.gateway_online
-            || (overview.control_endpoint_unavailable && overview.ownership == "running_managed")
-        {
+        if overview.gateway_online || overview.control_endpoint_unavailable {
             overview.lan_addresses = collect_lan_addresses(&overview);
         }
         *self.last_overview.lock().unwrap() = Some(overview.clone());
@@ -896,11 +938,14 @@ impl GatewayManager {
 
     /// 以无黑框受管子进程拉起官方 `mgy run -qr=false`
     pub fn start_managed(&self, app: &AppHandle) -> Result<GatewayOverview, String> {
+        self.ensure_not_shutting_down()?;
         let _life = self.lifecycle.lock().unwrap();
+        self.ensure_not_shutting_down()?;
         self.start_managed_locked(app)
     }
 
     fn start_managed_locked(&self, app: &AppHandle) -> Result<GatewayOverview, String> {
+        self.ensure_not_shutting_down()?;
         if self.poll_managed_pid().is_some() {
             return Ok(self.get_overview(false));
         }
@@ -933,13 +978,19 @@ impl GatewayManager {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(explicit_env) = resolve_explicit_env_override() {
+            cmd.env("MULTIGRAVITY_ENV", explicit_env);
+        }
 
         if let Some(parent) = mgy_bin.parent() {
             cmd.current_dir(parent);
         }
-        let launch_env = load_env_settings(&data_dir);
-        let bound_host = launch_env.host.trim().to_string();
-        let launched_trust_lan = launch_env.trust_lan;
+        let launch_cfg = load_effective_launch_config(&data_dir);
+        let bound_host = launch_cfg.host;
+        let launched_trust_lan = launch_cfg.trust_lan;
+        let launched_config_rev = self.env_config_rev.load(Ordering::SeqCst);
+
+        self.ensure_not_shutting_down()?;
 
         #[cfg(windows)]
         {
@@ -954,6 +1005,12 @@ impl GatewayManager {
             .spawn()
             .map_err(|e| format!("启动 mgy 失败: {e}"))?;
         let pid = child.id();
+
+        if self.shutting_down.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("应用正在退出，已中止拉起受管网关。".to_string());
+        }
 
         #[cfg(windows)]
         let job = match attach_kill_on_close_job(&child) {
@@ -977,6 +1034,7 @@ impl GatewayManager {
                 data_dir: data_dir.clone(),
                 bound_host,
                 launched_trust_lan,
+                launched_config_rev,
                 #[cfg(windows)]
                 _job: job,
             });
@@ -989,20 +1047,22 @@ impl GatewayManager {
         );
 
         if let Some(out) = stdout {
-            let logs = Arc::clone(&self.logs);
-            let seq = Arc::clone(&self.next_log_seq);
+            let log_store = Arc::clone(&self.log_store);
             let handle = app.clone();
-            thread::spawn(move || pump_pipe(out, "stdout", logs, seq, handle));
+            thread::spawn(move || pump_pipe(out, "stdout", log_store, handle));
         }
         if let Some(err) = stderr {
-            let logs = Arc::clone(&self.logs);
-            let seq = Arc::clone(&self.next_log_seq);
+            let log_store = Arc::clone(&self.log_store);
             let handle = app.clone();
-            thread::spawn(move || pump_pipe(err, "stderr", logs, seq, handle));
+            thread::spawn(move || pump_pipe(err, "stderr", log_store, handle));
         }
 
         for _ in 0..20 {
             thread::sleep(Duration::from_millis(300));
+            if self.shutting_down.load(Ordering::SeqCst) {
+                self.force_kill_managed_child(Some(app));
+                return Err("应用正在退出，已停止受管网关。".to_string());
+            }
             if self.poll_managed_pid().is_none() {
                 return Err(
                     "mgy 进程启动后意外退出，请查看「实时日志」排查端口冲突或配置错误。"
@@ -1024,7 +1084,55 @@ impl GatewayManager {
         self.stop_managed_locked(app)
     }
 
+    /// 退出路径专用限时停机：若生命周期锁被长操作占用则在宽限期后直接强杀并回收子进程，防止 macOS 等平台遗留孤儿进程
+    pub fn stop_managed_for_shutdown(&self, app: Option<&AppHandle>, max_wait: Duration) {
+        self.begin_shutdown();
+        let deadline = Instant::now() + max_wait;
+        let lock_deadline =
+            Instant::now() + max_wait.min(Duration::from_millis(1500));
+
+        let acquired_life = loop {
+            match self.lifecycle.try_lock() {
+                Ok(guard) => break Some(guard),
+                Err(_) if Instant::now() < lock_deadline => {
+                    thread::sleep(Duration::from_millis(40));
+                }
+                Err(_) => break None,
+            }
+        };
+
+        if let Some(_life) = acquired_life {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let cli_timeout = remaining
+                .checked_sub(Duration::from_millis(1200))
+                .unwrap_or(Duration::from_millis(600))
+                .min(Duration::from_secs(3));
+            let _ = self.stop_managed_locked_with_budget(app, cli_timeout, Duration::from_millis(1000));
+        } else {
+            self.force_kill_managed_child(app);
+        }
+    }
+
+    /// 绕过 lifecycle 锁直接终结并回收当前受管子进程（仅用于退出兜底）
+    pub fn force_kill_managed_child(&self, app: Option<&AppHandle>) {
+        if let Some(mut proc) = self.take_live_managed_process() {
+            let pid = proc.pid;
+            let _ = proc.child.kill();
+            let _ = proc.child.wait();
+            self.push_log(app, "desktop", &format!("退出清理：已终止受管 mgy 进程 (PID {pid})"));
+        }
+    }
+
     fn stop_managed_locked(&self, app: Option<&AppHandle>) -> Result<(), String> {
+        self.stop_managed_locked_with_budget(app, TIMEOUT_CONTROL_CLI, Duration::from_secs(3))
+    }
+
+    fn stop_managed_locked_with_budget(
+        &self,
+        app: Option<&AppHandle>,
+        cli_timeout: Duration,
+        grace_wait: Duration,
+    ) -> Result<(), String> {
         self.cancel_pair_wait();
 
         // 必须先确认本桌面端确实持有存活的受管子进程；若无受管进程，绝不向外部实例发送 mgy stop
@@ -1033,31 +1141,38 @@ impl GatewayManager {
         };
         let pid = proc.pid;
 
-        if let BinaryProbeOutcome::V1 { capabilities, .. } = self.probe_binary_meta(&proc.mgy_bin) {
-            if has_cap(&capabilities, "stop.v1") {
-                if let Err(err) = run_mgy_json(
-                    &proc.mgy_bin,
-                    &["stop", "--no-service"],
-                    Some(&proc.data_dir),
-                    TIMEOUT_CONTROL_CLI,
-                    Some("stop"),
-                ) {
-                    self.push_log(
-                        app,
-                        "desktop",
-                        &format!("优雅停机返回提示 ({}): {}", err.code, err.message),
-                    );
+        if !cli_timeout.is_zero() {
+            if let BinaryProbeOutcome::V1 { capabilities, .. } = self.probe_binary_meta(&proc.mgy_bin)
+            {
+                if has_cap(&capabilities, "stop.v1") {
+                    if let Err(err) = run_mgy_json(
+                        &proc.mgy_bin,
+                        &["stop", "--no-service"],
+                        Some(&proc.data_dir),
+                        cli_timeout,
+                        Some("stop"),
+                    ) {
+                        self.push_log(
+                            app,
+                            "desktop",
+                            &format!("优雅停机返回提示 ({}): {}", err.code, err.message),
+                        );
+                    }
                 }
             }
         }
 
         let mut exited = false;
-        for _ in 0..15 {
+        let wait_deadline = Instant::now() + grace_wait;
+        loop {
             if let Ok(Some(_)) = proc.child.try_wait() {
                 exited = true;
                 break;
             }
-            thread::sleep(Duration::from_millis(200));
+            if Instant::now() >= wait_deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(120));
         }
         if !exited {
             let _ = proc.child.kill();
@@ -1068,7 +1183,9 @@ impl GatewayManager {
     }
 
     pub fn restart_managed(&self, app: &AppHandle) -> Result<GatewayOverview, String> {
+        self.ensure_not_shutting_down()?;
         let _life = self.lifecycle.lock().unwrap();
+        self.ensure_not_shutting_down()?;
         self.stop_managed_locked(Some(app))?;
         thread::sleep(Duration::from_millis(300));
         self.start_managed_locked(app)
@@ -1076,7 +1193,9 @@ impl GatewayManager {
 
     /// 经用户确认后，使用官方 `mgy stop --json` 优雅停止外部实例（含防后台服务自动拉活），再切回桌面端托管
     pub fn takeover_external_instance(&self, app: &AppHandle) -> Result<GatewayOverview, String> {
+        self.ensure_not_shutting_down()?;
         let _life = self.lifecycle.lock().unwrap();
+        self.ensure_not_shutting_down()?;
         self.cancel_pair_wait();
         let data_dir = self.active_data_dir();
         let Some(bin) = self.resolve_mgy_binary() else {
@@ -1288,6 +1407,7 @@ impl GatewayManager {
         let data_dir = self.active_data_dir();
 
         // 在同一临界区内推进代际并取出旧等待句柄，随后在锁外终止回收
+        self.ensure_not_shutting_down()?;
         let (my_gen, prev_wait) = {
             let mut guard = self.active_pair_wait.lock().unwrap();
             let next_gen = self.pair_wait_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1311,6 +1431,9 @@ impl GatewayManager {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(explicit_env) = resolve_explicit_env_override() {
+            cmd.env("MULTIGRAVITY_ENV", explicit_env);
+        }
         #[cfg(windows)]
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
@@ -1778,7 +1901,9 @@ impl GatewayManager {
 
     /// 通过官方 `mgy update --json` 执行静默更新（持生命周期锁、暂停配对等待与轮询，防止 Windows binary_locked 冲突）
     pub fn apply_mgy_update(&self, app: &AppHandle) -> Result<UpdateApplyView, String> {
+        self.ensure_not_shutting_down()?;
         let _life = self.lifecycle.lock().unwrap();
+        self.ensure_not_shutting_down()?;
         self.updating_binary.store(true, Ordering::SeqCst);
         let _reset_updating = FlagResetGuard(&self.updating_binary);
         self.apply_mgy_update_locked(app)
@@ -1786,7 +1911,9 @@ impl GatewayManager {
 
     /// 在同一生命周期锁内串行执行「停止受管网关 → 应用更新 → 自动重新启动网关」；仅在替换阶段持更新屏蔽标记，失败也尝试恢复原受管网关
     pub fn stop_and_apply_mgy_update(&self, app: &AppHandle) -> Result<UpdateApplyView, String> {
+        self.ensure_not_shutting_down()?;
         let _life = self.lifecycle.lock().unwrap();
+        self.ensure_not_shutting_down()?;
         let was_managed = self.poll_managed_pid().is_some();
 
         let update_outcome = {
@@ -2202,6 +2329,9 @@ fn run_mgy_json(
             .arg(dir)
             .env("MULTIGRAVITY_DATA_DIR", dir);
     }
+    if let Some(explicit_env) = resolve_explicit_env_override() {
+        cmd.env("MULTIGRAVITY_ENV", explicit_env);
+    }
     cmd.arg("--json");
 
     let output = run_command_with_timeout(cmd, timeout, MAX_CLI_STREAM_BYTES)?;
@@ -2439,8 +2569,7 @@ fn read_bounded_log_line<R: BufRead>(reader: &mut R) -> Option<String> {
 fn pump_pipe<R: std::io::Read>(
     reader: R,
     stream: &str,
-    logs: Arc<Mutex<VecDeque<LogEntry>>>,
-    next_seq: Arc<Mutex<u64>>,
+    log_store: Arc<Mutex<LogStore>>,
     app: AppHandle,
 ) {
     let mut buf = BufReader::new(reader);
@@ -2450,26 +2579,23 @@ fn pump_pipe<R: std::io::Read>(
         }
         let level = infer_log_level(&cleaned, stream);
         let safe_msg = sanitize_log_line(&cleaned);
-        let seq = {
-            let mut s = next_seq.lock().unwrap();
-            let cur = *s;
-            *s += 1;
-            cur
-        };
-        let entry = LogEntry {
-            seq,
-            timestamp: Utc::now().format("%H:%M:%S").to_string(),
-            stream: stream.to_string(),
-            level,
-            message: safe_msg,
-        };
-        {
-            let mut ring = logs.lock().unwrap();
-            if ring.len() >= MAX_LOG_LINES {
-                ring.pop_front();
+        let entry = {
+            let mut store = log_store.lock().unwrap();
+            let seq = store.next_seq;
+            store.next_seq += 1;
+            let entry = LogEntry {
+                seq,
+                timestamp: Utc::now().format("%H:%M:%S").to_string(),
+                stream: stream.to_string(),
+                level,
+                message: safe_msg,
+            };
+            if store.ring.len() >= MAX_LOG_LINES {
+                store.ring.pop_front();
             }
-            ring.push_back(entry.clone());
-        }
+            store.ring.push_back(entry.clone());
+            entry
+        };
         let _ = app.emit("mgy-log", &entry);
     }
 }
@@ -2668,10 +2794,20 @@ fn sanitize_log_line(line: &str) -> String {
 
 fn apply_cli_status_json(overview: &mut GatewayOverview, d: &Value) {
     let state_str = d.get("state").and_then(Value::as_str).unwrap_or("");
-    let reason_code = d.get("reason_code").and_then(Value::as_str).unwrap_or("");
+    if let Some(arr) = d.get("warnings").and_then(Value::as_array) {
+        overview.warnings = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+    }
+    let has_no_loopback = overview
+        .warnings
+        .iter()
+        .any(|w| w == "no_loopback_control_endpoint")
+        || d.get("reason_code").and_then(Value::as_str) == Some("no_loopback_control_endpoint");
     overview.gateway_online = state_str == "online";
-    overview.control_endpoint_unavailable =
-        !overview.gateway_online && reason_code == "no_loopback_control_endpoint";
+    overview.control_endpoint_unavailable = !overview.gateway_online && has_no_loopback;
     overview.running_version = d
         .get("running_version")
         .and_then(Value::as_str)
@@ -2694,6 +2830,9 @@ fn apply_cli_status_json(overview: &mut GatewayOverview, d: &Value) {
     if let Some(listen) = d.get("listen") {
         if let Some(h) = listen.get("host").and_then(Value::as_str) {
             overview.listen_host = h.to_string();
+            if overview.control_endpoint_unavailable && !h.trim().is_empty() {
+                overview.effective_bind_host = h.trim().to_string();
+            }
         }
         if let Some(p) = listen.get("port").and_then(Value::as_u64) {
             overview.listen_port = p as u16;
@@ -2701,7 +2840,11 @@ fn apply_cli_status_json(overview: &mut GatewayOverview, d: &Value) {
         if let Some(u) = listen.get("probe_url").and_then(Value::as_str) {
             if !u.trim().is_empty() {
                 overview.workbench_url = format!("{}/", u.trim_end_matches('/'));
+            } else if overview.control_endpoint_unavailable {
+                overview.workbench_url.clear();
             }
+        } else if overview.control_endpoint_unavailable {
+            overview.workbench_url.clear();
         }
     }
     if let Some(up) = d.get("upstream") {
@@ -2760,13 +2903,6 @@ fn apply_cli_status_json(overview: &mut GatewayOverview, d: &Value) {
             }
         }
     }
-    if let Some(arr) = d.get("warnings").and_then(Value::as_array) {
-        overview.warnings = arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(String::from)
-            .collect();
-    }
 }
 
 fn run_hidden_command(
@@ -2779,6 +2915,9 @@ fn run_hidden_command(
     cmd.args(args);
     if let Some(dir) = data_dir {
         cmd.env("MULTIGRAVITY_DATA_DIR", dir);
+    }
+    if let Some(explicit_env) = resolve_explicit_env_override() {
+        cmd.env("MULTIGRAVITY_ENV", explicit_env);
     }
     let output = run_command_with_timeout(cmd, timeout, MAX_CLI_STREAM_BYTES)
         .map_err(|e| e.message)?;
@@ -2863,6 +3002,7 @@ pub fn discover_mgy_binary() -> Option<PathBuf> {
 }
 
 /// 判断目录是否属于 Cargo 构建产物目录（末尾路径组件为 `target/debug` 或 `target/release`），不误伤普通含 target 字样的目录
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 fn is_cargo_target_dir(dir: &Path) -> bool {
     let profile = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let parent = dir
@@ -2925,17 +3065,37 @@ fn load_app_preferences() -> AppPreferences {
             return parsed;
         }
     }
-    // macOS 兼容迁移早期版本误写入 .app/Contents/MacOS/ 的配置文件（只读迁移到 Application Support）
-    #[cfg(target_os = "macos")]
+    // 兼容迁移早期版本的历史偏好文件（仅在新目标尚未存在时只读迁移首条有效记录）
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if !path.exists() {
+        let mut legacy_candidates: Vec<PathBuf> = Vec::new();
+        #[cfg(target_os = "linux")]
+        if let Some(appimage) = std::env::var_os("APPIMAGE") {
+            let appimage_path = PathBuf::from(appimage);
+            if let Some(dir) = appimage_path.parent() {
+                legacy_candidates.push(dir.join("multigravity-desktop.json"));
+            }
+        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let legacy = dir.join("multigravity-desktop.json");
-                if let Ok(s) = fs::read_to_string(&legacy) {
-                    if let Ok(parsed) = serde_json::from_str::<AppPreferences>(&s) {
-                        let _ = save_app_preferences(&parsed);
-                        return parsed;
-                    }
+                if !is_cargo_target_dir(dir) {
+                    legacy_candidates.push(dir.join("multigravity-desktop.json"));
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            legacy_candidates.push(resolve_data_dir(None).join("desktop-companion.json"));
+        }
+
+        for candidate in legacy_candidates {
+            if candidate == path {
+                continue;
+            }
+            if let Ok(s) = fs::read_to_string(&candidate) {
+                if let Ok(parsed) = serde_json::from_str::<AppPreferences>(&s) {
+                    let _ = save_app_preferences(&parsed);
+                    return parsed;
                 }
             }
         }
@@ -3062,6 +3222,42 @@ fn linux_autostart_desktop_path() -> Option<PathBuf> {
     )
 }
 
+/// 归一化 Windows 可执行文件路径（去除 `\\?\` / `\\?\UNC\` 扩展路径前缀），兼容旧版 `current_exe` 与 Tauri `current_binary`
+#[cfg(any(windows, test))]
+fn normalize_windows_exe_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(unc) = trimmed.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    if let Some(stripped) = trimmed.strip_prefix(r"\\?\") {
+        return stripped.to_string();
+    }
+    trimmed.to_string()
+}
+
+#[cfg(any(windows, test))]
+fn windows_autostart_entry_matches(stored: &str, current_exe: &Path) -> bool {
+    let trimmed = stored.trim();
+    let (raw_exe, rest) = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let Some((exe_part, tail)) = after_quote.split_once('"') else {
+            return false;
+        };
+        (exe_part, tail)
+    } else {
+        match trimmed.split_once(char::is_whitespace) {
+            Some((exe_part, tail)) => (exe_part, tail),
+            None => (trimmed, ""),
+        }
+    };
+    let has_minimized = rest.split_whitespace().any(|arg| arg == "--minimized");
+    if !has_minimized {
+        return false;
+    }
+    let stored_norm = normalize_windows_exe_path(raw_exe);
+    let current_norm = normalize_windows_exe_path(&current_exe.to_string_lossy());
+    stored_norm.eq_ignore_ascii_case(&current_norm)
+}
+
 /// Windows 原生 HKCU Run 键管理开机自启（比对当前 exe 路径，移动便携目录后不误报已开启）
 #[cfg(windows)]
 pub fn get_autostart_enabled(current_exe: Option<&Path>) -> bool {
@@ -3075,7 +3271,6 @@ pub fn get_autostart_enabled(current_exe: Option<&Path>) -> bool {
             Err(_) => return false,
         },
     };
-    let expected = format!("\"{}\" --minimized", resolved.display());
     let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
         .encode_utf16()
         .collect();
@@ -3116,7 +3311,7 @@ pub fn get_autostart_enabled(current_exe: Option<&Path>) -> bool {
             buf.pop();
         }
         let actual = String::from_utf16_lossy(&buf);
-        actual.trim().eq_ignore_ascii_case(expected.trim())
+        windows_autostart_entry_matches(&actual, &resolved)
     }
 }
 
@@ -3189,7 +3384,8 @@ pub fn set_autostart_enabled(enabled: bool, current_exe: &Path) -> Result<bool, 
             RegCloseKey(hkey);
             return Ok(false);
         }
-        let cmd_val = format!("\"{}\" --minimized\0", current_exe.display());
+        let clean_exe = normalize_windows_exe_path(&current_exe.to_string_lossy());
+        let cmd_val = format!("\"{clean_exe}\" --minimized\0");
         let wide: Vec<u16> = cmd_val.encode_utf16().collect();
         let rc = RegSetValueExW(
             hkey,
@@ -3612,5 +3808,74 @@ mod tests {
 
         // 含非法换行路径必须拒绝
         assert!(build_linux_desktop_entry(Path::new("/opt/bad\npath")).is_err());
+
+        // Windows 扩展路径前缀 \\?\ 与普通路径须等价匹配且校验 --minimized 参数
+        assert!(windows_autostart_entry_matches(
+            r#""C:\Apps\multigravity-desktop.exe" --minimized"#,
+            Path::new(r"\\?\C:\Apps\multigravity-desktop.exe"),
+        ));
+        assert!(windows_autostart_entry_matches(
+            r#""\\?\UNC\server\share\multigravity-desktop.exe" --minimized"#,
+            Path::new(r"\\server\share\multigravity-desktop.exe"),
+        ));
+        assert!(!windows_autostart_entry_matches(
+            r#""C:\Apps\multigravity-desktop.exe""#,
+            Path::new(r"C:\Apps\multigravity-desktop.exe"),
+        ));
+    }
+
+    #[test]
+    fn detects_no_loopback_control_endpoint_from_status_warnings() {
+        let mut overview = GatewayOverview {
+            mgy_path: String::new(),
+            mgy_found: true,
+            mgy_version: "1.4.0".to_string(),
+            install_source: "standalone".to_string(),
+            capabilities: Vec::new(),
+            v1_ready: true,
+            ownership: "running_managed".to_string(),
+            managed_pid: Some(1234),
+            gateway_online: false,
+            control_endpoint_unavailable: false,
+            running_version: String::new(),
+            gateway_id: String::new(),
+            gateway_name: String::new(),
+            e2ee_enabled: false,
+            listen_host: "127.0.0.1".to_string(),
+            effective_bind_host: String::new(),
+            listen_port: 58900,
+            workbench_url: "http://127.0.0.1:58900/".to_string(),
+            upstream_state: "unknown".to_string(),
+            upstream_version: String::new(),
+            upstream_port: 0,
+            upstream_reason: String::new(),
+            endpoints: Vec::new(),
+            lan_addresses: Vec::new(),
+            paired_device_count: None,
+            trust_lan: false,
+            saved_trust_lan: false,
+            lan_trust_source: "config".to_string(),
+            trust_lan_pending_restart: false,
+            config_pending_restart: false,
+            data_dir: String::new(),
+            env_path: String::new(),
+            service_installed: false,
+            service_running: false,
+            service_backend: String::new(),
+            service_name: String::new(),
+            warnings: Vec::new(),
+        };
+        let status_json: Value = serde_json::json!({
+            "state": "offline",
+            "listen": { "host": "192.168.1.50", "port": 59123, "probe_url": "" },
+            "warnings": ["no_loopback_control_endpoint"]
+        });
+        apply_cli_status_json(&mut overview, &status_json);
+        assert!(!overview.gateway_online);
+        assert!(overview.control_endpoint_unavailable);
+        assert_eq!(overview.listen_host, "192.168.1.50");
+        assert_eq!(overview.effective_bind_host, "192.168.1.50");
+        assert_eq!(overview.listen_port, 59123);
+        assert!(overview.workbench_url.is_empty());
     }
 }

@@ -99,15 +99,13 @@ export function OverviewPage({
     overview?.data_dir,
   ]);
 
-  const isManagedControlUnavailable = Boolean(
-    overview?.control_endpoint_unavailable && overview?.ownership === "running_managed",
-  );
+  const isControlUnavailable = Boolean(overview?.control_endpoint_unavailable);
 
   useEffect(() => {
-    if (!overview?.gateway_online && !isManagedControlUnavailable) {
+    if (!overview?.gateway_online && !isControlUnavailable) {
       setLanExpanded(false);
     }
-  }, [overview?.gateway_online, isManagedControlUnavailable]);
+  }, [overview?.gateway_online, isControlUnavailable]);
 
   const copyText = async (key: string, text: string) => {
     try {
@@ -156,14 +154,15 @@ export function OverviewPage({
   };
 
   const lanTrustLabel = (() => {
-    const base = overview.trust_lan ? "局域网免配对" : "局域网强制配对";
+    const runningBase = overview.trust_lan ? "局域网免配对" : "局域网强制配对";
     if (overview.trust_lan_pending_restart) {
-      return `${base}（待重启生效）`;
+      const nextShort = overview.saved_trust_lan ? "免配对" : "强制配对";
+      return `当前${overview.trust_lan ? "免配对" : "强制配对"} · 重启后改为${nextShort}`;
     }
     if (overview.lan_trust_source === "config") {
-      return `${base}（配置）`;
+      return `${runningBase}（配置）`;
     }
-    return base;
+    return runningBase;
   })();
 
   return (
@@ -257,7 +256,7 @@ export function OverviewPage({
         </div>
       )}
 
-      {isManagedControlUnavailable && (
+      {isControlUnavailable && (
         <div className="banner banner-warn">
           <div className="banner-body">
             <AlertTriangle
@@ -265,13 +264,18 @@ export function OverviewPage({
               style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }}
             />
             <div>
-              <div className="banner-title">受管网关正在运行，但本机控制端点不可用</div>
+              <div className="banner-title">
+                {overview.ownership === "running_managed"
+                  ? "受管网关正在运行，但本机控制端点不可用"
+                  : "外部网关正在运行，但本机控制端点不可用"}
+              </div>
               <div className="banner-desc">
-                当前配置仅监听非回环地址{" "}
+                当前实例仅监听非回环地址{" "}
                 <span className="mono">
-                  {overview.effective_bind_host}:{overview.listen_port}
+                  {overview.effective_bind_host || overview.listen_host}:{overview.listen_port}
                 </span>
-                （PID {overview.managed_pid}），无法通过本机回环查询状态或签发配对码；可将监听地址留空或改回本机地址后重启。
+                {overview.managed_pid ? `（PID ${overview.managed_pid}）` : ""}
+                ，无法通过本机回环查询上游状态、签发配对码或在线吊销设备；可将监听地址留空或改回本机地址后重启。
               </div>
             </div>
           </div>
@@ -290,7 +294,7 @@ export function OverviewPage({
               className={`dot ${
                 isUpstreamConnected
                   ? "dot-ok"
-                  : overview.gateway_online || isManagedControlUnavailable
+                  : overview.gateway_online || isControlUnavailable
                     ? "dot-warn"
                     : "dot-idle"
               }`}
@@ -298,7 +302,7 @@ export function OverviewPage({
             <span>
               {isUpstreamConnected
                 ? "已连接"
-                : isManagedControlUnavailable
+                : isControlUnavailable
                   ? "控制端点不可用"
                   : overview.gateway_online
                     ? "未连接"
@@ -310,7 +314,7 @@ export function OverviewPage({
             title={
               isUpstreamConnected
                 ? `v${overview.upstream_version || "?"} · 端口 ${overview.upstream_port}`
-                : isManagedControlUnavailable
+                : isControlUnavailable
                   ? "仅监听非本机地址，无法通过回环探测上游"
                   : overview.gateway_online
                     ? overview.upstream_reason || "请确认 Antigravity 已启动"
@@ -319,7 +323,7 @@ export function OverviewPage({
           >
             {isUpstreamConnected
               ? `v${overview.upstream_version || "?"} · 端口 ${overview.upstream_port}`
-              : isManagedControlUnavailable
+              : isControlUnavailable
                 ? "仅监听非本机地址，无法通过回环探测上游"
                 : overview.gateway_online
                   ? overview.upstream_reason || "请确认 Antigravity 已启动"
@@ -344,9 +348,9 @@ export function OverviewPage({
             className="ribbon-meta"
             title={
               overview.trust_lan_pending_restart
-                ? "已修改 .env 局域网免配对配置，重启网关后生效"
+                ? `当前运行中实例：${overview.trust_lan ? "局域网免配对" : "局域网强制配对"}；已保存配置：${overview.saved_trust_lan ? "局域网免配对" : "局域网强制配对"}（重启后生效）`
                 : overview.lan_trust_source === "config"
-                  ? "来自当前 .env 配置文件"
+                  ? "来自当前生效配置"
                   : "当前运行中网关生效的策略"
             }
           >
@@ -379,7 +383,7 @@ export function OverviewPage({
           <h2 className="section-title">访问端点</h2>
         </div>
         <div className="list-card">
-          {!overview.gateway_online && !isManagedControlUnavailable ? (
+          {!overview.gateway_online && !isControlUnavailable ? (
             <div className="kv-row kv-row-muted">
               <div className="kv-left">
                 <span className="row-icon">

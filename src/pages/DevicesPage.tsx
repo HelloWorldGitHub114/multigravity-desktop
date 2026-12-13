@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { RefreshCw, ShieldCheck, Smartphone, Trash2 } from "lucide-react";
+import { AlertTriangle, RefreshCw, ShieldCheck, Smartphone, Trash2 } from "lucide-react";
 import { desktopApi } from "../lib/api";
 import type { GatewayOverview, PairedDeviceView } from "../lib/types";
 
@@ -18,6 +18,7 @@ export function DevicesPage({
 }: Props) {
   const [devices, setDevices] = useState<PairedDeviceView[]>([]);
   const [listSource, setListSource] = useState<"online" | "offline" | null>(null);
+  const [listWarnings, setListWarnings] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
@@ -47,6 +48,7 @@ export function DevicesPage({
     if (!supportsDevicesV1) {
       setDevices([]);
       setListSource(null);
+      setListWarnings([]);
       return;
     }
     setLoading(true);
@@ -56,10 +58,12 @@ export function DevicesPage({
       if (loadSeqRef.current !== mySeq) return;
       setDevices(res.devices);
       setListSource(res.source);
+      setListWarnings(res.warnings ?? []);
     } catch (e) {
       if (loadSeqRef.current !== mySeq) return;
       setError(String(e));
       setListSource(null);
+      setListWarnings([]);
     } finally {
       if (loadSeqRef.current === mySeq) {
         setLoading(false);
@@ -69,9 +73,19 @@ export function DevicesPage({
 
   useEffect(() => {
     void load();
-  }, [load, overview?.gateway_online, overview?.data_dir]);
+  }, [
+    load,
+    overview?.gateway_online,
+    overview?.control_endpoint_unavailable,
+    overview?.data_dir,
+  ]);
 
+  const controlEndpointUnavailable =
+    listWarnings.includes("no_loopback_control_endpoint") ||
+    Boolean(overview?.control_endpoint_unavailable);
+  const isReadOnlyOffline = listSource === "offline" && controlEndpointUnavailable;
   const actionLocked = loading || clearingAll || revokingId !== null;
+  const revokeLocked = actionLocked || isReadOnlyOffline;
 
   const handleRevoke = async (id: string) => {
     setRevokingId(id);
@@ -145,11 +159,32 @@ export function DevicesPage({
         </div>
       )}
 
+      {isReadOnlyOffline && (
+        <div className="banner banner-warn">
+          <div className="banner-body">
+            <AlertTriangle
+              size={16}
+              style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }}
+            />
+            <div>
+              <div className="banner-title">当前网关控制端点不可用，设备列表处于只读状态</div>
+              <div className="banner-desc">
+                网关实例正在运行但未监听本机回环地址，为避免与内存中的会话凭据不一致，已暂时禁用吊销操作；请先停止网关或将监听地址改为全网卡/本机后再管理设备。
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="section-header">
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <h2 className="section-title tabular">已授权设备（{devices.length}）</h2>
           {listSource === "offline" && (
-            <span className="section-hint">网关未运行，显示本地记录</span>
+            <span className="section-hint">
+              {isReadOnlyOffline
+                ? "控制端点不可用，仅只读显示本地记录"
+                : "网关未运行，显示本地记录"}
+            </span>
           )}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
@@ -158,7 +193,7 @@ export function DevicesPage({
               <>
                 <button
                   className="btn btn-sm btn-danger-solid"
-                  disabled={actionLocked}
+                  disabled={revokeLocked}
                   onClick={() => void handleClearAll()}
                 >
                   {clearingAll ? "正在清空…" : "确认清空全部"}
@@ -175,7 +210,8 @@ export function DevicesPage({
               <button
                 className="btn btn-sm btn-ghost"
                 style={{ color: "var(--danger-text)" }}
-                disabled={actionLocked}
+                disabled={revokeLocked}
+                title={isReadOnlyOffline ? "控制端点不可用时无法吊销设备" : undefined}
                 onClick={() => setConfirmClearAll(true)}
               >
                 <Trash2 size={13} />
@@ -263,7 +299,7 @@ export function DevicesPage({
                     <div style={{ display: "inline-flex", gap: 6 }}>
                       <button
                         className="btn btn-sm btn-danger-solid"
-                        disabled={actionLocked}
+                        disabled={revokeLocked}
                         onClick={() => void handleRevoke(dev.id)}
                       >
                         确认吊销
@@ -280,7 +316,8 @@ export function DevicesPage({
                     <button
                       className="btn btn-sm btn-ghost"
                       style={{ color: "var(--danger-text)" }}
-                      disabled={actionLocked}
+                      disabled={revokeLocked}
+                      title={isReadOnlyOffline ? "控制端点不可用时无法吊销设备" : undefined}
                       onClick={() => setConfirmId(dev.id)}
                     >
                       <Trash2 size={13} />

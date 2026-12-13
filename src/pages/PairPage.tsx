@@ -48,6 +48,7 @@ export function PairPage({
 
   const waitSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const prevInstanceKeyRef = useRef<string | null>(null);
   const onPairedRef = useRef(onPaired);
   onPairedRef.current = onPaired;
 
@@ -60,8 +61,12 @@ export function PairPage({
     };
   }, []);
 
+  const instanceKey = `${overview?.gateway_online ? "1" : "0"}|${overview?.managed_pid ?? ""}|${overview?.gateway_id ?? ""}`;
+
   useEffect(() => {
-    if (!overview?.gateway_online) {
+    const prev = prevInstanceKeyRef.current;
+    prevInstanceKeyRef.current = instanceKey;
+    if (!overview?.gateway_online || (prev !== null && prev !== instanceKey)) {
       waitSeqRef.current += 1;
       void desktopApi.cancelPairWait().catch(() => {});
       setLoading(false);
@@ -71,7 +76,7 @@ export function PairPage({
       setWaitStatus("idle");
       setWaitResult(null);
     }
-  }, [overview?.gateway_online]);
+  }, [overview?.gateway_online, instanceKey]);
 
   const startWaiting = useCallback((sessionId: string, timeoutSec: number, mySeq: number) => {
     const clamped = Math.max(15, Math.min(300, timeoutSec));
@@ -80,7 +85,16 @@ export function PairPage({
     void desktopApi
       .waitPairingSession(sessionId, clamped)
       .then((res) => {
-        if (!mountedRef.current || waitSeqRef.current !== mySeq || res.status === "cancelled") {
+        if (!mountedRef.current || waitSeqRef.current !== mySeq) {
+          return;
+        }
+        if (res.status === "cancelled") {
+          setSession(null);
+          setQrDataUrl("");
+          setRemainingSec(0);
+          setWaitStatus("idle");
+          setWaitResult(null);
+          setError("配对等待已中断（网关可能已重启），请重新生成二维码。");
           return;
         }
         setWaitResult(res);
@@ -187,9 +201,7 @@ export function PairPage({
   };
 
   if (!overview?.gateway_online) {
-    const isManagedControlUnavailable = Boolean(
-      overview?.control_endpoint_unavailable && overview?.ownership === "running_managed",
-    );
+    const isControlUnavailable = Boolean(overview?.control_endpoint_unavailable);
     return (
       <div className="list-card">
         <div className="empty-state">
@@ -197,14 +209,14 @@ export function PairPage({
             <QrCode size={22} />
           </div>
           <div className="empty-title">
-            {isManagedControlUnavailable ? "本机控制端点不可用" : "本地网关未运行"}
+            {isControlUnavailable ? "本机控制端点不可用" : "本地网关未运行"}
           </div>
           <div className="empty-desc">
-            {isManagedControlUnavailable
-              ? "当前受管网关仅监听非本机地址，无法通过回环控制接口签发配对码；请将监听地址留空或改回本机地址后重启。"
+            {isControlUnavailable
+              ? "当前运行中的网关仅监听非本机地址，无法通过回环控制接口签发配对码；请将监听地址留空或改回本机地址后重启。"
               : "启动网关后即可在内存中生成一次性高清配对二维码，并在手机扫码后自动回执。"}
           </div>
-          {!isManagedControlUnavailable && (
+          {!isControlUnavailable && (
             <button
               className="btn btn-primary"
               disabled={busy || !canStartGateway}

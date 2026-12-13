@@ -55,8 +55,10 @@ function mergeLogsBySeq(existing: LogEntry[], incoming: LogEntry[]): LogEntry[] 
 
 export function formatGatewayStatusLabel(overview: GatewayOverview | null): string {
   if (!overview) return "已停止";
-  if (overview.control_endpoint_unavailable && overview.ownership === "running_managed") {
-    return "进程运行中（控制端点不可用）";
+  if (overview.control_endpoint_unavailable) {
+    return overview.ownership === "running_managed"
+      ? "托管运行中（控制端点不可用）"
+      : "外部实例运行中（控制端点不可用）";
   }
   if (!overview.gateway_online) return "已停止";
   return overview.ownership === "running_managed" ? "托管运行中" : "外部实例运行中";
@@ -80,7 +82,7 @@ export function App() {
   const [activeOp, setActiveOp] = useState<ActiveOp>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [appVersion, setAppVersion] = useState<string>("0.1.0");
-  const [pendingRestart, setPendingRestart] = useState(false);
+  const [externalPendingRestart, setExternalPendingRestart] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
 
   // 共享更新检查缓存（10 分钟有效），供导航更新点与设置页状态机共用
@@ -99,7 +101,11 @@ export function App() {
   const overviewSeqRef = useRef(0);
   const overviewReqCounterRef = useRef(0);
   const activeOverviewReqRef = useRef<number | null>(null);
+  const overviewRef = useRef<GatewayOverview | null>(null);
   const actionBusyRef = useRef(false);
+  const clearedBeforeSeqRef = useRef(0);
+  const beforeCloseFlushRef = useRef<(() => Promise<void>) | null>(null);
+  const closingRef = useRef(false);
   const startupUpdateKeyRef = useRef<string>("");
   const updateCheckSeqRef = useRef(0);
   const checkingUpdateRef = useRef(false);
@@ -111,12 +117,17 @@ export function App() {
   const updateCheckedAtRef = useRef<number>(0);
   const busy = activeOp !== null;
 
+  overviewRef.current = overview;
   updateCheckRef.current = updateCheck;
   updateCheckedAtRef.current = updateCheckedAt;
   const currentUpdateKey = overview?.mgy_found
     ? `${overview.mgy_path}|${overview.mgy_version}`
     : "";
   currentUpdateKeyRef.current = currentUpdateKey;
+
+  const registerBeforeCloseFlush = useCallback((fn: (() => Promise<void>) | null) => {
+    beforeCloseFlushRef.current = fn;
+  }, []);
 
   useEffect(() => {
     void desktopApi.getAppVersion().then(setAppVersion);
@@ -136,17 +147,43 @@ export function App() {
         .catch(() => {});
     };
     syncMax();
-    let unlisten: (() => void) | null = null;
+    let unlistenResize: (() => void) | null = null;
     void win
       .onResized(() => syncMax())
       .then((fn) => {
         if (disposed) fn();
-        else unlisten = fn;
+        else unlistenResize = fn;
       })
       .catch(() => {});
+
+    // 拦截窗口关闭请求，先把设置页防抖中的偏好与 .env 变更落盘，再显式销毁窗口释放内存
+    let unlistenClose: (() => void) | null = null;
+    void win
+      .onCloseRequested(async (event) => {
+        if (closingRef.current) return;
+        const flusher = beforeCloseFlushRef.current;
+        if (!flusher) return;
+        event.preventDefault();
+        closingRef.current = true;
+        try {
+          await Promise.race([
+            flusher().catch(() => {}),
+            new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+          ]);
+        } finally {
+          await win.destroy().catch(() => {});
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenClose = fn;
+      })
+      .catch(() => {});
+
     return () => {
       disposed = true;
-      if (unlisten) unlisten();
+      if (unlistenResize) unlistenResize();
+      if (unlistenClose) unlistenClose();
     };
   }, []);
 
@@ -308,31 +345,41 @@ export function App() {
   }, [currentUpdateKey, overview?.mgy_found, overview?.capabilities, checkForMgyUpdate]);
 
   useEffect(() => {
+    if (overview?.ownership === "stopped") {
+      setExternalPendingRestart(false);
+    }
+  }, [overview?.ownership]);
+
+  useEffect(() => {
     let disposed = false;
     void refreshOverview(true, false);
-    void desktopApi
-      .getLogs()
-      .then((initial) => {
-        if (!disposed) {
-          setLogs((prev) => mergeLogsBySeq(prev, initial));
-        }
-      })
-      .catch(() => {});
 
     let unlisten: (() => void) | null = null;
-    void desktopApi
-      .onLog((entry) => {
-        if (disposed) return;
-        setLogs((prev) => mergeLogsBySeq(prev, [entry]));
-      })
-      .then((fn) => {
+    // 先注册实时日志监听再拉取历史快照，并按 clearedBeforeSeqRef 过滤，消除初始化与清空竞态漏日志
+    void (async () => {
+      try {
+        const fn = await desktopApi.onLog((entry) => {
+          if (disposed || entry.seq < clearedBeforeSeqRef.current) return;
+          setLogs((prev) => mergeLogsBySeq(prev, [entry]));
+        });
         if (disposed) {
           fn();
-        } else {
-          unlisten = fn;
+          return;
         }
-      })
-      .catch(() => {});
+        unlisten = fn;
+      } catch {
+        // Ignore listener failure
+      }
+      try {
+        const initial = await desktopApi.getLogs();
+        if (!disposed) {
+          const filtered = initial.filter((item) => item.seq >= clearedBeforeSeqRef.current);
+          setLogs((prev) => mergeLogsBySeq(prev, filtered));
+        }
+      } catch {
+        // Ignore initial fetch failure
+      }
+    })();
 
     const interval = window.setInterval(() => {
       void refreshOverview(false, true);
@@ -362,8 +409,8 @@ export function App() {
       const next = await fn();
       overviewSeqRef.current += 1;
       setOverview(next);
-      if (op === "restart" || op === "stop") {
-        setPendingRestart(false);
+      if (op === "start" || op === "restart" || op === "stop" || op === "takeover") {
+        setExternalPendingRestart(false);
       }
     } catch (e) {
       setActionError(String(e));
@@ -403,12 +450,18 @@ export function App() {
     overviewSeqRef.current += 1;
     activeOverviewReqRef.current = null;
     updateCheckSeqRef.current += 1;
+    const myUpdateSeq = updateCheckSeqRef.current;
+    const targetPath = overviewRef.current?.mgy_path ?? "";
     try {
       const res = withStopRestart
         ? await desktopApi.stopAndApplyMgyUpdate()
         : await desktopApi.applyMgyUpdate();
       const refreshed = await refreshOverview(false, false);
-      if (res.updated || res.up_to_date) {
+      const stillSameTarget =
+        updateCheckSeqRef.current === myUpdateSeq &&
+        (!targetPath || (refreshed?.mgy_path ?? "") === targetPath);
+
+      if (stillSameTarget && (res.updated || res.up_to_date)) {
         const refreshedKey = refreshed?.mgy_found
           ? `${refreshed.mgy_path}|${refreshed.mgy_version}`
           : currentUpdateKeyRef.current;
@@ -432,10 +485,10 @@ export function App() {
         });
         setUpdateCheckedAt(Date.now());
       }
-      if (res.updated && res.restart_required) {
-        setPendingRestart(true);
-      } else if (res.updated) {
-        setPendingRestart(false);
+      if (stillSameTarget && res.updated && res.restart_required) {
+        setExternalPendingRestart(true);
+      } else if (stillSameTarget && res.updated) {
+        setExternalPendingRestart(false);
       }
       return res;
     } finally {
@@ -456,8 +509,9 @@ export function App() {
   };
 
   const handleClearLogs = async () => {
-    await desktopApi.clearLogs();
-    setLogs([]);
+    const cutoff = await desktopApi.clearLogs();
+    clearedBeforeSeqRef.current = Math.max(clearedBeforeSeqRef.current, cutoff);
+    setLogs((prev) => prev.filter((item) => item.seq >= clearedBeforeSeqRef.current));
   };
 
   const handleStartGateway = () => void runAction("start", desktopApi.startGateway);
@@ -471,17 +525,19 @@ export function App() {
   const isManagedOnline = Boolean(
     overview?.gateway_online && overview.ownership === "running_managed",
   );
-  const isManagedControlUnavailable = Boolean(
-    overview?.control_endpoint_unavailable && overview.ownership === "running_managed",
-  );
+  const isControlUnavailable = Boolean(overview?.control_endpoint_unavailable);
   const isExternalOnline = Boolean(
-    overview?.gateway_online && overview.ownership === "running_external",
+    (overview?.gateway_online || overview?.control_endpoint_unavailable) &&
+      overview.ownership === "running_external",
   );
   const hasUpdateDot = Boolean(updateCheck?.update_available);
+  const effectivePendingRestart = Boolean(
+    overview?.config_pending_restart || externalPendingRestart,
+  );
 
   const statusDotClass = isManagedOnline
     ? "dot dot-ok dot-live"
-    : isExternalOnline || isManagedControlUnavailable
+    : isExternalOnline || isControlUnavailable
       ? "dot dot-warn"
       : "dot dot-off";
 
@@ -716,7 +772,11 @@ export function App() {
             {tab === "logs" && (
               <LogsPage
                 logs={logs}
-                gatewayOnline={Boolean(overview?.gateway_online || isManagedControlUnavailable)}
+                gatewayOnline={Boolean(
+                  overview?.gateway_online ||
+                    (overview?.control_endpoint_unavailable &&
+                      overview.ownership === "running_managed"),
+                )}
                 busy={busy}
                 canStartGateway={canStartGateway}
                 startingGateway={activeOp === "start"}
@@ -733,11 +793,16 @@ export function App() {
                 checkingUpdate={checkingUpdate}
                 updateCheckError={updateCheckError}
                 autoCheckNonce={settingsCheckNonce}
-                pendingRestart={pendingRestart}
+                pendingRestart={effectivePendingRestart}
                 onCheckUpdate={(force) => void checkForMgyUpdate(force)}
                 onApplyUpdate={(withStopRestart) => runUpdateFlow(withStopRestart)}
-                onEnvDirty={() => setPendingRestart(true)}
+                onEnvDirty={() => {
+                  if (overviewRef.current?.ownership === "running_external") {
+                    setExternalPendingRestart(true);
+                  }
+                }}
                 onClearUpdateCache={clearUpdateCache}
+                onRegisterBeforeCloseFlush={registerBeforeCloseFlush}
                 onSaved={() => void refreshOverview(false, false)}
                 onRestart={() => void runAction("restart", desktopApi.restartGateway)}
               />

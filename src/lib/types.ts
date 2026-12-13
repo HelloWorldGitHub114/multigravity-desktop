@@ -37,8 +37,10 @@ export interface GatewayOverview {
   lan_addresses: LanAddressInfo[];
   paired_device_count: number | null;
   trust_lan: boolean;
+  saved_trust_lan: boolean;
   lan_trust_source: "runtime" | "config" | string;
   trust_lan_pending_restart: boolean;
+  config_pending_restart: boolean;
   data_dir: string;
   env_path: string;
   service_installed: boolean;
@@ -123,7 +125,7 @@ export interface EnvSettings {
   live_activity_push_enabled: boolean;
 }
 
-export type EnvSettingsPatch = Omit<EnvSettings, "env_path">;
+export type EnvSettingsPatch = Partial<Omit<EnvSettings, "env_path">>;
 
 export interface AppPreferences {
   mgy_path: string | null;

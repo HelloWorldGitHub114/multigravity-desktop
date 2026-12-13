@@ -4,6 +4,7 @@ import { desktopApi } from "../lib/api";
 import type {
   AppPreferences,
   EnvSettings,
+  EnvSettingsPatch,
   GatewayOverview,
   UpdateApplyView,
   UpdateCheckView,
@@ -22,6 +23,7 @@ interface Props {
   onApplyUpdate: (withStopRestart: boolean) => Promise<UpdateApplyView>;
   onEnvDirty: () => void;
   onClearUpdateCache: () => void;
+  onRegisterBeforeCloseFlush: (fn: (() => Promise<void>) | null) => void;
   onSaved: () => void;
   onRestart: () => void;
 }
@@ -56,6 +58,7 @@ export function SettingsPage({
   onApplyUpdate,
   onEnvDirty,
   onClearUpdateCache,
+  onRegisterBeforeCloseFlush,
   onSaved,
   onRestart,
 }: Props) {
@@ -73,16 +76,26 @@ export function SettingsPage({
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const envSavingRef = useRef(false);
-  const pendingEnvRef = useRef<EnvSettings | null>(null);
+  const envFlushPromiseRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingEnvPatchRef = useRef<EnvSettingsPatch | null>(null);
+  const debouncedEnvPatchRef = useRef<EnvSettingsPatch>({});
+  const debouncedPortRef = useRef<number | null>(null);
   const envTimerRef = useRef<number | null>(null);
   const portTimerRef = useRef<number | null>(null);
+
+  const prefsSavingRef = useRef(false);
+  const prefsFlushPromiseRef = useRef<Promise<void>>(Promise.resolve());
+  const pendingPrefsRef = useRef<AppPreferences | null>(null);
+  const prefsDraftSeqRef = useRef(0);
   const prefsTimerRef = useRef<number | null>(null);
   const envLatestRef = useRef<EnvSettings | null>(null);
   const lastSavedPortRef = useRef<number>(58900);
   const prefsLatestRef = useRef<AppPreferences | null>(null);
   const prevCustomPathRef = useRef<string | null>(null);
+  const overviewPathRef = useRef<string>("");
   const onCheckUpdateRef = useRef(onCheckUpdate);
   onCheckUpdateRef.current = onCheckUpdate;
+  overviewPathRef.current = overview?.mgy_path ?? "";
 
   const reloadEnv = useCallback(async () => {
     setEnvLoadError(null);
@@ -130,7 +143,12 @@ export function SettingsPage({
 
     return () => {
       active = false;
-      const hadPendingEnv = envTimerRef.current !== null || portTimerRef.current !== null;
+      const patchToFlush: EnvSettingsPatch = { ...debouncedEnvPatchRef.current };
+      debouncedEnvPatchRef.current = {};
+      if (debouncedPortRef.current !== null) {
+        patchToFlush.port = debouncedPortRef.current;
+        debouncedPortRef.current = null;
+      }
       if (envTimerRef.current !== null) {
         window.clearTimeout(envTimerRef.current);
         envTimerRef.current = null;
@@ -139,20 +157,8 @@ export function SettingsPage({
         window.clearTimeout(portTimerRef.current);
         portTimerRef.current = null;
       }
-      if (hadPendingEnv && envLatestRef.current) {
-        const cur = envLatestRef.current;
-        void desktopApi
-          .saveEnvSettings({
-            port: cur.port,
-            host: cur.host,
-            enable_ipv6: cur.enable_ipv6,
-            trust_lan: cur.trust_lan,
-            log_level: cur.log_level,
-            quota_alert_enabled: cur.quota_alert_enabled,
-            apns_enabled: cur.apns_enabled,
-            live_activity_push_enabled: cur.live_activity_push_enabled,
-          })
-          .catch(() => {});
+      if (Object.keys(patchToFlush).length > 0) {
+        void desktopApi.saveEnvSettings(patchToFlush).catch(() => {});
       }
       if (prefsTimerRef.current !== null) {
         window.clearTimeout(prefsTimerRef.current);
@@ -184,85 +190,115 @@ export function SettingsPage({
     prevCustomPathRef.current = customPath;
   }, [prefsLoaded, prefs?.mgy_path, onClearUpdateCache]);
 
-  const flushEnvSave = useCallback(
-    async (target: EnvSettings) => {
-      pendingEnvRef.current = target;
-      if (envSavingRef.current) return;
+  const flushEnvPatch = useCallback(
+    async (patch: EnvSettingsPatch) => {
+      if (Object.keys(patch).length === 0) return envFlushPromiseRef.current;
+      pendingEnvPatchRef.current = {
+        ...(pendingEnvPatchRef.current ?? {}),
+        ...patch,
+      };
+      if (envSavingRef.current) return envFlushPromiseRef.current;
 
       envSavingRef.current = true;
       setEnvSaveState("saving");
       setError(null);
-      try {
-        while (pendingEnvRef.current) {
-          const current = pendingEnvRef.current;
-          pendingEnvRef.current = null;
-          const saved = await desktopApi.saveEnvSettings({
-            port: current.port,
-            host: current.host,
-            enable_ipv6: current.enable_ipv6,
-            trust_lan: current.trust_lan,
-            log_level: current.log_level,
-            quota_alert_enabled: current.quota_alert_enabled,
-            apns_enabled: current.apns_enabled,
-            live_activity_push_enabled: current.live_activity_push_enabled,
-          });
-          lastSavedPortRef.current = saved.port;
+
+      const work = (async () => {
+        try {
+          while (pendingEnvPatchRef.current) {
+            const current = pendingEnvPatchRef.current;
+            pendingEnvPatchRef.current = null;
+            const saved = await desktopApi.saveEnvSettings(current);
+            if (current.port !== undefined) {
+              lastSavedPortRef.current = saved.port;
+            }
+          }
+          setEnvSaveState("saved");
+          onEnvDirty();
+          onSaved();
+        } catch (e) {
+          setError(String(e));
+          setEnvSaveState("idle");
+        } finally {
+          envSavingRef.current = false;
         }
-        setEnvSaveState("saved");
-        onEnvDirty();
-        onSaved();
-      } catch (e) {
-        setError(String(e));
-        setEnvSaveState("idle");
-      } finally {
-        envSavingRef.current = false;
-      }
+      })();
+      envFlushPromiseRef.current = work;
+      return work;
     },
     [onSaved, onEnvDirty],
   );
 
-  const commitEnv = useCallback(
-    (next: EnvSettings, debounceMs = 0) => {
+  const commitEnvPatch = useCallback(
+    (patch: EnvSettingsPatch, debounceMs = 0) => {
+      if (!envLatestRef.current) return;
+      const next: EnvSettings = { ...envLatestRef.current, ...patch };
       setEnv(next);
       envLatestRef.current = next;
-      if (envTimerRef.current !== null) {
-        window.clearTimeout(envTimerRef.current);
-        envTimerRef.current = null;
-      }
       if (debounceMs > 0) {
+        debouncedEnvPatchRef.current = { ...debouncedEnvPatchRef.current, ...patch };
+        if (envTimerRef.current !== null) {
+          window.clearTimeout(envTimerRef.current);
+        }
         envTimerRef.current = window.setTimeout(() => {
           envTimerRef.current = null;
-          if (envLatestRef.current) {
-            void flushEnvSave(envLatestRef.current);
-          }
+          const queued = debouncedEnvPatchRef.current;
+          debouncedEnvPatchRef.current = {};
+          void flushEnvPatch(queued);
         }, debounceMs);
       } else {
-        void flushEnvSave(next);
+        const merged = { ...debouncedEnvPatchRef.current, ...patch };
+        debouncedEnvPatchRef.current = {};
+        if (envTimerRef.current !== null) {
+          window.clearTimeout(envTimerRef.current);
+          envTimerRef.current = null;
+        }
+        void flushEnvPatch(merged);
       }
     },
-    [flushEnvSave],
+    [flushEnvPatch],
   );
 
-  const savePrefsNow = useCallback(
-    async (next: AppPreferences) => {
+  const flushPrefsSave = useCallback(
+    async (target: AppPreferences) => {
+      pendingPrefsRef.current = target;
+      if (prefsSavingRef.current) return prefsFlushPromiseRef.current;
+
+      prefsSavingRef.current = true;
       setPrefsSaveState("saving");
       setError(null);
-      try {
-        const saved = await desktopApi.saveAppPreferences(next);
-        setPrefs(saved);
-        prefsLatestRef.current = saved;
-        setPrefsSaveState("saved");
-        onSaved();
-      } catch (e) {
-        setError(String(e));
-        setPrefsSaveState("idle");
-      }
+
+      const work = (async () => {
+        try {
+          while (pendingPrefsRef.current) {
+            const current = pendingPrefsRef.current;
+            pendingPrefsRef.current = null;
+            const reqSeq = prefsDraftSeqRef.current;
+            const saved = await desktopApi.saveAppPreferences(current);
+            // 仅当期间无更新输入草稿时才回写服务端结果，防止晚到响应覆盖新输入
+            if (prefsDraftSeqRef.current === reqSeq && pendingPrefsRef.current === null) {
+              setPrefs(saved);
+              prefsLatestRef.current = saved;
+            }
+          }
+          setPrefsSaveState("saved");
+          onSaved();
+        } catch (e) {
+          setError(String(e));
+          setPrefsSaveState("idle");
+        } finally {
+          prefsSavingRef.current = false;
+        }
+      })();
+      prefsFlushPromiseRef.current = work;
+      return work;
     },
     [onSaved],
   );
 
   const commitPrefs = useCallback(
     (next: AppPreferences, debounceMs = 0) => {
+      prefsDraftSeqRef.current += 1;
       setPrefs(next);
       prefsLatestRef.current = next;
       if (prefsTimerRef.current !== null) {
@@ -273,15 +309,50 @@ export function SettingsPage({
         prefsTimerRef.current = window.setTimeout(() => {
           prefsTimerRef.current = null;
           if (prefsLatestRef.current) {
-            void savePrefsNow(prefsLatestRef.current);
+            void flushPrefsSave(prefsLatestRef.current);
           }
         }, debounceMs);
       } else {
-        void savePrefsNow(next);
+        void flushPrefsSave(next);
       }
     },
-    [savePrefsNow],
+    [flushPrefsSave],
   );
+
+  useEffect(() => {
+    const drainAll = async () => {
+      const pendingPatch: EnvSettingsPatch = { ...debouncedEnvPatchRef.current };
+      debouncedEnvPatchRef.current = {};
+      if (envTimerRef.current !== null) {
+        window.clearTimeout(envTimerRef.current);
+        envTimerRef.current = null;
+      }
+      if (portTimerRef.current !== null) {
+        window.clearTimeout(portTimerRef.current);
+        portTimerRef.current = null;
+      }
+      if (debouncedPortRef.current !== null) {
+        pendingPatch.port = debouncedPortRef.current;
+        debouncedPortRef.current = null;
+      }
+      const envPromise =
+        Object.keys(pendingPatch).length > 0
+          ? flushEnvPatch(pendingPatch)
+          : envFlushPromiseRef.current;
+
+      let prefsPromise = prefsFlushPromiseRef.current;
+      if (prefsTimerRef.current !== null) {
+        window.clearTimeout(prefsTimerRef.current);
+        prefsTimerRef.current = null;
+        if (prefsLatestRef.current) {
+          prefsPromise = flushPrefsSave(prefsLatestRef.current);
+        }
+      }
+      await Promise.allSettled([envPromise, prefsPromise]);
+    };
+    onRegisterBeforeCloseFlush(drainAll);
+    return () => onRegisterBeforeCloseFlush(null);
+  }, [onRegisterBeforeCloseFlush, flushEnvPatch, flushPrefsSave]);
 
   const handleToggleAutostart = async (next: boolean) => {
     setError(null);
@@ -303,17 +374,21 @@ export function SettingsPage({
     const trimmed = raw.trim();
     const parsed = Number(trimmed);
     if (trimmed !== "" && Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+      debouncedPortRef.current = parsed;
       const next = { ...(envLatestRef.current ?? env), port: parsed };
       setEnv(next);
       envLatestRef.current = next;
       portTimerRef.current = window.setTimeout(() => {
         portTimerRef.current = null;
-        if (envLatestRef.current) {
-          void flushEnvSave(envLatestRef.current);
+        const p = debouncedPortRef.current;
+        debouncedPortRef.current = null;
+        if (p !== null) {
+          void flushEnvPatch({ port: p });
         }
       }, 450);
     } else {
       // 非法端口草稿不进入待保存状态，保持最后一次成功保存的端口值
+      debouncedPortRef.current = null;
       const reverted = { ...(envLatestRef.current ?? env), port: lastSavedPortRef.current };
       setEnv(reverted);
       envLatestRef.current = reverted;
@@ -327,6 +402,7 @@ export function SettingsPage({
       window.clearTimeout(portTimerRef.current);
       portTimerRef.current = null;
     }
+    debouncedPortRef.current = null;
     const trimmed = portInput.trim();
     const parsed = Number(trimmed);
     if (trimmed !== "" && Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
@@ -334,7 +410,7 @@ export function SettingsPage({
         const next = { ...(envLatestRef.current ?? env), port: parsed };
         setEnv(next);
         envLatestRef.current = next;
-        void flushEnvSave(next);
+        void flushEnvPatch({ port: parsed });
       }
     } else {
       const safePort = lastSavedPortRef.current;
@@ -346,13 +422,18 @@ export function SettingsPage({
   };
 
   const handleRunUpdate = async (withStopRestart: boolean) => {
+    const startPath = overviewPathRef.current;
     setApplyingUpdate(true);
     setError(null);
     try {
       const res = await onApplyUpdate(withStopRestart);
-      setApplyResult(res);
+      if (overviewPathRef.current === startPath) {
+        setApplyResult(res);
+      }
     } catch (e) {
-      setError(String(e));
+      if (overviewPathRef.current === startPath) {
+        setError(String(e));
+      }
     } finally {
       setApplyingUpdate(false);
     }
@@ -451,7 +532,7 @@ export function SettingsPage({
           {overview.ownership === "running_managed" && (
             <button
               className="btn btn-sm btn-primary"
-              disabled={busy}
+              disabled={busy || prefsSaveState === "saving"}
               onClick={() => void handleRunUpdate(true)}
             >
               停止网关并更新
@@ -478,8 +559,8 @@ export function SettingsPage({
           <span style={{ fontSize: 12.5, flex: 1 }}>{applyResult.message}</span>
           <button
             className="btn btn-sm"
-            disabled={busy}
-            onClick={() => void handleRunUpdate(false)}
+            disabled={busy || prefsSaveState === "saving"}
+            onClick={() => void handleRunUpdate(overview.ownership === "running_managed")}
           >
             重试
           </button>
@@ -567,8 +648,8 @@ export function SettingsPage({
             </button>
             <button
               className="btn btn-sm btn-primary"
-              disabled={busy}
-              onClick={() => void handleRunUpdate(false)}
+              disabled={busy || prefsSaveState === "saving"}
+              onClick={() => void handleRunUpdate(overview.ownership === "running_managed")}
             >
               <Download size={13} />
               更新到 v{updateCheck.latest_version}
@@ -635,9 +716,7 @@ export function SettingsPage({
       )}
 
       {pendingRestart &&
-        (overview?.gateway_online ||
-          (overview?.control_endpoint_unavailable &&
-            overview?.ownership === "running_managed")) && (
+        (overview?.gateway_online || overview?.control_endpoint_unavailable) && (
         <div className="banner banner-warn">
           <div className="banner-body">
             <div>
@@ -727,6 +806,7 @@ export function SettingsPage({
                 <input
                   className="input mono"
                   style={{ width: 270 }}
+                  disabled={busy || applyingUpdate}
                   placeholder={overview?.mgy_path || "留空自动探测"}
                   value={prefs.mgy_path ?? ""}
                   onChange={(e) =>
@@ -807,10 +887,10 @@ export function SettingsPage({
               style={{ width: 200 }}
               placeholder="留空为全网卡"
               value={env.host}
-              onChange={(e) => commitEnv({ ...env, host: e.target.value }, 450)}
+              onChange={(e) => commitEnvPatch({ host: e.target.value }, 450)}
               onBlur={() => {
-                if (envTimerRef.current !== null && envLatestRef.current) {
-                  commitEnv(envLatestRef.current, 0);
+                if (envTimerRef.current !== null) {
+                  commitEnvPatch({ host: envLatestRef.current?.host ?? env.host }, 0);
                 }
               }}
             />
@@ -825,7 +905,7 @@ export function SettingsPage({
               <input
                 type="checkbox"
                 checked={env.enable_ipv6}
-                onChange={(e) => commitEnv({ ...env, enable_ipv6: e.target.checked })}
+                onChange={(e) => commitEnvPatch({ enable_ipv6: e.target.checked })}
               />
               <span className="toggle-track" />
             </label>
@@ -840,7 +920,7 @@ export function SettingsPage({
               <input
                 type="checkbox"
                 checked={env.trust_lan}
-                onChange={(e) => commitEnv({ ...env, trust_lan: e.target.checked })}
+                onChange={(e) => commitEnvPatch({ trust_lan: e.target.checked })}
               />
               <span className="toggle-track" />
             </label>
@@ -857,7 +937,7 @@ export function SettingsPage({
                   key={lv}
                   type="button"
                   className={`seg-opt ${env.log_level === lv ? "active" : ""}`}
-                  onClick={() => commitEnv({ ...env, log_level: lv })}
+                  onClick={() => commitEnvPatch({ log_level: lv })}
                 >
                   {lv}
                 </button>
@@ -875,7 +955,7 @@ export function SettingsPage({
                 type="checkbox"
                 checked={env.quota_alert_enabled}
                 onChange={(e) =>
-                  commitEnv({ ...env, quota_alert_enabled: e.target.checked })
+                  commitEnvPatch({ quota_alert_enabled: e.target.checked })
                 }
               />
               <span className="toggle-track" />
@@ -894,7 +974,7 @@ export function SettingsPage({
                     type="checkbox"
                     checked={env.apns_enabled}
                     onChange={(e) =>
-                      commitEnv({ ...env, apns_enabled: e.target.checked })
+                      commitEnvPatch({ apns_enabled: e.target.checked })
                     }
                   />
                   <span className="toggle-track" />
@@ -907,8 +987,7 @@ export function SettingsPage({
                     type="checkbox"
                     checked={env.live_activity_push_enabled}
                     onChange={(e) =>
-                      commitEnv({
-                        ...env,
+                      commitEnvPatch({
                         live_activity_push_enabled: e.target.checked,
                       })
                     }

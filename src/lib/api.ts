@@ -37,7 +37,7 @@ export const desktopApi = {
     invoke<void>("revoke_device", { deviceId }),
   revokeAllDevices: () => invoke<number>("revoke_all_devices"),
   getLogs: () => invoke<LogEntry[]>("get_logs"),
-  clearLogs: () => invoke<void>("clear_logs"),
+  clearLogs: () => invoke<number>("clear_logs"),
   exportLogs: () => invoke<string>("export_logs"),
   getEnvSettings: () => invoke<EnvSettings>("get_env_settings"),
   saveEnvSettings: (patch: EnvSettingsPatch) =>

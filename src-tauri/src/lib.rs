@@ -144,8 +144,8 @@ fn get_logs(state: State<'_, AppState>) -> Vec<LogEntry> {
 }
 
 #[tauri::command]
-fn clear_logs(state: State<'_, AppState>) {
-    state.manager.clear_logs();
+fn clear_logs(state: State<'_, AppState>) -> u64 {
+    state.manager.clear_logs()
 }
 
 #[tauri::command]
@@ -165,7 +165,9 @@ fn save_env_settings_cmd(
     patch: EnvSettingsPatch,
 ) -> Result<EnvSettings, String> {
     let dir = state.manager.active_data_dir();
-    save_env_settings(&dir, &patch)
+    let saved = save_env_settings(&dir, &patch)?;
+    state.manager.mark_env_config_saved();
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -355,16 +357,55 @@ fn ensure_main_window(app: &AppHandle) {
     }
 }
 
-fn shutdown_gateway_once(
-    mgr: &Arc<GatewayManager>,
-    app: Option<&AppHandle>,
-    cleaned: &AtomicBool,
-) {
-    if cleaned.swap(true, Ordering::SeqCst) {
-        return;
+struct ShutdownState {
+    started: bool,
+    done: bool,
+}
+
+struct ShutdownCoordinator {
+    state: std::sync::Mutex<ShutdownState>,
+    cvar: std::sync::Condvar,
+}
+
+impl ShutdownCoordinator {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(ShutdownState {
+                started: false,
+                done: false,
+            }),
+            cvar: std::sync::Condvar::new(),
+        }
     }
-    mgr.cancel_pair_wait();
-    let _ = mgr.stop_managed(app);
+
+    /// 幂等协调退出清理：首次调用者执行停机并广播完成信号，并发的二次退出/原生退出等待同一完成信号
+    fn run_once(
+        &self,
+        mgr: &Arc<GatewayManager>,
+        app: Option<&AppHandle>,
+        max_wait: std::time::Duration,
+    ) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        if guard.started {
+            if !guard.done {
+                let (g, _) = self
+                    .cvar
+                    .wait_timeout_while(guard, max_wait, |s| !s.done)
+                    .unwrap();
+                return g.done;
+            }
+            return true;
+        }
+        guard.started = true;
+        drop(guard);
+
+        mgr.stop_managed_for_shutdown(app, max_wait);
+
+        let mut done_guard = self.state.lock().unwrap();
+        done_guard.done = true;
+        self.cvar.notify_all();
+        true
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -373,12 +414,13 @@ pub fn run() {
     let tray_mgr = Arc::clone(&manager);
     let startup_mgr = Arc::clone(&manager);
     let exit_mgr = Arc::clone(&manager);
+    let win_event_mgr = Arc::clone(&manager);
     let allow_exit = Arc::new(AtomicBool::new(false));
     let tray_allow_exit = Arc::clone(&allow_exit);
     let run_allow_exit = Arc::clone(&allow_exit);
-    let shutdown_cleaned = Arc::new(AtomicBool::new(false));
-    let tray_shutdown_cleaned = Arc::clone(&shutdown_cleaned);
-    let exit_shutdown_cleaned = Arc::clone(&shutdown_cleaned);
+    let shutdown_coord = Arc::new(ShutdownCoordinator::new());
+    let tray_shutdown_coord = Arc::clone(&shutdown_coord);
+    let exit_shutdown_coord = Arc::clone(&shutdown_coord);
     let minimized_launch = std::env::args().any(|a| a == "--minimized");
 
     let app = tauri::Builder::default()
@@ -393,6 +435,13 @@ pub fn run() {
             });
         }))
         .plugin(tauri_plugin_opener::init())
+        .on_window_event(move |window, event| {
+            // 原生窗口销毁会绕过 React unmount，须在 Rust 侧立即取消在途扫码配对等待子进程
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                let mgr = Arc::clone(&win_event_mgr);
+                std::thread::spawn(move || mgr.cancel_pair_wait());
+            }
+        })
         .manage(AppState { manager })
         .setup(move |app| {
             // 系统托盘右键菜单
@@ -441,7 +490,14 @@ pub fn run() {
                         "workbench" => {
                             let h = app.clone();
                             std::thread::spawn(move || {
-                                let url = mgr.get_overview(false).workbench_url;
+                                let ov = mgr.get_overview(false);
+                                let url = if !ov.workbench_url.is_empty() {
+                                    ov.workbench_url
+                                } else if let Some(first) = ov.lan_addresses.first() {
+                                    first.url.clone()
+                                } else {
+                                    return;
+                                };
                                 let _ = h.opener().open_url(url, None::<&str>);
                             });
                         }
@@ -466,9 +522,9 @@ pub fn run() {
                         "quit" => {
                             let h = app.clone();
                             let allow_flag = Arc::clone(&tray_allow_exit);
-                            let cleaned_flag = Arc::clone(&tray_shutdown_cleaned);
+                            let coord = Arc::clone(&tray_shutdown_coord);
                             std::thread::spawn(move || {
-                                shutdown_gateway_once(&mgr, Some(&h), &cleaned_flag);
+                                coord.run_once(&mgr, Some(&h), std::time::Duration::from_secs(6));
                                 allow_flag.store(true, Ordering::SeqCst);
                                 h.exit(0);
                             });
@@ -548,17 +604,15 @@ pub fn run() {
             RunEvent::Reopen { .. } => {
                 ensure_main_window(app_handle);
             }
-            // 兜底覆盖 macOS ⌘Q / Dock Quit / 系统关机等原生退出路径，限时幂等清理受管网关进程
+            // 兜底覆盖 macOS ⌘Q / Dock Quit / 系统关机等原生退出路径，确保受管子进程必定被终结并回收
             RunEvent::Exit => {
-                if !exit_shutdown_cleaned.load(Ordering::SeqCst) {
-                    let mgr = Arc::clone(&exit_mgr);
-                    let cleaned = Arc::clone(&exit_shutdown_cleaned);
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::spawn(move || {
-                        shutdown_gateway_once(&mgr, None, &cleaned);
-                        let _ = tx.send(());
-                    });
-                    let _ = rx.recv_timeout(std::time::Duration::from_secs(4));
+                let done = exit_shutdown_coord.run_once(
+                    &exit_mgr,
+                    None,
+                    std::time::Duration::from_secs(6),
+                );
+                if !done {
+                    exit_mgr.force_kill_managed_child(None);
                 }
             }
             _ => {}
