@@ -76,6 +76,25 @@ function isMacOs(): boolean {
   );
 }
 
+function normalizePathForCompare(raw: string): string {
+  const trimmed = raw.trim();
+  const stripped = trimmed.startsWith("\\\\?\\UNC\\")
+    ? `\\\\${trimmed.slice(8)}`
+    : trimmed.startsWith("\\\\?\\")
+      ? trimmed.slice(4)
+      : trimmed;
+  if (/^([a-zA-Z]:[\\/]|\\\\)/.test(stripped)) {
+    return stripped.replace(/\\/g, "/").toLowerCase();
+  }
+  return stripped;
+}
+
+function sameBinaryPath(a: string, b: string): boolean {
+  const na = normalizePathForCompare(a);
+  const nb = normalizePathForCompare(b);
+  return na.length > 0 && na === nb;
+}
+
 export function App() {
   const [tab, setTab] = useState<TabId>("overview");
   const [overview, setOverview] = useState<GatewayOverview | null>(null);
@@ -91,7 +110,10 @@ export function App() {
   const [updateCheckedAt, setUpdateCheckedAt] = useState<number>(0);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateCheckError, setUpdateCheckError] = useState<string | null>(null);
-  const [updateRecoveryError, setUpdateRecoveryError] = useState<string | null>(null);
+  const [updateRecoveryError, setUpdateRecoveryError] = useState<{
+    targetPath: string;
+    message: string;
+  } | null>(null);
   const [settingsCheckNonce, setSettingsCheckNonce] = useState(0);
 
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
@@ -430,7 +452,12 @@ export function App() {
       updateCacheKeyRef.current = expectedKey;
       setUpdateCheck(res);
       setUpdateCheckedAt(Date.now());
-      setUpdateRecoveryError(null);
+      // 仅当本次成功检查的目标与原恢复失败目标为同一可执行文件时才清除恢复失败提示，防止自动回退探测到其他安装误清告警
+      setUpdateRecoveryError((prev) =>
+        prev && res.target_path && sameBinaryPath(prev.targetPath, res.target_path)
+          ? null
+          : prev,
+      );
     } catch (e) {
       if (
         updateCheckSeqRef.current !== mySeq ||
@@ -601,9 +628,17 @@ export function App() {
         updateCheckRef.current = null;
       }
       if (res.error_code === "windows_recovery_failed") {
-        setUpdateRecoveryError(res.message);
+        setUpdateRecoveryError({
+          targetPath: expectedTargetPath || startOverviewPath,
+          message: res.message,
+        });
       } else if (res.updated || res.up_to_date) {
-        setUpdateRecoveryError(null);
+        const verifiedPath = expectedTargetPath || startOverviewPath;
+        setUpdateRecoveryError((prev) =>
+          prev && verifiedPath && sameBinaryPath(prev.targetPath, verifiedPath)
+            ? null
+            : prev,
+        );
       }
       const refreshed = await refreshOverview(false, false);
       const stillSameTarget =
@@ -876,7 +911,7 @@ export function App() {
               <div className="banner-body">
                 <div>
                   <div className="banner-title">更新中断且原 mgy 程序自动恢复失败</div>
-                  <div className="banner-desc">{updateRecoveryError}</div>
+                  <div className="banner-desc">{updateRecoveryError.message}</div>
                 </div>
               </div>
               <button

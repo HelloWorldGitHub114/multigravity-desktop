@@ -565,8 +565,8 @@ fn spawn_recoverable_quit(
     std::thread::spawn(move || {
         let abort_quit = |req_id: Option<u64>, phase: &'static str, err: String| {
             mgr.mark_quit_blocked_notice(true);
-            quit_in_progress.store(false, Ordering::SeqCst);
             let h_ui = app.clone();
+            let q_flag = Arc::clone(&quit_in_progress);
             let payload = QuitBlockedPayload {
                 req_id,
                 phase,
@@ -574,14 +574,21 @@ fn spawn_recoverable_quit(
             };
             #[cfg(target_os = "macos")]
             let reply_needed = pending_ns_reply.swap(false, Ordering::SeqCst);
-            let _ = app.run_on_main_thread(move || {
-                #[cfg(target_os = "macos")]
-                if reply_needed {
-                    macos_quit::reply_should_terminate(false);
-                }
-                ensure_main_window(&h_ui);
-                let _ = h_ui.emit("mgy-quit-blocked", payload);
-            });
+            if app
+                .run_on_main_thread(move || {
+                    #[cfg(target_os = "macos")]
+                    if reply_needed {
+                        macos_quit::reply_should_terminate(false);
+                    }
+                    ensure_main_window(&h_ui);
+                    let _ = h_ui.emit("mgy-quit-blocked", payload);
+                    // 等主线程完成 mgy-quit-blocked 派发后再释放互斥锁，防止新一轮退出抢先到达前端
+                    q_flag.store(false, Ordering::SeqCst);
+                })
+                .is_err()
+            {
+                quit_in_progress.store(false, Ordering::SeqCst);
+            }
         };
 
         // 若主窗口当前存在，先等待前端冻结编辑并确认已把最新草稿交接给 Rust，再冻结落盘

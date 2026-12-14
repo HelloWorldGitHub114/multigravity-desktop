@@ -91,7 +91,7 @@ export function SettingsPage({
   const [envLoadError, setEnvLoadError] = useState<string | null>(null);
   const [stagedHydrated, setStagedHydrated] = useState(false);
   const [hydrateError, setHydrateError] = useState<string | null>(null);
-  const [discardingDrafts, setDiscardingDrafts] = useState(false);
+  const [reloadingAfterDiscard, setReloadingAfterDiscard] = useState(false);
   const [portInput, setPortInput] = useState<string>("58900");
   const [prefs, setPrefs] = useState<AppPreferences | null>(null);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
@@ -113,7 +113,10 @@ export function SettingsPage({
   const portEditingRef = useRef<boolean>(false);
   const portRollbackTargetRef = useRef<number | null>(null);
   const stagedHydratedRef = useRef<boolean>(false);
-  const discardingDraftsRef = useRef<boolean>(false);
+  const reloadingAfterDiscardRef = useRef<boolean>(false);
+  const reloadAfterDiscardCountRef = useRef<number>(0);
+  const lastDiscardSeqRef = useRef<number>(settingsQueue.getSnapshot().discardCompletedSeq);
+  const loadSeqRef = useRef<number>(0);
   const prefsLatestRef = useRef<AppPreferences | null>(null);
   const prevCustomPathRef = useRef<string | null>(null);
   const overviewPathRef = useRef<string>("");
@@ -184,12 +187,19 @@ export function SettingsPage({
   }, [settingsQueue]);
 
   const loadAllSettings = useCallback(async () => {
+    const myLoadSeq = ++loadSeqRef.current;
+    // 若跨页签期间有放弃草稿仍在进行，必须等待其完成后再读取磁盘状态，避免重挂载页面重载并复活已放弃草稿
+    await settingsQueue.waitForDiscardIdle();
+    if (loadSeqRef.current !== myLoadSeq) return;
+
     const [envRes, prefsRes, autoRes, hydrateRes] = await Promise.allSettled([
       desktopApi.getEnvSettings(),
       desktopApi.getAppPreferences(),
       desktopApi.getAutostartEnabled(),
       settingsQueue.ensureHydrated(),
     ]);
+    if (loadSeqRef.current !== myLoadSeq) return;
+
     const hydratedOk = hydrateRes.status === "fulfilled";
     stagedHydratedRef.current = hydratedOk;
     setStagedHydrated(hydratedOk);
@@ -205,6 +215,7 @@ export function SettingsPage({
       setEnv(effectiveEnv);
       envLatestRef.current = effectiveEnv;
       lastSavedPortRef.current = envRes.value.port;
+      portRollbackTargetRef.current = null;
       setPortInput(String(effectiveEnv.port));
       setEnvLoadError(null);
     } else {
@@ -220,58 +231,43 @@ export function SettingsPage({
     if (autoRes.status === "fulfilled") {
       setAutostart(autoRes.value);
     }
-    setQueueState(settingsQueue.getSnapshot());
+    const snap = settingsQueue.getSnapshot();
+    lastDiscardSeqRef.current = snap.discardCompletedSeq;
+    setQueueState(snap);
     setPrefsLoaded(true);
   }, [settingsQueue]);
 
   useEffect(() => {
-    let active = true;
-    void Promise.allSettled([
-      desktopApi.getEnvSettings(),
-      desktopApi.getAppPreferences(),
-      desktopApi.getAutostartEnabled(),
-      settingsQueue.ensureHydrated(),
-    ]).then(([envRes, prefsRes, autoRes, hydrateRes]) => {
-      if (!active) return;
-      const hydratedOk = hydrateRes.status === "fulfilled";
-      stagedHydratedRef.current = hydratedOk;
-      setStagedHydrated(hydratedOk);
-      setHydrateError(
-        hydratedOk ? null : String(hydrateRes.reason ?? "无法读取未保存草稿状态"),
-      );
-      if (envRes.status === "fulfilled") {
-        const effectiveEnv = applyEnvOverlay(
-          envRes.value,
-          settingsQueue.getUnsavedEnvPatch(),
-        );
-        setEnv(effectiveEnv);
-        envLatestRef.current = effectiveEnv;
-        lastSavedPortRef.current = envRes.value.port;
-        setPortInput(String(effectiveEnv.port));
-        setEnvLoadError(null);
-      } else {
-        setEnvLoadError(String(envRes.reason));
-      }
-      if (prefsRes.status === "fulfilled") {
-        const effectivePrefs = settingsQueue.getUnsavedPrefs() ?? prefsRes.value;
-        setPrefs(effectivePrefs);
-        prefsLatestRef.current = effectivePrefs;
-      } else {
-        setError(String(prefsRes.reason));
-      }
-      if (autoRes.status === "fulfilled") {
-        setAutostart(autoRes.value);
-      }
-      setQueueState(settingsQueue.getSnapshot());
-      setPrefsLoaded(true);
-    });
-
+    void loadAllSettings();
     return () => {
-      active = false;
+      loadSeqRef.current += 1;
       // 切页时把防抖草稿立即交由应用级串行队列落盘，不绕过队列也不解除窗口关闭落盘保护
       settingsQueue.flushDebouncedToQueue();
     };
-  }, [settingsQueue]);
+  }, [loadAllSettings, settingsQueue]);
+
+  // 若挂在应用级队列中的放弃操作在本页签存活期间完成（含跨页签切回后完成），自动重载干净的磁盘快照
+  useEffect(() => {
+    if (
+      !queueState.discarding &&
+      queueState.discardCompletedSeq !== lastDiscardSeqRef.current
+    ) {
+      lastDiscardSeqRef.current = queueState.discardCompletedSeq;
+      reloadAfterDiscardCountRef.current += 1;
+      reloadingAfterDiscardRef.current = true;
+      setReloadingAfterDiscard(true);
+      void loadAllSettings().finally(() => {
+        reloadAfterDiscardCountRef.current = Math.max(
+          0,
+          reloadAfterDiscardCountRef.current - 1,
+        );
+        if (reloadAfterDiscardCountRef.current === 0) {
+          reloadingAfterDiscardRef.current = false;
+          setReloadingAfterDiscard(false);
+        }
+      });
+    }
+  }, [queueState.discarding, queueState.discardCompletedSeq, loadAllSettings]);
 
   const supportsUpdateV1 = Boolean(
     overview?.mgy_found && overview?.capabilities.includes("update.v1"),
@@ -318,14 +314,18 @@ export function SettingsPage({
     });
   }, [overview?.mgy_path, overview?.mgy_version]);
 
+  const isEditingLockedNow = useCallback(
+    () =>
+      !stagedHydratedRef.current ||
+      settingsQueue.isDiscarding() ||
+      reloadingAfterDiscardRef.current ||
+      settingsQueue.isFrozenForQuit(),
+    [settingsQueue],
+  );
+
   const commitEnvPatch = useCallback(
     (patch: EnvSettingsPatch, debounceMs = 0) => {
-      if (
-        !envLatestRef.current ||
-        !stagedHydratedRef.current ||
-        discardingDraftsRef.current ||
-        settingsQueue.isFrozenForQuit()
-      ) {
+      if (!envLatestRef.current || isEditingLockedNow()) {
         return;
       }
       const next: EnvSettings = { ...envLatestRef.current, ...patch };
@@ -333,26 +333,25 @@ export function SettingsPage({
       envLatestRef.current = next;
       settingsQueue.scheduleEnvPatch(patch, debounceMs);
     },
-    [settingsQueue],
+    [settingsQueue, isEditingLockedNow],
   );
 
   const commitPrefs = useCallback(
     (next: AppPreferences, debounceMs = 0) => {
-      if (
-        !stagedHydratedRef.current ||
-        discardingDraftsRef.current ||
-        settingsQueue.isFrozenForQuit()
-      ) {
+      if (isEditingLockedNow()) {
         return;
       }
       setPrefs(next);
       prefsLatestRef.current = next;
       settingsQueue.schedulePrefs(next, debounceMs);
     },
-    [settingsQueue],
+    [settingsQueue, isEditingLockedNow],
   );
 
   const handleToggleAutostart = async (next: boolean) => {
+    if (isEditingLockedNow()) {
+      return;
+    }
     setError(null);
     try {
       const actual = await desktopApi.setAutostartEnabled(next);
@@ -363,12 +362,7 @@ export function SettingsPage({
   };
 
   const handlePortChange = (raw: string) => {
-    if (
-      !env ||
-      !stagedHydratedRef.current ||
-      discardingDraftsRef.current ||
-      settingsQueue.isFrozenForQuit()
-    ) {
+    if (!env || isEditingLockedNow()) {
       return;
     }
     portEditingRef.current = true;
@@ -396,12 +390,7 @@ export function SettingsPage({
 
   const handlePortBlur = () => {
     portEditingRef.current = false;
-    if (
-      !env ||
-      !stagedHydratedRef.current ||
-      discardingDraftsRef.current ||
-      settingsQueue.isFrozenForQuit()
-    ) {
+    if (!env || isEditingLockedNow()) {
       return;
     }
     const hadPortTimer = settingsQueue.hasDebouncedPort();
@@ -459,8 +448,9 @@ export function SettingsPage({
 
   const handleDiscardFailedDrafts = async () => {
     setError(null);
-    discardingDraftsRef.current = true;
-    setDiscardingDrafts(true);
+    reloadAfterDiscardCountRef.current += 1;
+    reloadingAfterDiscardRef.current = true;
+    setReloadingAfterDiscard(true);
     try {
       try {
         await settingsQueue.discardFailedDrafts();
@@ -468,29 +458,17 @@ export function SettingsPage({
         setError(`放弃未保存更改失败：${String(e)}`);
         return;
       }
-      const [envRes, prefsRes] = await Promise.allSettled([
-        desktopApi.getEnvSettings(),
-        desktopApi.getAppPreferences(),
-      ]);
-      if (envRes.status === "fulfilled") {
-        const effectiveEnv = applyEnvOverlay(
-          envRes.value,
-          settingsQueue.getUnsavedEnvPatch(),
-        );
-        setEnv(effectiveEnv);
-        envLatestRef.current = effectiveEnv;
-        lastSavedPortRef.current = envRes.value.port;
-        portRollbackTargetRef.current = null;
-        setPortInput(String(effectiveEnv.port));
-      }
-      if (prefsRes.status === "fulfilled") {
-        const effectivePrefs = settingsQueue.getUnsavedPrefs() ?? prefsRes.value;
-        setPrefs(effectivePrefs);
-        prefsLatestRef.current = effectivePrefs;
-      }
+      lastDiscardSeqRef.current = settingsQueue.getSnapshot().discardCompletedSeq;
+      await loadAllSettings();
     } finally {
-      discardingDraftsRef.current = false;
-      setDiscardingDrafts(false);
+      reloadAfterDiscardCountRef.current = Math.max(
+        0,
+        reloadAfterDiscardCountRef.current - 1,
+      );
+      if (reloadAfterDiscardCountRef.current === 0) {
+        reloadingAfterDiscardRef.current = false;
+        setReloadingAfterDiscard(false);
+      }
     }
   };
 
@@ -787,7 +765,8 @@ export function SettingsPage({
   };
 
   const combinedError = error || queueState.prefsError || queueState.envError;
-  const editLocked = !stagedHydrated || discardingDrafts || queueState.frozenForQuit;
+  const discardingBusy = queueState.discarding || reloadingAfterDiscard;
+  const editLocked = !stagedHydrated || discardingBusy || queueState.frozenForQuit;
 
   return (
     <div>
@@ -817,14 +796,14 @@ export function SettingsPage({
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <button
                 className="btn btn-sm btn-ghost"
-                disabled={discardingDrafts || queueState.frozenForQuit}
+                disabled={discardingBusy || queueState.frozenForQuit}
                 onClick={() => void handleDiscardFailedDrafts()}
               >
-                {discardingDrafts ? "正在放弃…" : "放弃未保存更改"}
+                {discardingBusy ? "正在放弃…" : "放弃未保存更改"}
               </button>
               <button
                 className="btn btn-sm"
-                disabled={discardingDrafts || queueState.frozenForQuit}
+                disabled={discardingBusy || queueState.frozenForQuit}
                 onClick={() => {
                   if (queueState.hasFailedPrefs) {
                     void settingsQueue.retryPrefsSave().catch(() => {});
@@ -897,6 +876,7 @@ export function SettingsPage({
             <label className="toggle">
               <input
                 type="checkbox"
+                disabled={editLocked}
                 checked={autostart}
                 onChange={(e) => void handleToggleAutostart(e.target.checked)}
               />

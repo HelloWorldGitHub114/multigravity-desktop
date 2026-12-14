@@ -11,6 +11,29 @@ export type SaveState = "idle" | "saving" | "saved" | "error";
 
 type StageSyncOutcome = "synced" | "superseded" | "error";
 
+type EnvFieldKey =
+  | "port"
+  | "host"
+  | "enable_ipv6"
+  | "trust_lan"
+  | "log_level"
+  | "quota_alert_enabled"
+  | "apns_enabled"
+  | "live_activity_push_enabled";
+
+type EnvFieldGenMap = Partial<Record<EnvFieldKey, number>>;
+
+const ENV_FIELD_KEYS: readonly EnvFieldKey[] = [
+  "port",
+  "host",
+  "enable_ipv6",
+  "trust_lan",
+  "log_level",
+  "quota_alert_enabled",
+  "apns_enabled",
+  "live_activity_push_enabled",
+];
+
 export interface SettingsQueueSnapshot {
   envSaveState: SaveState;
   prefsSaveState: SaveState;
@@ -19,6 +42,8 @@ export interface SettingsQueueSnapshot {
   hasFailedEnv: boolean;
   hasFailedPrefs: boolean;
   frozenForQuit: boolean;
+  discarding: boolean;
+  discardCompletedSeq: number;
 }
 
 interface Callbacks {
@@ -63,21 +88,82 @@ function omitPortKey(patch: EnvSettingsPatch | null): EnvSettingsPatch | null {
   return normalizeEnvPatch(next);
 }
 
+function omitPortGen(gens: EnvFieldGenMap): EnvFieldGenMap {
+  if (gens.port === undefined) return gens;
+  const next: EnvFieldGenMap = { ...gens };
+  delete next.port;
+  return next;
+}
+
+function stampEnvGens(patch: EnvSettingsPatch, gen: number): EnvFieldGenMap {
+  const gens: EnvFieldGenMap = {};
+  for (const key of ENV_FIELD_KEYS) {
+    if (patch[key] != null) {
+      gens[key] = gen;
+    }
+  }
+  return gens;
+}
+
+/** 按单调编辑代际逐字段合并多层 .env 补丁：较新代际始终优先，同代际时靠后图层覆盖靠前图层 */
+function mergeEnvLayersByGen(
+  ...layers: Array<{ patch: EnvSettingsPatch | null | undefined; gens: EnvFieldGenMap }>
+): { patch: EnvSettingsPatch | null; gens: EnvFieldGenMap } {
+  const out: EnvSettingsPatch = {};
+  const outGens: EnvFieldGenMap = {};
+  for (const layer of layers) {
+    const p = layer.patch;
+    if (!p) continue;
+    for (const key of ENV_FIELD_KEYS) {
+      const val = p[key];
+      if (val == null) continue;
+      const g = layer.gens[key] ?? 0;
+      const prevG = outGens[key];
+      if (prevG === undefined || g >= prevG) {
+        (out as Record<string, unknown>)[key] = val;
+        outGens[key] = g;
+      }
+    }
+  }
+  return { patch: normalizeEnvPatch(out), gens: outGens };
+}
+
+function pickLatestPrefs(
+  ...candidates: Array<{ prefs: AppPreferences | null; gen: number }>
+): { prefs: AppPreferences | null; gen: number } {
+  let best: AppPreferences | null = null;
+  let bestGen = -1;
+  for (const item of candidates) {
+    if (!item.prefs) continue;
+    if (best === null || item.gen >= bestGen) {
+      best = item.prefs;
+      bestGen = item.gen;
+    }
+  }
+  return { prefs: best, gen: best === null ? 0 : bestGen };
+}
+
 /**
  * 应用级设置持久化队列（生命周期高于设置页签）：
- * 1. 串行化 .env 局部补丁与桌面端偏好保存，每次保存与暂存均携带文档会话 ID 与单调代际；
+ * 1. 按字段级/对象级单调编辑代际合并防抖、排队、在途与失败草稿，确保旧请求失败绝不覆盖较新编辑；
  * 2. 强制等待 Rust 原生草稿恢复完成后才允许向上游同步暂存，防止退出或早期同步误擦未恢复草稿；
- * 3. 将放弃草稿与双路保存循环串行化并按快照代际精确绑定，避免并发编辑复活旧值或误清较新失败；
- * 4. 退出受阻解冻时将冻结防抖缓冲与 Rust 落盘结果统一对账，确保失败项可重试、可彻底放弃。
+ * 3. 严格按退出请求 ID 隔离冻结/解冻与原生对账，并在解冻前完成部分成功项的磁盘回读；
+ * 4. 将放弃草稿进度与完成序号纳入应用级快照，确保跨页签卸载重挂载期间绝不会重载并复活已放弃值。
  */
 export class SettingsSaveQueue {
+  private envEditSeq = 0;
   private envTimer: number | null = null;
   private portTimer: number | null = null;
   private debouncedEnvPatch: EnvSettingsPatch = {};
+  private debouncedEnvGens: EnvFieldGenMap = {};
   private debouncedPort: number | null = null;
+  private debouncedPortGen = 0;
   private inFlightEnvPatch: EnvSettingsPatch | null = null;
+  private inFlightEnvGens: EnvFieldGenMap = {};
   private pendingEnvPatch: EnvSettingsPatch | null = null;
+  private pendingEnvGens: EnvFieldGenMap = {};
   private failedEnvPatch: EnvSettingsPatch | null = null;
+  private failedEnvGens: EnvFieldGenMap = {};
   private envFailedEpoch = 0;
   private envSaving = false;
   private envLoopPromise: Promise<void> = Promise.resolve();
@@ -90,9 +176,13 @@ export class SettingsSaveQueue {
 
   private prefsTimer: number | null = null;
   private debouncedPrefs: AppPreferences | null = null;
+  private debouncedPrefsGen = 0;
   private inFlightPrefs: AppPreferences | null = null;
+  private inFlightPrefsGen = 0;
   private pendingPrefs: AppPreferences | null = null;
+  private pendingPrefsGen = 0;
   private failedPrefs: AppPreferences | null = null;
+  private failedPrefsGen = 0;
   private prefsFailedEpoch = 0;
   private prefsSaving = false;
   private prefsLoopPromise: Promise<void> = Promise.resolve();
@@ -107,6 +197,7 @@ export class SettingsSaveQueue {
   private discardInProgress: Promise<void> | null = null;
   private discardingEnvEpoch: number | null = null;
   private discardingPrefsEpoch: number | null = null;
+  private discardCompletedSeq = 0;
 
   private frozenForQuit = false;
   private activeQuitReqId: number | null = null;
@@ -138,11 +229,27 @@ export class SettingsSaveQueue {
       hasFailedEnv: this.failedEnvPatch !== null,
       hasFailedPrefs: this.failedPrefs !== null,
       frozenForQuit: this.frozenForQuit,
+      discarding: this.discardInProgress !== null,
+      discardCompletedSeq: this.discardCompletedSeq,
     };
   }
 
   isFrozenForQuit(): boolean {
     return this.frozenForQuit;
+  }
+
+  isDiscarding(): boolean {
+    return this.discardInProgress !== null;
+  }
+
+  async waitForDiscardIdle(): Promise<void> {
+    while (this.discardInProgress !== null) {
+      const current = this.discardInProgress;
+      await current.catch(() => {});
+      if (this.discardInProgress === current) {
+        break;
+      }
+    }
   }
 
   hasPendingWork(): boolean {
@@ -170,12 +277,12 @@ export class SettingsSaveQueue {
   }
 
   getUnsavedPrefs(): AppPreferences | null {
-    return (
-      this.debouncedPrefs ??
-      this.pendingPrefs ??
-      this.inFlightPrefs ??
-      this.failedPrefs
-    );
+    return pickLatestPrefs(
+      { prefs: this.failedPrefs, gen: this.failedPrefsGen },
+      { prefs: this.inFlightPrefs, gen: this.inFlightPrefsGen },
+      { prefs: this.pendingPrefs, gen: this.pendingPrefsGen },
+      { prefs: this.debouncedPrefs, gen: this.debouncedPrefsGen },
+    ).prefs;
   }
 
   /** 原生退出准备阶段冻结前端新编辑并停掉防抖定时器，绑定当前退出请求 ID 并通知 UI 禁用编辑控件 */
@@ -237,38 +344,54 @@ export class SettingsSaveQueue {
     }
   }
 
-  /** 将已停掉定时器的冻结防抖缓冲迁移到失败草稿态，避免成为无定时器的残留缓冲 */
+  /** 将已停掉定时器的冻结防抖缓冲按原编辑代际迁移到失败草稿区，避免成为无定时器残留缓冲或被旧在途请求覆盖 */
   private promoteFrozenDebouncedToFailed(reason: string): boolean {
     let changed = false;
-    const frozenEnv = normalizeEnvPatch({
-      ...(this.envTimer === null ? this.debouncedEnvPatch : {}),
-      ...(this.portTimer === null && this.debouncedPort !== null
-        ? { port: this.debouncedPort }
-        : {}),
-    });
+    const frozenEnvLayers: Array<{ patch: EnvSettingsPatch | null; gens: EnvFieldGenMap }> = [];
     if (this.envTimer === null && Object.keys(this.debouncedEnvPatch).length > 0) {
+      frozenEnvLayers.push({
+        patch: this.debouncedEnvPatch,
+        gens: this.debouncedEnvGens,
+      });
       this.debouncedEnvPatch = {};
+      this.debouncedEnvGens = {};
       changed = true;
     }
     if (this.portTimer === null && this.debouncedPort !== null) {
+      frozenEnvLayers.push({
+        patch: { port: this.debouncedPort },
+        gens: { port: this.debouncedPortGen },
+      });
       this.debouncedPort = null;
+      this.debouncedPortGen = 0;
       changed = true;
     }
-    if (frozenEnv) {
-      this.failedEnvPatch = {
-        ...(this.failedEnvPatch ?? {}),
-        ...frozenEnv,
-      };
-      this.envFailedEpoch += 1;
-      this.envError = this.envError ?? reason;
-      this.envSaveState = "error";
-      changed = true;
+    if (frozenEnvLayers.length > 0) {
+      const merged = mergeEnvLayersByGen(
+        { patch: this.failedEnvPatch, gens: this.failedEnvGens },
+        ...frozenEnvLayers,
+      );
+      if (merged.patch) {
+        this.failedEnvPatch = merged.patch;
+        this.failedEnvGens = merged.gens;
+        this.envFailedEpoch += 1;
+        this.envError = this.envError ?? reason;
+        this.envSaveState = "error";
+        changed = true;
+      }
     }
 
     if (this.prefsTimer === null && this.debouncedPrefs !== null) {
       const frozenPrefs = this.debouncedPrefs;
+      const frozenGen = this.debouncedPrefsGen;
       this.debouncedPrefs = null;
-      this.failedPrefs = frozenPrefs;
+      this.debouncedPrefsGen = 0;
+      const chosen = pickLatestPrefs(
+        { prefs: this.failedPrefs, gen: this.failedPrefsGen },
+        { prefs: frozenPrefs, gen: frozenGen },
+      );
+      this.failedPrefs = chosen.prefs;
+      this.failedPrefsGen = chosen.gen;
       this.prefsFailedEpoch += 1;
       this.prefsError = this.prefsError ?? reason;
       this.prefsSaveState = "error";
@@ -314,23 +437,27 @@ export class SettingsSaveQueue {
   }
 
   /**
-   * 收到原生退出受阻事件时严格按阶段与请求 ID 处置：
-   * - prepare_timeout：作废迟到的握手并保留前端最新草稿，绝不用旧原生草稿覆盖用户输入；
-   * - native_flush_failed：仅对已确认交接且实际执行过原生落盘的同一请求执行权威对账。
+   * 收到原生退出受阻事件时严格按阶段与当前活跃请求 ID 处置：
+   * - 旧请求迟到事件绝不会解除新请求的冻结或修改新请求状态；
+   * - prepare_timeout 保留前端最新草稿并作废迟到握手；
+   * - native_flush_failed 仅对匹配请求执行权威对账，并在解冻前同步完成已落盘项的磁盘回读。
    */
   async reconcileAfterQuitBlocked(
     payload?: QuitBlockedPayload,
   ): Promise<StagedSettingsView> {
     const reqId = payload?.req_id ?? null;
     const phase = payload?.phase ?? "native_flush_failed";
+    const matchesCurrentQuit = () =>
+      reqId === null || this.activeQuitReqId === reqId;
 
     if (phase === "prepare_timeout") {
       if (reqId !== null) {
         this.abortedQuitReqIds.add(reqId);
       }
-      const isActive =
-        reqId === null || this.activeQuitReqId === reqId || this.frozenForQuit;
-      if (isActive) {
+      if (!matchesCurrentQuit()) {
+        return this.lastHydratedView;
+      }
+      if (this.frozenForQuit) {
         this.promoteFrozenDebouncedToFailed(
           payload?.reason || "前台设置草稿交接超时，已保留当前修改，请重试保存。",
         );
@@ -344,12 +471,20 @@ export class SettingsSaveQueue {
       return this.lastHydratedView;
     }
 
+    if (!matchesCurrentQuit()) {
+      return this.lastHydratedView;
+    }
+
     const canAuthoritativeReconcile =
       this.frozenForQuit &&
       (reqId === null || this.handedOffQuitReqId === reqId);
 
     try {
       const staged = await desktopApi.getStagedSettings();
+      if (!matchesCurrentQuit()) {
+        return staged;
+      }
+
       if (canAuthoritativeReconcile) {
         const hadFrozenEnv =
           Object.keys(this.debouncedEnvPatch).length > 0 ||
@@ -359,37 +494,64 @@ export class SettingsSaveQueue {
           this.debouncedPrefs !== null || this.failedPrefs !== null;
         this.clearDebounceTimersOnly();
         this.debouncedEnvPatch = {};
+        this.debouncedEnvGens = {};
         this.debouncedPort = null;
+        this.debouncedPortGen = 0;
         this.debouncedPrefs = null;
+        this.debouncedPrefsGen = 0;
         this.mergeStagedFromNative(staged, true);
+
+        // 在保持冻结期间先完成已原生落盘部分的磁盘回读，并核对请求 ID 与编辑代际，防止延迟回读覆盖解冻后的新输入
+        const reloadTasks: Promise<void>[] = [];
         if (hadFrozenEnv && normalizeEnvPatch(staged.env_patch) === null) {
-          void desktopApi
-            .getEnvSettings()
-            .then((saved) => this.callbacks.onEnvSaved(saved))
-            .catch(() => {});
+          reloadTasks.push(
+            desktopApi
+              .getEnvSettings()
+              .then((saved) => {
+                if (matchesCurrentQuit()) {
+                  this.callbacks.onEnvSaved(saved);
+                }
+              })
+              .catch(() => {}),
+          );
         }
         if (hadFrozenPrefs && staged.prefs === null) {
-          void desktopApi
-            .getAppPreferences()
-            .then((saved) => this.callbacks.onPrefsSaved(saved, true))
-            .catch(() => {});
+          const preReadPrefsGen = this.prefsWriteGen;
+          reloadTasks.push(
+            desktopApi
+              .getAppPreferences()
+              .then((saved) => {
+                if (!matchesCurrentQuit()) return;
+                const isLatest =
+                  this.prefsWriteGen === preReadPrefsGen &&
+                  this.getUnsavedPrefs() === null;
+                this.callbacks.onPrefsSaved(saved, isLatest);
+              })
+              .catch(() => {}),
+          );
+        }
+        if (reloadTasks.length > 0) {
+          await Promise.allSettled(reloadTasks);
         }
       } else {
         this.mergeStagedFromNative(staged, false);
       }
-      this.hydrated = true;
-      this.lastHydratedView = staged;
-      this.hydratePromise = Promise.resolve(staged);
+
+      if (matchesCurrentQuit()) {
+        this.hydrated = true;
+        this.lastHydratedView = staged;
+        this.hydratePromise = Promise.resolve(staged);
+      }
       return staged;
     } catch {
-      if (canAuthoritativeReconcile) {
+      if (canAuthoritativeReconcile && matchesCurrentQuit()) {
         this.promoteFrozenDebouncedToFailed(
           "退出时部分设置未保存，且读取原生暂存状态失败，请重试保存或放弃更改。",
         );
       }
       return EMPTY_STAGED;
     } finally {
-      if (canAuthoritativeReconcile || reqId === null || this.activeQuitReqId === reqId) {
+      if (matchesCurrentQuit() && (canAuthoritativeReconcile || reqId === null || this.activeQuitReqId === reqId)) {
         this.activeQuitReqId = null;
         this.handedOffQuitReqId = null;
         this.frozenForQuit = false;
@@ -406,9 +568,18 @@ export class SettingsSaveQueue {
       (this.portTimer === null && this.debouncedPort !== null) ||
       (this.prefsTimer === null && this.debouncedPrefs !== null);
     if (hasOrphanedDebounced) {
-      if (this.envTimer === null) this.debouncedEnvPatch = {};
-      if (this.portTimer === null) this.debouncedPort = null;
-      if (this.prefsTimer === null) this.debouncedPrefs = null;
+      if (this.envTimer === null) {
+        this.debouncedEnvPatch = {};
+        this.debouncedEnvGens = {};
+      }
+      if (this.portTimer === null) {
+        this.debouncedPort = null;
+        this.debouncedPortGen = 0;
+      }
+      if (this.prefsTimer === null) {
+        this.debouncedPrefs = null;
+        this.debouncedPrefsGen = 0;
+      }
     }
     this.mergeStagedFromNative(staged, hasOrphanedDebounced);
     this.hydrated = true;
@@ -424,13 +595,17 @@ export class SettingsSaveQueue {
     let changed = false;
     const cleanPatch = normalizeEnvPatch(staged.env_patch);
     if (cleanPatch) {
-      const merged: EnvSettingsPatch = authoritativeReconcile
-        ? { ...cleanPatch }
-        : {
-            ...cleanPatch,
-            ...(this.failedEnvPatch ?? {}),
-          };
-      this.failedEnvPatch = merged;
+      if (authoritativeReconcile) {
+        this.failedEnvPatch = { ...cleanPatch };
+        this.failedEnvGens = {};
+      } else {
+        const merged = mergeEnvLayersByGen(
+          { patch: cleanPatch, gens: {} },
+          { patch: this.failedEnvPatch, gens: this.failedEnvGens },
+        );
+        this.failedEnvPatch = merged.patch;
+        this.failedEnvGens = merged.gens;
+      }
       this.envFailedEpoch += 1;
       if (staged.env_error) {
         this.envError = staged.env_error;
@@ -444,6 +619,7 @@ export class SettingsSaveQueue {
       if (!this.envSaving && this.pendingEnvPatch === null) {
         if (this.failedEnvPatch !== null || this.envError !== null) {
           this.failedEnvPatch = null;
+          this.failedEnvGens = {};
           this.envError = null;
           this.envSaveState = "idle";
           changed = true;
@@ -460,6 +636,7 @@ export class SettingsSaveQueue {
       const anyLocalUnsavedPrefs = this.getUnsavedPrefs();
       if (authoritativeReconcile || anyLocalUnsavedPrefs === null) {
         this.failedPrefs = staged.prefs;
+        this.failedPrefsGen = 0;
         this.prefsFailedEpoch += 1;
         if (staged.prefs_error) {
           this.prefsError = staged.prefs_error;
@@ -474,6 +651,7 @@ export class SettingsSaveQueue {
       if (!this.prefsSaving && this.pendingPrefs === null) {
         if (this.failedPrefs !== null || this.prefsError !== null) {
           this.failedPrefs = null;
+          this.failedPrefsGen = 0;
           this.prefsError = null;
           this.prefsSaveState = "idle";
           changed = true;
@@ -492,8 +670,8 @@ export class SettingsSaveQueue {
 
   /**
    * 放弃失败草稿：
-   * 1. 与双路保存循环及暂存链严格串行化，防止并发编辑复活旧失败字段；
-   * 2. 绑定本次放弃对应的失败快照代际（epoch），仅在原生 IPC 成功且快照未被较新失败替换时才清除本地失败态。
+   * 1. 与双路保存循环及暂存链严格串行化，并通过快照向全应用广播 discarding 状态（跨页签挂载仍保持锁定）；
+   * 2. 绑定本次放弃对应的失败快照代际（epoch），仅在原生 IPC 成功且快照未被较新失败替换时才清除本地失败态并推进完成序号。
    */
   async discardFailedDrafts(): Promise<void> {
     const snapEnvEpoch = this.failedEnvPatch !== null ? this.envFailedEpoch : null;
@@ -523,18 +701,25 @@ export class SettingsSaveQueue {
         const prefsMatchesSnapshot =
           snapPrefsEpoch !== null && this.prefsFailedEpoch === snapPrefsEpoch;
 
-        const remainingEnv = normalizeEnvPatch({
-          ...(!envMatchesSnapshot ? (this.failedEnvPatch ?? {}) : {}),
-          ...(this.inFlightEnvPatch ?? {}),
-          ...(this.pendingEnvPatch ?? {}),
-          ...this.debouncedEnvPatch,
-          ...(this.debouncedPort !== null ? { port: this.debouncedPort } : {}),
-        });
-        const remainingPrefs =
-          this.debouncedPrefs ??
-          this.pendingPrefs ??
-          this.inFlightPrefs ??
-          (!prefsMatchesSnapshot ? this.failedPrefs : null);
+        const remainingEnv = mergeEnvLayersByGen(
+          !envMatchesSnapshot
+            ? { patch: this.failedEnvPatch, gens: this.failedEnvGens }
+            : { patch: null, gens: {} },
+          { patch: this.inFlightEnvPatch, gens: this.inFlightEnvGens },
+          { patch: this.pendingEnvPatch, gens: this.pendingEnvGens },
+          { patch: this.debouncedEnvPatch, gens: this.debouncedEnvGens },
+          this.debouncedPort !== null
+            ? { patch: { port: this.debouncedPort }, gens: { port: this.debouncedPortGen } }
+            : { patch: null, gens: {} },
+        ).patch;
+        const remainingPrefs = pickLatestPrefs(
+          !prefsMatchesSnapshot
+            ? { prefs: this.failedPrefs, gen: this.failedPrefsGen }
+            : { prefs: null, gen: 0 },
+          { prefs: this.inFlightPrefs, gen: this.inFlightPrefsGen },
+          { prefs: this.pendingPrefs, gen: this.pendingPrefsGen },
+          { prefs: this.debouncedPrefs, gen: this.debouncedPrefsGen },
+        ).prefs;
 
         if (remainingEnv === null && remainingPrefs === null) {
           await desktopApi.discardStagedSettings(ws, envGen, prefsGen);
@@ -546,6 +731,7 @@ export class SettingsSaveQueue {
         // 仅在原生 IPC 明确成功后，且仅清理属于本次快照代际的失败草稿
         if (snapEnvEpoch !== null && this.envFailedEpoch === snapEnvEpoch) {
           this.failedEnvPatch = null;
+          this.failedEnvGens = {};
           this.envError = null;
           if (!this.envSaving && this.pendingEnvPatch === null) {
             this.envSaveState = "idle";
@@ -553,6 +739,7 @@ export class SettingsSaveQueue {
         }
         if (snapPrefsEpoch !== null && this.prefsFailedEpoch === snapPrefsEpoch) {
           this.failedPrefs = null;
+          this.failedPrefsGen = 0;
           this.prefsError = null;
           if (!this.prefsSaving && this.pendingPrefs === null) {
             this.prefsSaveState = "idle";
@@ -560,19 +747,21 @@ export class SettingsSaveQueue {
         }
         this.ackedEnvStageGen = Math.max(this.ackedEnvStageGen, envGen);
         this.ackedPrefsStageGen = Math.max(this.ackedPrefsStageGen, prefsGen);
-        this.emit();
+        this.discardCompletedSeq += 1;
       } finally {
         if (this.discardInProgress === discardOp) {
           this.discardInProgress = null;
           this.discardingEnvEpoch = null;
           this.discardingPrefsEpoch = null;
         }
+        this.emit();
       }
     });
 
     this.discardInProgress = discardOp;
     this.discardingEnvEpoch = snapEnvEpoch;
     this.discardingPrefsEpoch = snapPrefsEpoch;
+    this.emit();
     const swallowedForChain = discardOp.catch(() => {});
     this.stageEnvChain = swallowedForChain;
     this.stagePrefsChain = swallowedForChain;
@@ -584,16 +773,15 @@ export class SettingsSaveQueue {
   }
 
   private buildUnsavedEnvPatch(): EnvSettingsPatch | null {
-    const merged: EnvSettingsPatch = {
-      ...(this.failedEnvPatch ?? {}),
-      ...(this.inFlightEnvPatch ?? {}),
-      ...(this.pendingEnvPatch ?? {}),
-      ...this.debouncedEnvPatch,
-    };
-    if (this.debouncedPort !== null) {
-      merged.port = this.debouncedPort;
-    }
-    return normalizeEnvPatch(merged);
+    return mergeEnvLayersByGen(
+      { patch: this.failedEnvPatch, gens: this.failedEnvGens },
+      { patch: this.inFlightEnvPatch, gens: this.inFlightEnvGens },
+      { patch: this.pendingEnvPatch, gens: this.pendingEnvGens },
+      { patch: this.debouncedEnvPatch, gens: this.debouncedEnvGens },
+      this.debouncedPort !== null
+        ? { patch: { port: this.debouncedPort }, gens: { port: this.debouncedPortGen } }
+        : { patch: null, gens: {} },
+    ).patch;
   }
 
   private syncStagedEnv(): Promise<StageSyncOutcome> {
@@ -702,11 +890,18 @@ export class SettingsSaveQueue {
   }
 
   scheduleEnvPatch(patch: EnvSettingsPatch, debounceMs = 0) {
-    if (this.frozenForQuit) return;
+    if (this.frozenForQuit || this.discardInProgress !== null) return;
     const clean = normalizeEnvPatch(patch);
     if (!clean) return;
+    const gen = ++this.envEditSeq;
+    const gens = stampEnvGens(clean, gen);
     if (debounceMs > 0) {
-      this.debouncedEnvPatch = { ...this.debouncedEnvPatch, ...clean };
+      const merged = mergeEnvLayersByGen(
+        { patch: this.debouncedEnvPatch, gens: this.debouncedEnvGens },
+        { patch: clean, gens },
+      );
+      this.debouncedEnvPatch = merged.patch ?? {};
+      this.debouncedEnvGens = merged.gens;
       if (this.envTimer !== null) {
         window.clearTimeout(this.envTimer);
       }
@@ -715,53 +910,63 @@ export class SettingsSaveQueue {
         this.envTimer = null;
         if (this.frozenForQuit) return;
         const queued = this.debouncedEnvPatch;
+        const queuedGens = this.debouncedEnvGens;
         this.debouncedEnvPatch = {};
+        this.debouncedEnvGens = {};
         if (Object.keys(queued).length > 0) {
-          void this.enqueueEnvPatch(queued).catch(() => {});
+          void this.enqueueEnvPatch(queued, queuedGens).catch(() => {});
         }
       }, debounceMs);
     } else {
-      const merged: EnvSettingsPatch = {
-        ...this.debouncedEnvPatch,
-        ...clean,
-      };
+      const merged = mergeEnvLayersByGen(
+        { patch: this.debouncedEnvPatch, gens: this.debouncedEnvGens },
+        { patch: clean, gens },
+      );
       this.debouncedEnvPatch = {};
+      this.debouncedEnvGens = {};
       if (this.envTimer !== null) {
         window.clearTimeout(this.envTimer);
         this.envTimer = null;
       }
-      void this.enqueueEnvPatch(merged).catch(() => {});
+      if (merged.patch) {
+        void this.enqueueEnvPatch(merged.patch, merged.gens).catch(() => {});
+      }
     }
   }
 
   schedulePort(port: number, debounceMs = 450) {
-    if (this.frozenForQuit) return;
+    if (this.frozenForQuit || this.discardInProgress !== null) return;
+    const gen = ++this.envEditSeq;
     if (this.portTimer !== null) {
       window.clearTimeout(this.portTimer);
       this.portTimer = null;
     }
     if (debounceMs > 0) {
       this.debouncedPort = port;
+      this.debouncedPortGen = gen;
       void this.syncStagedEnv();
       this.portTimer = window.setTimeout(() => {
         this.portTimer = null;
         if (this.frozenForQuit) return;
         const p = this.debouncedPort;
+        const pGen = this.debouncedPortGen;
         this.debouncedPort = null;
+        this.debouncedPortGen = 0;
         if (p !== null) {
-          void this.enqueueEnvPatch({ port: p }).catch(() => {});
+          void this.enqueueEnvPatch({ port: p }, { port: pGen }).catch(() => {});
         }
       }, debounceMs);
     } else {
       this.debouncedPort = null;
-      void this.enqueueEnvPatch({ port }).catch(() => {});
+      this.debouncedPortGen = 0;
+      void this.enqueueEnvPatch({ port }, { port: gen }).catch(() => {});
     }
   }
 
   /**
    * 将被用户回退的非法端口草稿从防抖、排队、失败补丁与 Rust 暂存区一并清除：
-   * - 保留已排队的同目标回滚补偿（避免 blur 误删正在回滚的补偿写回）；
-   * - 若有不同端口在途或已落盘为中间端口，立即调度补偿写回 safePort。
+   * - 保留等于 safePort 的排队或失败补偿（避免 blur 误删正在回滚或待重试的补偿写回）；
+   * - 若有不同端口在途或已落盘为中间端口，立即以最新编辑代际调度补偿写回 safePort。
    */
   reconcileRevertedPort(safePort: number, currentPersistedPort?: number) {
     if (this.portTimer !== null) {
@@ -771,20 +976,24 @@ export class SettingsSaveQueue {
     let changed = false;
     if (this.debouncedPort !== null) {
       this.debouncedPort = null;
+      this.debouncedPortGen = 0;
       changed = true;
     }
     if (this.debouncedEnvPatch.port != null) {
       const nextDebounced = omitPortKey(this.debouncedEnvPatch);
       this.debouncedEnvPatch = nextDebounced ?? {};
+      this.debouncedEnvGens = omitPortGen(this.debouncedEnvGens);
       changed = true;
     }
     if (this.pendingEnvPatch?.port != null && this.pendingEnvPatch.port !== safePort) {
       this.pendingEnvPatch = omitPortKey(this.pendingEnvPatch);
+      this.pendingEnvGens = omitPortGen(this.pendingEnvGens);
       changed = true;
     }
     // 保留等于 safePort 的失败补偿草稿，直到确认恢复落盘或用户输入新合法端口
     if (this.failedEnvPatch?.port != null && this.failedEnvPatch.port !== safePort) {
       this.failedEnvPatch = omitPortKey(this.failedEnvPatch);
+      this.failedEnvGens = omitPortGen(this.failedEnvGens);
       this.envFailedEpoch += 1;
       if (this.failedEnvPatch === null && !this.envSaving) {
         this.envError = null;
@@ -802,7 +1011,8 @@ export class SettingsSaveQueue {
       this.pendingEnvPatch?.port !== safePort;
 
     if ((inFlightDifferent || persistedDifferent) && !this.frozenForQuit) {
-      void this.enqueueEnvPatch({ port: safePort }).catch(() => {});
+      const gen = ++this.envEditSeq;
+      void this.enqueueEnvPatch({ port: safePort }, { port: gen }).catch(() => {});
       return;
     }
     if (changed) {
@@ -818,6 +1028,7 @@ export class SettingsSaveQueue {
     }
     if (this.debouncedPort !== null) {
       this.debouncedPort = null;
+      this.debouncedPortGen = 0;
       void this.syncStagedEnv();
     }
   }
@@ -835,29 +1046,40 @@ export class SettingsSaveQueue {
   }
 
   retryEnvSave(): Promise<void> {
-    if (this.frozenForQuit || !this.failedEnvPatch) return this.envLoopPromise;
+    if (this.frozenForQuit || this.discardInProgress !== null || !this.failedEnvPatch) {
+      return this.envLoopPromise;
+    }
     const retryPatch = this.failedEnvPatch;
+    const retryGens = this.failedEnvGens;
     this.failedEnvPatch = null;
+    this.failedEnvGens = {};
     this.envFailedEpoch += 1;
-    return this.enqueueEnvPatch(retryPatch);
+    return this.enqueueEnvPatch(retryPatch, retryGens);
   }
 
-  private enqueueEnvPatch(patch: EnvSettingsPatch): Promise<void> {
+  private enqueueEnvPatch(
+    patch: EnvSettingsPatch,
+    patchGens: EnvFieldGenMap,
+  ): Promise<void> {
     const failedBeingDiscarded =
       this.discardInProgress !== null &&
       this.discardingEnvEpoch !== null &&
       this.discardingEnvEpoch === this.envFailedEpoch;
 
-    const merged: EnvSettingsPatch = {
-      ...(!failedBeingDiscarded ? (this.failedEnvPatch ?? {}) : {}),
-      ...(this.pendingEnvPatch ?? {}),
-      ...patch,
-    };
+    const merged = mergeEnvLayersByGen(
+      !failedBeingDiscarded
+        ? { patch: this.failedEnvPatch, gens: this.failedEnvGens }
+        : { patch: null, gens: {} },
+      { patch: this.pendingEnvPatch, gens: this.pendingEnvGens },
+      { patch, gens: patchGens },
+    );
     if (!failedBeingDiscarded && this.failedEnvPatch !== null) {
       this.failedEnvPatch = null;
+      this.failedEnvGens = {};
       this.envFailedEpoch += 1;
     }
-    this.pendingEnvPatch = merged;
+    this.pendingEnvPatch = merged.patch;
+    this.pendingEnvGens = merged.gens;
     void this.syncStagedEnv();
     if (this.envSaving) {
       return this.envLoopPromise;
@@ -878,27 +1100,35 @@ export class SettingsSaveQueue {
             await this.discardInProgress.catch(() => {});
           }
           const current = this.pendingEnvPatch;
+          const currentGens = this.pendingEnvGens;
           if (!current) {
             break;
           }
           this.pendingEnvPatch = null;
+          this.pendingEnvGens = {};
           this.inFlightEnvPatch = current;
+          this.inFlightEnvGens = currentGens;
           try {
             const ws = await this.callbacks.getWindowSessionId();
             const writeGen = ++this.envWriteGen;
             const saved = await desktopApi.saveEnvSettings(ws, writeGen, current);
             this.inFlightEnvPatch = null;
+            this.inFlightEnvGens = {};
             this.callbacks.onEnvSaved(saved);
           } catch (err) {
             this.inFlightEnvPatch = null;
-            // 保留失败补丁与请求期间新排队的修改，绝不丢弃未落盘改动
-            this.failedEnvPatch = {
-              ...(this.failedEnvPatch ?? {}),
-              ...current,
-              ...(this.pendingEnvPatch ?? {}),
-            };
+            this.inFlightEnvGens = {};
+            // 按字段编辑代际合并失败结果：较早失败请求只能补充尚未被较新草稿更新的字段，绝不覆盖新编辑
+            const merged = mergeEnvLayersByGen(
+              { patch: current, gens: currentGens },
+              { patch: this.failedEnvPatch, gens: this.failedEnvGens },
+              { patch: this.pendingEnvPatch, gens: this.pendingEnvGens },
+            );
+            this.failedEnvPatch = merged.patch;
+            this.failedEnvGens = merged.gens;
             this.envFailedEpoch += 1;
             this.pendingEnvPatch = null;
+            this.pendingEnvGens = {};
             this.envSaveState = "error";
             this.envError = String(err);
             void this.syncStagedEnv();
@@ -924,48 +1154,65 @@ export class SettingsSaveQueue {
   }
 
   schedulePrefs(next: AppPreferences, debounceMs = 0) {
-    if (this.frozenForQuit) return;
-    this.prefsWriteGen += 1;
+    if (this.frozenForQuit || this.discardInProgress !== null) return;
+    const gen = ++this.prefsWriteGen;
     if (this.prefsTimer !== null) {
       window.clearTimeout(this.prefsTimer);
       this.prefsTimer = null;
     }
     if (debounceMs > 0) {
       this.debouncedPrefs = next;
+      this.debouncedPrefsGen = gen;
       void this.syncStagedPrefs();
       this.prefsTimer = window.setTimeout(() => {
         this.prefsTimer = null;
         if (this.frozenForQuit) return;
         const queued = this.debouncedPrefs;
+        const queuedGen = this.debouncedPrefsGen;
         this.debouncedPrefs = null;
+        this.debouncedPrefsGen = 0;
         if (queued) {
-          void this.enqueuePrefs(queued).catch(() => {});
+          void this.enqueuePrefs(queued, queuedGen).catch(() => {});
         }
       }, debounceMs);
     } else {
       this.debouncedPrefs = null;
-      void this.enqueuePrefs(next).catch(() => {});
+      this.debouncedPrefsGen = 0;
+      void this.enqueuePrefs(next, gen).catch(() => {});
     }
   }
 
   retryPrefsSave(): Promise<void> {
-    if (this.frozenForQuit || !this.failedPrefs) return this.prefsLoopPromise;
+    if (this.frozenForQuit || this.discardInProgress !== null || !this.failedPrefs) {
+      return this.prefsLoopPromise;
+    }
     const retry = this.failedPrefs;
+    const retryGen = this.failedPrefsGen;
     this.failedPrefs = null;
+    this.failedPrefsGen = 0;
     this.prefsFailedEpoch += 1;
-    return this.enqueuePrefs(retry);
+    return this.enqueuePrefs(retry, retryGen);
   }
 
-  private enqueuePrefs(target: AppPreferences): Promise<void> {
+  private enqueuePrefs(target: AppPreferences, targetGen: number): Promise<void> {
     const failedBeingDiscarded =
       this.discardInProgress !== null &&
       this.discardingPrefsEpoch !== null &&
       this.discardingPrefsEpoch === this.prefsFailedEpoch;
+    const chosen = pickLatestPrefs(
+      !failedBeingDiscarded
+        ? { prefs: this.failedPrefs, gen: this.failedPrefsGen }
+        : { prefs: null, gen: 0 },
+      { prefs: this.pendingPrefs, gen: this.pendingPrefsGen },
+      { prefs: target, gen: targetGen },
+    );
     if (!failedBeingDiscarded && this.failedPrefs !== null) {
       this.failedPrefs = null;
+      this.failedPrefsGen = 0;
       this.prefsFailedEpoch += 1;
     }
-    this.pendingPrefs = target;
+    this.pendingPrefs = chosen.prefs;
+    this.pendingPrefsGen = chosen.gen;
     void this.syncStagedPrefs();
     if (this.prefsSaving) {
       return this.prefsLoopPromise;
@@ -986,27 +1233,38 @@ export class SettingsSaveQueue {
             await this.discardInProgress.catch(() => {});
           }
           const current = this.pendingPrefs;
+          const currentGen = this.pendingPrefsGen;
           if (!current) {
             break;
           }
           this.pendingPrefs = null;
+          this.pendingPrefsGen = 0;
           this.inFlightPrefs = current;
-          const reqGen = this.prefsWriteGen;
+          this.inFlightPrefsGen = currentGen;
           try {
             const ws = await this.callbacks.getWindowSessionId();
             const writeGen = ++this.prefsSaveSeq;
             const saved = await desktopApi.saveAppPreferences(ws, writeGen, current);
             this.inFlightPrefs = null;
+            this.inFlightPrefsGen = 0;
             const isLatest =
-              this.prefsWriteGen === reqGen &&
-              this.pendingPrefs === null &&
-              this.debouncedPrefs === null;
+              this.prefsWriteGen === currentGen &&
+              this.getUnsavedPrefs() === null;
             this.callbacks.onPrefsSaved(saved, isLatest);
           } catch (err) {
             this.inFlightPrefs = null;
-            this.failedPrefs = this.pendingPrefs ?? current;
+            this.inFlightPrefsGen = 0;
+            // 按编辑代际挑选最新偏好作为待重试草稿，确保旧在途请求失败绝不覆盖更新后的草稿
+            const chosen = pickLatestPrefs(
+              { prefs: current, gen: currentGen },
+              { prefs: this.failedPrefs, gen: this.failedPrefsGen },
+              { prefs: this.pendingPrefs, gen: this.pendingPrefsGen },
+            );
+            this.failedPrefs = chosen.prefs;
+            this.failedPrefsGen = chosen.gen;
             this.prefsFailedEpoch += 1;
             this.pendingPrefs = null;
+            this.pendingPrefsGen = 0;
             this.prefsSaveState = "error";
             this.prefsError = String(err);
             void this.syncStagedPrefs();
@@ -1033,23 +1291,34 @@ export class SettingsSaveQueue {
 
   /** 切页卸载时将防抖中的草稿立即转入同一串行队列，不绕过队列也不解除关闭落盘保护 */
   flushDebouncedToQueue() {
-    if (this.frozenForQuit) return;
-    const patch: EnvSettingsPatch = { ...this.debouncedEnvPatch };
-    this.debouncedEnvPatch = {};
+    if (this.frozenForQuit || this.discardInProgress !== null) return;
+    const layers: Array<{ patch: EnvSettingsPatch | null; gens: EnvFieldGenMap }> = [];
     if (this.envTimer !== null) {
       window.clearTimeout(this.envTimer);
       this.envTimer = null;
+    }
+    if (Object.keys(this.debouncedEnvPatch).length > 0) {
+      layers.push({ patch: this.debouncedEnvPatch, gens: this.debouncedEnvGens });
+      this.debouncedEnvPatch = {};
+      this.debouncedEnvGens = {};
     }
     if (this.portTimer !== null) {
       window.clearTimeout(this.portTimer);
       this.portTimer = null;
     }
     if (this.debouncedPort !== null) {
-      patch.port = this.debouncedPort;
+      layers.push({
+        patch: { port: this.debouncedPort },
+        gens: { port: this.debouncedPortGen },
+      });
       this.debouncedPort = null;
+      this.debouncedPortGen = 0;
     }
-    if (Object.keys(patch).length > 0) {
-      void this.enqueueEnvPatch(patch).catch(() => {});
+    if (layers.length > 0) {
+      const merged = mergeEnvLayersByGen(...layers);
+      if (merged.patch) {
+        void this.enqueueEnvPatch(merged.patch, merged.gens).catch(() => {});
+      }
     }
 
     if (this.prefsTimer !== null) {
@@ -1058,8 +1327,10 @@ export class SettingsSaveQueue {
     }
     if (this.debouncedPrefs) {
       const p = this.debouncedPrefs;
+      const g = this.debouncedPrefsGen;
       this.debouncedPrefs = null;
-      void this.enqueuePrefs(p).catch(() => {});
+      this.debouncedPrefsGen = 0;
+      void this.enqueuePrefs(p, g).catch(() => {});
     }
   }
 
