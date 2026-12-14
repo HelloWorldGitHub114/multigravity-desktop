@@ -18,6 +18,7 @@ export interface SettingsQueueSnapshot {
 }
 
 interface Callbacks {
+  getWindowSessionId: () => Promise<number>;
   onEnvSaved: (saved: EnvSettings) => void;
   onPrefsSaved: (saved: AppPreferences, isLatest: boolean) => void;
 }
@@ -30,11 +31,32 @@ const EMPTY_STAGED: StagedSettingsView = {
   quit_blocked: false,
 };
 
+/** 归一化来自 IPC 的局部补丁，剔除 undefined 与 null 键，避免缺省字段覆盖无关表单值 */
+export function normalizeEnvPatch(
+  raw: EnvSettingsPatch | null | undefined,
+): EnvSettingsPatch | null {
+  if (!raw) return null;
+  const clean: EnvSettingsPatch = {};
+  if (raw.port != null) clean.port = raw.port;
+  if (raw.host != null) clean.host = raw.host;
+  if (raw.enable_ipv6 != null) clean.enable_ipv6 = raw.enable_ipv6;
+  if (raw.trust_lan != null) clean.trust_lan = raw.trust_lan;
+  if (raw.log_level != null) clean.log_level = raw.log_level;
+  if (raw.quota_alert_enabled != null) {
+    clean.quota_alert_enabled = raw.quota_alert_enabled;
+  }
+  if (raw.apns_enabled != null) clean.apns_enabled = raw.apns_enabled;
+  if (raw.live_activity_push_enabled != null) {
+    clean.live_activity_push_enabled = raw.live_activity_push_enabled;
+  }
+  return Object.keys(clean).length > 0 ? clean : null;
+}
+
 /**
  * 应用级设置持久化队列（生命周期高于设置页签）：
  * 1. 串行化 .env 局部补丁与桌面端偏好保存，避免并发覆盖或乱序回写；
- * 2. 保存失败时完整保留失败补丁与后续排队修改，并在窗口重开或切页时从 Rust 暂存区无损恢复；
- * 3. 与 Rust 侧逐字段确认协议协同，确保单字段落盘绝不误清另一字段的防抖草稿。
+ * 2. 通过单调暂存代际与 Rust 侧协同，确保放弃草稿与窗口关闭交接绝不被延迟 IPC 覆写；
+ * 3. 保存失败时完整保留失败补丁与后续排队修改，并在窗口重开或切页时无损恢复。
  */
 export class SettingsSaveQueue {
   private envTimer: number | null = null;
@@ -48,6 +70,8 @@ export class SettingsSaveQueue {
   private envLoopPromise: Promise<void> = Promise.resolve();
   private envSaveState: SaveState = "idle";
   private envError: string | null = null;
+  private envStageGen = 0;
+  private ackedEnvStageGen = 0;
   private stageEnvChain: Promise<void> = Promise.resolve();
 
   private prefsTimer: number | null = null;
@@ -60,6 +84,8 @@ export class SettingsSaveQueue {
   private prefsWriteGen = 0;
   private prefsSaveState: SaveState = "idle";
   private prefsError: string | null = null;
+  private prefsStageGen = 0;
+  private ackedPrefsStageGen = 0;
   private stagePrefsChain: Promise<void> = Promise.resolve();
 
   private hydratePromise: Promise<StagedSettingsView> | null = null;
@@ -101,7 +127,9 @@ export class SettingsSaveQueue {
       this.failedPrefs !== null ||
       this.debouncedPort !== null ||
       Object.keys(this.debouncedEnvPatch).length > 0 ||
-      this.debouncedPrefs !== null
+      this.debouncedPrefs !== null ||
+      this.ackedEnvStageGen < this.envStageGen ||
+      this.ackedPrefsStageGen < this.prefsStageGen
     );
   }
 
@@ -145,9 +173,10 @@ export class SettingsSaveQueue {
 
   private mergeStagedFromNative(staged: StagedSettingsView) {
     let changed = false;
-    if (staged.env_patch && Object.keys(staged.env_patch).length > 0) {
+    const cleanPatch = normalizeEnvPatch(staged.env_patch);
+    if (cleanPatch) {
       const merged: EnvSettingsPatch = {
-        ...staged.env_patch,
+        ...cleanPatch,
         ...(this.failedEnvPatch ?? {}),
       };
       this.failedEnvPatch = merged;
@@ -186,6 +215,7 @@ export class SettingsSaveQueue {
     }
   }
 
+  /** 放弃失败草稿：推进两条暂存代际并串行排在所有在途暂存 IPC 之后，防止延迟确认把已放弃草稿复活 */
   async discardFailedDrafts(): Promise<void> {
     this.failedEnvPatch = null;
     this.failedPrefs = null;
@@ -197,12 +227,48 @@ export class SettingsSaveQueue {
     if (!this.prefsSaving) {
       this.prefsSaveState = "idle";
     }
+    this.envStageGen += 1;
+    const envGen = this.envStageGen;
+    this.prefsStageGen += 1;
+    const prefsGen = this.prefsStageGen;
     this.emit();
-    if (!this.hasPendingWork()) {
-      await desktopApi.discardStagedSettings().catch(() => {});
-    } else {
-      await this.syncStagedNow();
-    }
+
+    const prevBoth = Promise.allSettled([this.stageEnvChain, this.stagePrefsChain]);
+    const hasRemaining =
+      this.buildUnsavedEnvPatch() !== null || this.getUnsavedPrefs() !== null;
+
+    const discardOp = prevBoth.then(async () => {
+      if (envGen !== this.envStageGen && prefsGen !== this.prefsStageGen) {
+        return;
+      }
+      const ws = await this.callbacks.getWindowSessionId();
+      if (!hasRemaining && envGen === this.envStageGen && prefsGen === this.prefsStageGen) {
+        await desktopApi.discardStagedSettings(ws, envGen, prefsGen).catch(() => {});
+        this.ackedEnvStageGen = Math.max(this.ackedEnvStageGen, envGen);
+        this.ackedPrefsStageGen = Math.max(this.ackedPrefsStageGen, prefsGen);
+      } else {
+        if (envGen === this.envStageGen) {
+          await desktopApi
+            .stagePendingEnv(ws, envGen, this.buildUnsavedEnvPatch())
+            .then(() => {
+              this.ackedEnvStageGen = Math.max(this.ackedEnvStageGen, envGen);
+            })
+            .catch(() => {});
+        }
+        if (prefsGen === this.prefsStageGen) {
+          await desktopApi
+            .stagePendingPrefs(ws, prefsGen, this.getUnsavedPrefs())
+            .then(() => {
+              this.ackedPrefsStageGen = Math.max(this.ackedPrefsStageGen, prefsGen);
+            })
+            .catch(() => {});
+        }
+      }
+    });
+
+    this.stageEnvChain = discardOp;
+    this.stagePrefsChain = discardOp;
+    await discardOp;
   }
 
   private emit() {
@@ -219,33 +285,93 @@ export class SettingsSaveQueue {
     if (this.debouncedPort !== null) {
       merged.port = this.debouncedPort;
     }
-    return Object.keys(merged).length > 0 ? merged : null;
+    return normalizeEnvPatch(merged);
   }
 
-  private syncStagedEnv(): Promise<void> {
-    const patch = this.buildUnsavedEnvPatch();
+  private syncStagedEnv(): Promise<boolean> {
+    this.envStageGen += 1;
+    const myGen = this.envStageGen;
+    let ok = false;
     this.stageEnvChain = this.stageEnvChain
-      .then(() => desktopApi.stagePendingEnv(patch))
-      .catch(() => {});
-    return this.stageEnvChain;
+      .catch(() => {})
+      .then(async () => {
+        if (myGen !== this.envStageGen) {
+          return;
+        }
+        const ws = await this.callbacks.getWindowSessionId();
+        if (myGen !== this.envStageGen) {
+          return;
+        }
+        const patch = this.buildUnsavedEnvPatch();
+        await desktopApi.stagePendingEnv(ws, myGen, patch);
+        this.ackedEnvStageGen = Math.max(this.ackedEnvStageGen, myGen);
+        ok = myGen === this.envStageGen;
+      })
+      .catch(() => {
+        ok = false;
+      });
+    return this.stageEnvChain.then(() => ok && this.ackedEnvStageGen === this.envStageGen);
   }
 
-  private syncStagedPrefs(): Promise<void> {
-    const unsaved = this.getUnsavedPrefs();
+  private syncStagedPrefs(): Promise<boolean> {
+    this.prefsStageGen += 1;
+    const myGen = this.prefsStageGen;
+    let ok = false;
     this.stagePrefsChain = this.stagePrefsChain
-      .then(() => desktopApi.stagePendingPrefs(unsaved))
-      .catch(() => {});
-    return this.stagePrefsChain;
+      .catch(() => {})
+      .then(async () => {
+        if (myGen !== this.prefsStageGen) {
+          return;
+        }
+        const ws = await this.callbacks.getWindowSessionId();
+        if (myGen !== this.prefsStageGen) {
+          return;
+        }
+        const unsaved = this.getUnsavedPrefs();
+        await desktopApi.stagePendingPrefs(ws, myGen, unsaved);
+        this.ackedPrefsStageGen = Math.max(this.ackedPrefsStageGen, myGen);
+        ok = myGen === this.prefsStageGen;
+      })
+      .catch(() => {
+        ok = false;
+      });
+    return this.stagePrefsChain.then(() => ok && this.ackedPrefsStageGen === this.prefsStageGen);
   }
 
-  /** 显式同步并等待 Rust 侧确认当前全部未落盘草稿（窗口关闭销毁前必须等待完成） */
-  async syncStagedNow(): Promise<void> {
-    await Promise.allSettled([this.syncStagedEnv(), this.syncStagedPrefs()]);
+  /** 显式同步并等待 Rust 侧确认已接管最新完整草稿；返回 true 才允许销毁窗口 */
+  async syncStagedNow(): Promise<boolean> {
+    for (let round = 0; round < 4; round += 1) {
+      const [envOk, prefsOk] = await Promise.all([
+        this.syncStagedEnv(),
+        this.syncStagedPrefs(),
+      ]);
+      if (!envOk || !prefsOk) {
+        if (
+          this.ackedEnvStageGen === this.envStageGen &&
+          this.ackedPrefsStageGen === this.prefsStageGen
+        ) {
+          return true;
+        }
+        continue;
+      }
+      if (
+        this.ackedEnvStageGen === this.envStageGen &&
+        this.ackedPrefsStageGen === this.prefsStageGen
+      ) {
+        return true;
+      }
+    }
+    return (
+      this.ackedEnvStageGen === this.envStageGen &&
+      this.ackedPrefsStageGen === this.prefsStageGen
+    );
   }
 
   scheduleEnvPatch(patch: EnvSettingsPatch, debounceMs = 0) {
+    const clean = normalizeEnvPatch(patch);
+    if (!clean) return;
     if (debounceMs > 0) {
-      this.debouncedEnvPatch = { ...this.debouncedEnvPatch, ...patch };
+      this.debouncedEnvPatch = { ...this.debouncedEnvPatch, ...clean };
       if (this.envTimer !== null) {
         window.clearTimeout(this.envTimer);
       }
@@ -261,7 +387,7 @@ export class SettingsSaveQueue {
     } else {
       const merged: EnvSettingsPatch = {
         ...this.debouncedEnvPatch,
-        ...patch,
+        ...clean,
       };
       this.debouncedEnvPatch = {};
       if (this.envTimer !== null) {
@@ -499,8 +625,8 @@ export class SettingsSaveQueue {
     }
   }
 
-  /** 关闭窗口前完整排空两条队列（allSettled 绝不因单路失败提前放行）并确认 Rust 侧已接管剩余草稿 */
-  async drainAll(): Promise<void> {
+  /** 关闭窗口前完整排空两条队列（allSettled 绝不因单路失败提前放行）并要求 Rust 侧确认接管剩余草稿 */
+  async drainAll(): Promise<boolean> {
     let retriedEnv = false;
     let retriedPrefs = false;
 
@@ -539,6 +665,6 @@ export class SettingsSaveQueue {
       }
     }
 
-    await this.syncStagedNow();
+    return this.syncStagedNow();
   }
 }

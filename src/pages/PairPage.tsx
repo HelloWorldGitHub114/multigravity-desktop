@@ -30,6 +30,9 @@ interface Props {
   onPaired: () => void;
 }
 
+// 跨页签挂载单调递增的配对尝试编号，确保旧页签卸载时延迟执行的取消请求绝不误杀新建立的配对等待
+let globalPairAttemptSeq = 0;
+
 export function PairPage({
   overview,
   busy,
@@ -49,19 +52,31 @@ export function PairPage({
   const [waitResult, setWaitResult] = useState<PairWaitResult | null>(null);
 
   const waitSeqRef = useRef(0);
+  const activeAttemptIdRef = useRef(0);
   const mountedRef = useRef(true);
   const prevInstanceKeyRef = useRef<string | null>(null);
   const onPairedRef = useRef(onPaired);
   onPairedRef.current = onPaired;
+
+  const cancelScopedAttempt = useCallback(
+    async (attemptId: number) => {
+      if (attemptId <= 0) return;
+      const ws = await getWindowSessionId().catch(() => 0);
+      await desktopApi.cancelPairWait(ws, attemptId).catch(() => {});
+    },
+    [getWindowSessionId],
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       waitSeqRef.current += 1;
-      void desktopApi.cancelPairWait().catch(() => {});
+      const attemptId = activeAttemptIdRef.current;
+      activeAttemptIdRef.current = 0;
+      void cancelScopedAttempt(attemptId);
     };
-  }, []);
+  }, [cancelScopedAttempt]);
 
   const instanceKey = `${overview?.gateway_online ? "1" : "0"}|${overview?.managed_pid ?? ""}|${overview?.gateway_id ?? ""}`;
 
@@ -70,7 +85,9 @@ export function PairPage({
     prevInstanceKeyRef.current = instanceKey;
     if (!overview?.gateway_online || (prev !== null && prev !== instanceKey)) {
       waitSeqRef.current += 1;
-      void desktopApi.cancelPairWait().catch(() => {});
+      const attemptId = activeAttemptIdRef.current;
+      activeAttemptIdRef.current = 0;
+      void cancelScopedAttempt(attemptId);
       setLoading(false);
       setSession(null);
       setQrDataUrl("");
@@ -78,11 +95,13 @@ export function PairPage({
       setWaitStatus("idle");
       setWaitResult(null);
     }
-  }, [overview?.gateway_online, instanceKey]);
+  }, [overview?.gateway_online, instanceKey, cancelScopedAttempt]);
 
   const startWaiting = useCallback(
     (sessionId: string, timeoutSec: number, mySeq: number) => {
       const clamped = Math.max(15, Math.min(300, timeoutSec));
+      const attemptId = ++globalPairAttemptSeq;
+      activeAttemptIdRef.current = attemptId;
       setWaitStatus("waiting");
       setWaitResult(null);
       void getWindowSessionId()
@@ -90,7 +109,12 @@ export function PairPage({
           if (!mountedRef.current || waitSeqRef.current !== mySeq) {
             return null;
           }
-          return desktopApi.waitPairingSession(sessionId, clamped, windowSession);
+          return desktopApi.waitPairingSession(
+            sessionId,
+            clamped,
+            windowSession,
+            attemptId,
+          );
         })
         .then((res) => {
           if (!res || !mountedRef.current || waitSeqRef.current !== mySeq) {
@@ -127,6 +151,8 @@ export function PairPage({
   const issueCode = async () => {
     waitSeqRef.current += 1;
     const mySeq = waitSeqRef.current;
+    const prevAttempt = activeAttemptIdRef.current;
+    activeAttemptIdRef.current = 0;
 
     setLoading(true);
     setError(null);
@@ -137,7 +163,7 @@ export function PairPage({
     setWaitResult(null);
 
     try {
-      await desktopApi.cancelPairWait().catch(() => {});
+      await cancelScopedAttempt(prevAttempt);
       if (!mountedRef.current || waitSeqRef.current !== mySeq) return;
 
       const s = await desktopApi.createPairingSession();

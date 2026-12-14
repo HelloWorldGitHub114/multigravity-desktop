@@ -2155,6 +2155,7 @@ dependencies = [
  "chrono",
  "if-addrs",
  "libc",
+ "objc2",
  "serde",
  "serde_json",
  "tauri",

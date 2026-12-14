@@ -1,7 +1,7 @@
 mod env_config;
 mod mgy;
 
-use env_config::{load_env_settings_strict, save_env_settings, EnvSettings, EnvSettingsPatch};
+use env_config::{load_env_settings_strict, EnvSettings, EnvSettingsPatch};
 use mgy::{
     AppPreferences, DevicesListView, GatewayManager, GatewayOverview, LogEntry, PairWaitResult,
     PairingSessionInfo, ServiceUninstallView, StagedSettingsView, UpdateApplyView, UpdateCheckView,
@@ -106,11 +106,12 @@ async fn wait_pairing_session(
     session_id: String,
     timeout_sec: u32,
     window_session: u64,
+    attempt_id: u64,
 ) -> Result<PairWaitResult, String> {
-    // 校验窗口会话并同步预留代际票据；即使异步命令派发晚于窗口销毁，旧窗口会话也绝不会启动等待或误伤新窗口
+    // 校验窗口会话与尝试编号并同步预留票据；旧窗口或旧尝试的延迟派发绝不会启动等待或误伤新等待
     let Some(ticket) = state
         .manager
-        .reserve_pair_wait_ticket_for_window(window_session)?
+        .reserve_pair_wait_ticket_for_window(window_session, attempt_id)?
     else {
         return Ok(PairWaitResult {
             status: "cancelled".to_string(),
@@ -120,18 +121,30 @@ async fn wait_pairing_session(
     };
     let mgr = Arc::clone(&state.manager);
     tauri::async_runtime::spawn_blocking(move || {
-        mgr.wait_pairing_session_with_ticket(&session_id, timeout_sec, ticket, window_session)
+        mgr.wait_pairing_session_with_ticket(
+            &session_id,
+            timeout_sec,
+            ticket,
+            window_session,
+            attempt_id,
+        )
     })
     .await
     .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
-async fn cancel_pair_wait(state: State<'_, AppState>) -> Result<(), String> {
+async fn cancel_pair_wait(
+    state: State<'_, AppState>,
+    window_session: Option<u64>,
+    attempt_id: Option<u64>,
+) -> Result<(), String> {
     let mgr = Arc::clone(&state.manager);
-    tauri::async_runtime::spawn_blocking(move || mgr.cancel_pair_wait())
-        .await
-        .map_err(|e| format!("task join error: {e}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.cancel_pair_wait_scoped(window_session, attempt_id)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))
 }
 
 #[tauri::command]
@@ -185,8 +198,15 @@ fn get_staged_settings(state: State<'_, AppState>) -> StagedSettingsView {
 }
 
 #[tauri::command]
-fn discard_staged_settings(state: State<'_, AppState>) {
-    state.manager.discard_staged_settings();
+fn discard_staged_settings(
+    state: State<'_, AppState>,
+    window_session: u64,
+    env_gen: u64,
+    prefs_gen: u64,
+) {
+    state
+        .manager
+        .discard_staged_settings(window_session, env_gen, prefs_gen);
 }
 
 #[tauri::command]
@@ -194,29 +214,19 @@ fn save_env_settings_cmd(
     state: State<'_, AppState>,
     patch: EnvSettingsPatch,
 ) -> Result<EnvSettings, String> {
-    let dir = match state.manager.active_data_dir_strict() {
-        Ok(d) => d,
-        Err(err) => {
-            state.manager.record_failed_env(&patch, &err);
-            return Err(err);
-        }
-    };
-    match save_env_settings(&dir, &patch) {
-        Ok(saved) => {
-            state.manager.mark_env_config_saved();
-            state.manager.acknowledge_saved_env(&patch);
-            Ok(saved)
-        }
-        Err(err) => {
-            state.manager.record_failed_env(&patch, &err);
-            Err(err)
-        }
-    }
+    state.manager.save_env_settings_checked(&patch)
 }
 
 #[tauri::command]
-fn stage_pending_env(state: State<'_, AppState>, patch: Option<EnvSettingsPatch>) {
-    state.manager.stage_pending_env(patch);
+fn stage_pending_env(
+    state: State<'_, AppState>,
+    window_session: u64,
+    stage_gen: u64,
+    patch: Option<EnvSettingsPatch>,
+) -> Result<(), String> {
+    state
+        .manager
+        .stage_pending_env(window_session, stage_gen, patch)
 }
 
 #[tauri::command]
@@ -229,22 +239,19 @@ fn save_app_preferences_cmd(
     state: State<'_, AppState>,
     prefs: AppPreferences,
 ) -> Result<AppPreferences, String> {
-    let raw_prefs = prefs.clone();
-    match state.manager.update_preferences(prefs) {
-        Ok(saved) => {
-            state.manager.acknowledge_saved_prefs(&raw_prefs, &saved);
-            Ok(saved)
-        }
-        Err(err) => {
-            state.manager.record_failed_prefs(&raw_prefs, &err);
-            Err(err)
-        }
-    }
+    state.manager.save_app_preferences_checked(prefs)
 }
 
 #[tauri::command]
-fn stage_pending_prefs(state: State<'_, AppState>, prefs: Option<AppPreferences>) {
-    state.manager.stage_pending_prefs(prefs);
+fn stage_pending_prefs(
+    state: State<'_, AppState>,
+    window_session: u64,
+    stage_gen: u64,
+    prefs: Option<AppPreferences>,
+) -> Result<(), String> {
+    state
+        .manager
+        .stage_pending_prefs(window_session, stage_gen, prefs)
 }
 
 #[tauri::command]
@@ -277,10 +284,16 @@ async fn apply_mgy_update(
     state: State<'_, AppState>,
     expected_path: Option<String>,
     expected_version: Option<String>,
+    target_tag: Option<String>,
 ) -> Result<UpdateApplyView, String> {
     let mgr = Arc::clone(&state.manager);
     tauri::async_runtime::spawn_blocking(move || {
-        mgr.apply_mgy_update_verified(&app, expected_path.as_deref(), expected_version.as_deref())
+        mgr.apply_mgy_update_verified(
+            &app,
+            expected_path.as_deref(),
+            expected_version.as_deref(),
+            target_tag.as_deref(),
+        )
     })
     .await
     .map_err(|e| format!("task join error: {e}"))?
@@ -292,10 +305,16 @@ async fn stop_and_apply_mgy_update(
     state: State<'_, AppState>,
     expected_path: Option<String>,
     expected_version: Option<String>,
+    target_tag: Option<String>,
 ) -> Result<UpdateApplyView, String> {
     let mgr = Arc::clone(&state.manager);
     tauri::async_runtime::spawn_blocking(move || {
-        mgr.apply_mgy_update_verified(&app, expected_path.as_deref(), expected_version.as_deref())
+        mgr.apply_mgy_update_verified(
+            &app,
+            expected_path.as_deref(),
+            expected_version.as_deref(),
+            target_tag.as_deref(),
+        )
     })
     .await
     .map_err(|e| format!("task join error: {e}"))?
@@ -489,13 +508,15 @@ impl ShutdownCoordinator {
     }
 }
 
-/// 可恢复退出流程（用于托盘退出与 macOS Cmd+Q / Dock Quit）：先落盘未保存设置，失败时保留草稿、取消退出并唤起主界面提示用户
+/// 可恢复退出流程（覆盖托盘退出与 macOS 原生 applicationShouldTerminate）：
+/// 先冻结后续设置修改再同步落盘，失败时解冻并保留草稿、取消退出并唤起主界面；成功时在单一截止时间内取消在途更新并停机受管网关。
 fn spawn_recoverable_quit(
     app: AppHandle,
     mgr: Arc<GatewayManager>,
     allow_exit: Arc<AtomicBool>,
     coord: Arc<ShutdownCoordinator>,
     quit_in_progress: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")] pending_ns_reply: Arc<AtomicBool>,
 ) {
     if quit_in_progress
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -505,11 +526,17 @@ fn spawn_recoverable_quit(
     }
     std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(6);
-        if let Err(err) = mgr.flush_staged_settings(Some(&app)) {
+        if let Err(err) = mgr.freeze_and_flush_staged_settings(Some(&app)) {
             mgr.mark_quit_blocked_notice(true);
             quit_in_progress.store(false, Ordering::SeqCst);
             let h_ui = app.clone();
+            #[cfg(target_os = "macos")]
+            let reply_needed = pending_ns_reply.swap(false, Ordering::SeqCst);
             let _ = app.run_on_main_thread(move || {
+                #[cfg(target_os = "macos")]
+                if reply_needed {
+                    macos_quit::reply_should_terminate(false);
+                }
                 ensure_main_window(&h_ui);
                 let _ = h_ui.emit("mgy-quit-blocked", err);
             });
@@ -518,8 +545,115 @@ fn spawn_recoverable_quit(
         mgr.mark_quit_blocked_notice(false);
         coord.run_once(&mgr, Some(&app), deadline);
         allow_exit.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        {
+            if pending_ns_reply.swap(false, Ordering::SeqCst) {
+                let _ = app.run_on_main_thread(move || {
+                    macos_quit::reply_should_terminate(true);
+                });
+                return;
+            }
+        }
         app.exit(0);
     });
+}
+
+/// macOS 原生退出拦截：在现有 Tao AppDelegate 类上挂载 `applicationShouldTerminate:`，
+/// 使 ⌘Q / 菜单栏 Quit / Dock Quit 均可返回 NSTerminateLater 并在草稿落盘失败时安全取消退出，不破坏 Tao 委托类型。
+#[cfg(target_os = "macos")]
+mod macos_quit {
+    use super::{spawn_recoverable_quit, GatewayManager, ShutdownCoordinator};
+    use objc2::runtime::{AnyObject, Bool, Sel};
+    use objc2::{class, msg_send, sel};
+    use std::ffi::{c_char, c_void};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
+    use tauri::AppHandle;
+
+    const NS_TERMINATE_NOW: usize = 1;
+    const NS_TERMINATE_LATER: usize = 2;
+
+    extern "C" {
+        fn object_getClass(obj: *mut c_void) -> *mut c_void;
+        fn class_addMethod(
+            cls: *mut c_void,
+            name: Sel,
+            imp: *const c_void,
+            types: *const c_char,
+        ) -> i8;
+    }
+
+    pub struct MacQuitContext {
+        pub app: AppHandle,
+        pub mgr: Arc<GatewayManager>,
+        pub allow_exit: Arc<AtomicBool>,
+        pub coord: Arc<ShutdownCoordinator>,
+        pub quit_in_progress: Arc<AtomicBool>,
+        pub pending_ns_reply: Arc<AtomicBool>,
+    }
+
+    static QUIT_CTX: OnceLock<MacQuitContext> = OnceLock::new();
+
+    unsafe extern "C" fn handle_application_should_terminate(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        _sender: *mut AnyObject,
+    ) -> usize {
+        let Some(ctx) = QUIT_CTX.get() else {
+            return NS_TERMINATE_NOW;
+        };
+        if ctx.allow_exit.load(Ordering::SeqCst) {
+            return NS_TERMINATE_NOW;
+        }
+        ctx.pending_ns_reply.store(true, Ordering::SeqCst);
+        spawn_recoverable_quit(
+            ctx.app.clone(),
+            Arc::clone(&ctx.mgr),
+            Arc::clone(&ctx.allow_exit),
+            Arc::clone(&ctx.coord),
+            Arc::clone(&ctx.quit_in_progress),
+            Arc::clone(&ctx.pending_ns_reply),
+        );
+        NS_TERMINATE_LATER
+    }
+
+    pub fn install(ctx: MacQuitContext) {
+        let _ = QUIT_CTX.set(ctx);
+        unsafe {
+            let app_cls = class!(NSApplication);
+            let ns_app: *mut AnyObject = msg_send![app_cls, sharedApplication];
+            if ns_app.is_null() {
+                return;
+            }
+            let delegate: *mut AnyObject = msg_send![ns_app, delegate];
+            if delegate.is_null() {
+                return;
+            }
+            let delegate_cls = object_getClass(delegate as *mut c_void);
+            if delegate_cls.is_null() {
+                return;
+            }
+            let _ = class_addMethod(
+                delegate_cls,
+                sel!(applicationShouldTerminate:),
+                handle_application_should_terminate as *const c_void,
+                c"Q@:@".as_ptr(),
+            );
+        }
+    }
+
+    pub fn reply_should_terminate(should_terminate: bool) {
+        unsafe {
+            let app_cls = class!(NSApplication);
+            let ns_app: *mut AnyObject = msg_send![app_cls, sharedApplication];
+            if !ns_app.is_null() {
+                let _: () = msg_send![
+                    ns_app,
+                    replyToApplicationShouldTerminate: Bool::new(should_terminate)
+                ];
+            }
+        }
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -539,6 +673,20 @@ pub fn run() {
     let shutdown_coord = Arc::new(ShutdownCoordinator::new());
     let tray_shutdown_coord = Arc::clone(&shutdown_coord);
     let exit_shutdown_coord = Arc::clone(&shutdown_coord);
+    #[cfg(target_os = "macos")]
+    let pending_ns_reply = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "macos")]
+    let tray_pending_ns_reply = Arc::clone(&pending_ns_reply);
+    #[cfg(target_os = "macos")]
+    let run_pending_ns_reply = Arc::clone(&pending_ns_reply);
+    #[cfg(target_os = "macos")]
+    let mac_quit_mgr = Arc::clone(&manager);
+    #[cfg(target_os = "macos")]
+    let mac_quit_allow_exit = Arc::clone(&allow_exit);
+    #[cfg(target_os = "macos")]
+    let mac_quit_coord = Arc::clone(&shutdown_coord);
+    #[cfg(target_os = "macos")]
+    let mac_quit_in_progress = Arc::clone(&quit_in_progress);
     let minimized_launch = std::env::args().any(|a| a == "--minimized");
 
     let app = tauri::Builder::default()
@@ -645,6 +793,8 @@ pub fn run() {
                                 Arc::clone(&tray_allow_exit),
                                 Arc::clone(&tray_shutdown_coord),
                                 Arc::clone(&tray_quit_in_progress),
+                                #[cfg(target_os = "macos")]
+                                Arc::clone(&tray_pending_ns_reply),
                             );
                         }
                         _ => {}
@@ -660,6 +810,16 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon);
             }
             tray_builder.build(app)?;
+
+            #[cfg(target_os = "macos")]
+            macos_quit::install(macos_quit::MacQuitContext {
+                app: app.handle().clone(),
+                mgr: mac_quit_mgr,
+                allow_exit: mac_quit_allow_exit,
+                coord: mac_quit_coord,
+                quit_in_progress: mac_quit_in_progress,
+                pending_ns_reply: Arc::clone(&pending_ns_reply),
+            });
 
             // 非静默启动时按需创建主窗口；开机 --minimized 启动则全程不拉起 WebView
             if !minimized_launch {
@@ -728,6 +888,8 @@ pub fn run() {
                             Arc::clone(&run_allow_exit),
                             Arc::clone(&exit_shutdown_coord),
                             Arc::clone(&run_quit_in_progress),
+                            #[cfg(target_os = "macos")]
+                            Arc::clone(&run_pending_ns_reply),
                         );
                     }
                 }

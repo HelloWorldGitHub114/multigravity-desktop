@@ -35,13 +35,19 @@ export const desktopApi = {
     sessionId: string,
     timeoutSec: number,
     windowSession: number,
+    attemptId: number,
   ) =>
     invoke<PairWaitResult>("wait_pairing_session", {
       sessionId,
       timeoutSec,
       windowSession,
+      attemptId,
     }),
-  cancelPairWait: () => invoke<void>("cancel_pair_wait"),
+  cancelPairWait: (windowSession?: number, attemptId?: number) =>
+    invoke<void>("cancel_pair_wait", {
+      windowSession: windowSession ?? null,
+      attemptId: attemptId ?? null,
+    }),
   listDevices: () => invoke<DevicesListView>("list_devices"),
   revokeDevice: (deviceId: string) =>
     invoke<void>("revoke_device", { deviceId }),
@@ -51,29 +57,54 @@ export const desktopApi = {
   exportLogs: () => invoke<string>("export_logs"),
   getEnvSettings: () => invoke<EnvSettings>("get_env_settings"),
   getStagedSettings: () => invoke<StagedSettingsView>("get_staged_settings"),
-  discardStagedSettings: () => invoke<void>("discard_staged_settings"),
+  discardStagedSettings: (
+    windowSession: number,
+    envGen: number,
+    prefsGen: number,
+  ) =>
+    invoke<void>("discard_staged_settings", {
+      windowSession,
+      envGen,
+      prefsGen,
+    }),
   saveEnvSettings: (patch: EnvSettingsPatch) =>
     invoke<EnvSettings>("save_env_settings_cmd", { patch }),
-  stagePendingEnv: (patch: EnvSettingsPatch | null) =>
-    invoke<void>("stage_pending_env", { patch }),
+  stagePendingEnv: (
+    windowSession: number,
+    stageGen: number,
+    patch: EnvSettingsPatch | null,
+  ) => invoke<void>("stage_pending_env", { windowSession, stageGen, patch }),
   getAppPreferences: () => invoke<AppPreferences>("get_app_preferences"),
   saveAppPreferences: (prefs: AppPreferences) =>
     invoke<AppPreferences>("save_app_preferences_cmd", { prefs }),
-  stagePendingPrefs: (prefs: AppPreferences | null) =>
-    invoke<void>("stage_pending_prefs", { prefs }),
+  stagePendingPrefs: (
+    windowSession: number,
+    stageGen: number,
+    prefs: AppPreferences | null,
+  ) => invoke<void>("stage_pending_prefs", { windowSession, stageGen, prefs }),
   getAutostartEnabled: () => invoke<boolean>("get_autostart_enabled"),
   setAutostartEnabled: (enabled: boolean) =>
     invoke<boolean>("set_autostart_enabled", { enabled }),
   checkMgyUpdate: () => invoke<UpdateCheckView>("check_mgy_update"),
-  applyMgyUpdate: (expectedPath?: string, expectedVersion?: string) =>
+  applyMgyUpdate: (
+    expectedPath?: string,
+    expectedVersion?: string,
+    targetTag?: string,
+  ) =>
     invoke<UpdateApplyView>("apply_mgy_update", {
       expectedPath: expectedPath ?? null,
       expectedVersion: expectedVersion ?? null,
+      targetTag: targetTag ?? null,
     }),
-  stopAndApplyMgyUpdate: (expectedPath?: string, expectedVersion?: string) =>
+  stopAndApplyMgyUpdate: (
+    expectedPath?: string,
+    expectedVersion?: string,
+    targetTag?: string,
+  ) =>
     invoke<UpdateApplyView>("stop_and_apply_mgy_update", {
       expectedPath: expectedPath ?? null,
       expectedVersion: expectedVersion ?? null,
+      targetTag: targetTag ?? null,
     }),
   revealKnownPath: (kind: "mgy" | "data_dir" | "env") =>
     invoke<void>("reveal_known_path", { kind }),

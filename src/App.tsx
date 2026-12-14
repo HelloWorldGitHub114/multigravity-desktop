@@ -113,8 +113,16 @@ export function App() {
   const refreshOverviewRef = useRef<((checkService?: boolean, isPoll?: boolean) => Promise<GatewayOverview | null>) | null>(null);
 
   const settingsQueueRef = useRef<SettingsSaveQueue | null>(null);
+  const getWindowSessionId = useCallback((): Promise<number> => {
+    if (!windowSessionPromiseRef.current) {
+      windowSessionPromiseRef.current = desktopApi.getWindowSessionId().catch(() => 0);
+    }
+    return windowSessionPromiseRef.current;
+  }, []);
+
   if (settingsQueueRef.current === null) {
     settingsQueueRef.current = new SettingsSaveQueue({
+      getWindowSessionId,
       onEnvSaved: (saved) => {
         lastSavedPortRef.current = saved.port;
         envSyncedCallbackRef.current?.(saved);
@@ -148,13 +156,6 @@ export function App() {
     ? `${overview.mgy_path}|${overview.mgy_version}`
     : "";
   currentUpdateKeyRef.current = currentUpdateKey;
-
-  const getWindowSessionId = useCallback((): Promise<number> => {
-    if (!windowSessionPromiseRef.current) {
-      windowSessionPromiseRef.current = desktopApi.getWindowSessionId().catch(() => 0);
-    }
-    return windowSessionPromiseRef.current;
-  }, []);
 
   useEffect(() => {
     void desktopApi.getAppVersion().then(setAppVersion);
@@ -211,7 +212,7 @@ export function App() {
       })
       .catch(() => {});
 
-    // 拦截窗口关闭请求：排空两条队列并等待 Rust 侧确认接管任何剩余草稿后再销毁窗口
+    // 拦截窗口关闭请求：必须确认 Rust 侧已接管最新完整草稿才允许销毁窗口；超时或交接失败时保留窗口并提示用户
     let unlistenClose: (() => void) | null = null;
     void win
       .onCloseRequested(async (event) => {
@@ -223,21 +224,29 @@ export function App() {
           return;
         }
         event.preventDefault();
-        const drainPromise = (async () => {
+        const closeFlow = (async () => {
           await Promise.race([
-            settingsQueue.drainAll().catch(() => {}),
-            new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+            settingsQueue.drainAll().catch(() => false),
+            new Promise<boolean>((resolve) => window.setTimeout(() => resolve(false), 1500)),
           ]);
-          await Promise.race([
-            settingsQueue.syncStagedNow().catch(() => {}),
-            new Promise<void>((resolve) => window.setTimeout(resolve, 500)),
+          const handedOff = await Promise.race([
+            settingsQueue.syncStagedNow().catch(() => false),
+            new Promise<boolean>((resolve) => window.setTimeout(() => resolve(false), 2000)),
           ]);
+          if (handedOff) {
+            await win.destroy().catch(() => {});
+          } else {
+            setTab("settings");
+            setActionError(
+              "有尚未交给后台确认的设置更改，为防数据丢失已取消关闭窗口，请稍候或点击重试保存后再关闭。",
+            );
+          }
         })();
-        closingPromiseRef.current = drainPromise;
+        closingPromiseRef.current = closeFlow;
         try {
-          await drainPromise;
+          await closeFlow;
         } finally {
-          await win.destroy().catch(() => {});
+          closingPromiseRef.current = null;
         }
       })
       .then((fn) => {
@@ -523,11 +532,14 @@ export function App() {
       updateCheckRef.current?.target_path || startOverviewPath;
     const targetVersion =
       updateCheckRef.current?.current_version || overviewRef.current?.mgy_version || "";
+    const targetTag =
+      updateCheckRef.current?.tag || updateCheckRef.current?.release_tag || "";
     try {
-      // 传入更新检查记录的规范目标路径与版本，由后端在 lifecycle 锁内按规范路径校验并决定是否停机重启
+      // 传入规范目标路径、已检查当前版本与精确目标标签，确保更新按钮只安装界面所展示的版本
       const res = await desktopApi.applyMgyUpdate(
         expectedTargetPath || undefined,
         targetVersion || undefined,
+        targetTag || undefined,
       );
       const refreshed = await refreshOverview(false, false);
       const stillSameTarget =

@@ -37,18 +37,18 @@ function applyEnvOverlay(
 ): EnvSettings {
   if (!patch) return base;
   const merged: EnvSettings = { ...base };
-  if (patch.port !== undefined) merged.port = patch.port;
-  if (patch.host !== undefined) merged.host = patch.host;
-  if (patch.enable_ipv6 !== undefined) merged.enable_ipv6 = patch.enable_ipv6;
-  if (patch.trust_lan !== undefined) merged.trust_lan = patch.trust_lan;
-  if (patch.log_level !== undefined) merged.log_level = patch.log_level;
-  if (patch.quota_alert_enabled !== undefined) {
+  if (patch.port != null) merged.port = patch.port;
+  if (patch.host != null) merged.host = patch.host;
+  if (patch.enable_ipv6 != null) merged.enable_ipv6 = patch.enable_ipv6;
+  if (patch.trust_lan != null) merged.trust_lan = patch.trust_lan;
+  if (patch.log_level != null) merged.log_level = patch.log_level;
+  if (patch.quota_alert_enabled != null) {
     merged.quota_alert_enabled = patch.quota_alert_enabled;
   }
-  if (patch.apns_enabled !== undefined) {
+  if (patch.apns_enabled != null) {
     merged.apns_enabled = patch.apns_enabled;
   }
-  if (patch.live_activity_push_enabled !== undefined) {
+  if (patch.live_activity_push_enabled != null) {
     merged.live_activity_push_enabled = patch.live_activity_push_enabled;
   }
   if (!merged.apns_enabled) {
@@ -107,6 +107,7 @@ export function SettingsPage({
 
   const envLatestRef = useRef<EnvSettings | null>(null);
   const lastSavedPortRef = useRef<number>(58900);
+  const portEditingRef = useRef<boolean>(false);
   const prefsLatestRef = useRef<AppPreferences | null>(null);
   const prevCustomPathRef = useRef<string | null>(null);
   const overviewPathRef = useRef<string>("");
@@ -130,7 +131,11 @@ export function SettingsPage({
       const reconciled = applyEnvOverlay(saved, unsaved);
       envLatestRef.current = reconciled;
       setEnv(reconciled);
-      if (!settingsQueue.hasDebouncedPort() && unsaved?.port === undefined) {
+      if (
+        !portEditingRef.current &&
+        !settingsQueue.hasDebouncedPort() &&
+        unsaved?.port == null
+      ) {
         setPortInput(String(reconciled.port));
       }
     });
@@ -282,6 +287,7 @@ export function SettingsPage({
   };
 
   const handlePortChange = (raw: string) => {
+    portEditingRef.current = true;
     setPortInput(raw);
     if (!env) return;
     const trimmed = raw.trim();
@@ -301,6 +307,7 @@ export function SettingsPage({
   };
 
   const handlePortBlur = () => {
+    portEditingRef.current = false;
     if (!env) return;
     const hadPortTimer = settingsQueue.hasDebouncedPort();
     const trimmed = portInput.trim();
@@ -312,6 +319,7 @@ export function SettingsPage({
         envLatestRef.current = next;
         settingsQueue.schedulePort(parsed, 0);
       }
+      setPortInput(String(parsed));
     } else {
       settingsQueue.cancelDebouncedPort();
       const safePort = lastSavedPortRef.current;
@@ -852,6 +860,9 @@ export function SettingsPage({
                   className="input mono"
                   style={{ width: 116, textAlign: "right" }}
                   value={portInput}
+                  onFocus={() => {
+                    portEditingRef.current = true;
+                  }}
                   onChange={(e) => handlePortChange(e.target.value)}
                   onBlur={handlePortBlur}
                 />

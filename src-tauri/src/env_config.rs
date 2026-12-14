@@ -27,17 +27,25 @@ pub struct EnvSettings {
     pub live_activity_push_enabled: bool,
 }
 
-/// 按需局部更新补丁：仅修改显式传入的字段，未传入的配置键保持原文件不变
+/// 按需局部更新补丁：仅修改显式传入的字段，未传入的配置键保持原文件不变（跳过 None 序列化，避免前端误读 null）
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct EnvSettingsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_ipv6: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub trust_lan: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub log_level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_alert_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub apns_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub live_activity_push_enabled: Option<bool>,
 }
 
@@ -223,27 +231,66 @@ fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// 将相对路径基于当前桌面进程工作目录固化为绝对路径，避免子进程或后续不同工作目录启动解析分歧
-pub fn absolutize_path(path: PathBuf) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path
-    };
-    let mut normalized = PathBuf::new();
-    for comp in joined.components() {
+/// 按 Go `filepath.Clean` 语义做词法归一化：折叠 `.` 与可回退的 `..`，不穿透符号链接
+pub fn lexical_clean_path(path: PathBuf) -> PathBuf {
+    let mut out = PathBuf::new();
+    let mut normal_depth: usize = 0;
+    let mut has_root = false;
+
+    for comp in path.components() {
         match comp {
+            Component::Prefix(p) => {
+                out.push(p.as_os_str());
+            }
+            Component::RootDir => {
+                out.push(comp.as_os_str());
+                has_root = true;
+            }
             Component::CurDir => {}
-            other => normalized.push(other.as_os_str()),
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(s) => {
+                out.push(s);
+                normal_depth += 1;
+            }
         }
     }
-    if normalized.as_os_str().is_empty() {
-        joined
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
     } else {
-        normalized
+        out
     }
+}
+
+/// 将相对路径（含 Windows 盘符相对路径如 `E:tools\mgy.exe`）按词法固化为绝对路径，避免子进程或切换工作目录后解析分歧
+pub fn absolutize_path(path: PathBuf) -> PathBuf {
+    let abs = std::path::absolute(&path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(path)
+        } else {
+            path
+        }
+    });
+    lexical_clean_path(abs)
+}
+
+/// 严格固化为绝对路径并校验结果确实为绝对路径（防止 Windows 盘符相对路径等漏网）
+pub fn absolutize_path_strict(path: PathBuf) -> Result<PathBuf, String> {
+    let abs = std::path::absolute(&path)
+        .map(lexical_clean_path)
+        .map_err(|e| format!("无法解析绝对路径 {}: {e}", path.display()))?;
+    if !abs.is_absolute() {
+        return Err(format!("路径未能归一化为绝对路径：{}", path.display()));
+    }
+    Ok(abs)
 }
 
 /// 返回不含 profile 的基础默认数据目录（`~/.multigravity`），用于历史版本偏好迁移
@@ -612,6 +659,68 @@ fn validate_env_value(key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 同目录独占 0600 临时文件 + fsync + 原子替换（拒绝覆盖符号链接，失败时自动清理临时文件）
+pub fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    }
+
+    let existing_perms = match fs::symlink_metadata(target_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "拒绝覆盖符号链接文件，请先检查目标路径：{}",
+                    target_path.display()
+                ));
+            }
+            Some(meta.permissions())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("读取目标文件状态失败: {e}")),
+    };
+
+    let parent_dir = target_path.parent().unwrap_or_else(|| Path::new("."));
+    let file_stem = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent_dir.join(format!(".{file_stem}.{}.{seq}.tmp", std::process::id()));
+
+    // Unix 下临时文件自创建即限定为 0600，防止写入至重命名窗口内向同机其他用户暴露私密配置
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+
+    let mut tmp_file = open_opts
+        .open(&tmp_path)
+        .map_err(|e| format!("创建临时配置文件失败: {e}"))?;
+
+    if let Err(e) = tmp_file.write_all(bytes).and_then(|_| tmp_file.sync_all()) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("写入临时配置文件失败: {e}"));
+    }
+    drop(tmp_file);
+
+    if let Some(perms) = existing_perms {
+        if let Err(e) = fs::set_permissions(&tmp_path, perms) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("恢复配置文件权限失败: {e}"));
+        }
+    }
+
+    // 直接覆盖式原子重命名（Rust 标准库在 Windows 与 Unix 上均支持目标文件替换，避免先删原文件造成丢失窗口）
+    fs::rename(&tmp_path, target_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("替换配置文件失败: {e}")
+    })
+}
+
 /// 仅修改指定路径下补丁中显式出现的白名单配置键，完整保留原有注释、空行、未改动键与其他自定义配置，并独占 0600 临时文件原子替换。
 pub fn save_env_settings_at_with_default_port(
     env_path: &Path,
@@ -679,13 +788,8 @@ pub fn save_env_settings_at_with_default_port(
         .map(|(k, v)| (canonical_env_key(k), (*k, v.as_str())))
         .collect();
 
-    if let Some(parent) = env_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
-    }
-
     // 严格读取原文件：仅 NotFound 允许按新文件创建；符号链接、非 UTF-8 或权限错误必须立即中止，绝不覆盖清空原配置
     let existing = read_existing_env_text(env_path)?;
-    let existing_perms = fs::symlink_metadata(env_path).ok().map(|m| m.permissions());
 
     let mut handled: HashMap<String, bool> = HashMap::new();
     let mut out_lines: Vec<String> = Vec::new();
@@ -719,49 +823,7 @@ pub fn save_env_settings_at_with_default_port(
         body.push('\n');
     }
 
-    let parent_dir = env_path.parent().unwrap_or_else(|| Path::new("."));
-    let file_stem = env_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(".env");
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent_dir.join(format!(".{file_stem}.{}.{seq}.tmp", std::process::id()));
-
-    // Unix 下临时文件自创建即限定为 0600，防止写入至重命名窗口内向同机其他用户暴露私密配置
-    let mut open_opts = fs::OpenOptions::new();
-    open_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_opts.mode(0o600);
-    }
-
-    let mut tmp_file = open_opts
-        .open(&tmp_path)
-        .map_err(|e| format!("创建临时配置文件失败: {e}"))?;
-
-    if let Err(e) = tmp_file
-        .write_all(body.as_bytes())
-        .and_then(|_| tmp_file.sync_all())
-    {
-        drop(tmp_file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("写入临时配置文件失败: {e}"));
-    }
-    drop(tmp_file);
-
-    if let Some(perms) = existing_perms {
-        if let Err(e) = fs::set_permissions(&tmp_path, perms) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("恢复配置文件权限失败: {e}"));
-        }
-    }
-
-    // 直接覆盖式原子重命名（Rust 标准库在 Windows 与 Unix 上均支持目标文件替换，避免先删原文件造成丢失窗口）
-    fs::rename(&tmp_path, env_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("替换配置文件失败: {e}")
-    })?;
+    atomic_write_file(env_path, body.as_bytes())?;
 
     load_env_settings_at_with_default_port(env_path, default_port)
 }
@@ -985,5 +1047,33 @@ MULTIGRAVITY_LOG_LEVEL=info
         staged.clear_persisted(&persisted);
         assert_eq!(staged.port, Some(59001));
         assert_eq!(staged.trust_lan, None);
+
+        // 未设置字段在 JSON 序列化时必须省略，不得输出 null 覆盖前端其他字段
+        let json = serde_json::to_value(&staged).unwrap();
+        let obj = json.as_object().unwrap();
+        assert_eq!(obj.len(), 1);
+        assert_eq!(obj.get("port").and_then(|v| v.as_u64()), Some(59001));
+        assert!(!obj.contains_key("host"));
+        assert!(!obj.contains_key("trust_lan"));
+    }
+
+    #[test]
+    fn lexical_clean_and_strict_absolutize_normalize_parent_and_drive_relative_paths() {
+        let cleaned = lexical_clean_path(PathBuf::from("/tmp/a/link/../gateway/./"));
+        assert_eq!(cleaned, PathBuf::from("/tmp/a/gateway"));
+
+        #[cfg(windows)]
+        {
+            let cwd = std::env::current_dir().unwrap();
+            let drive = cwd
+                .components()
+                .next()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .unwrap_or_else(|| "C:".to_string());
+            let drive_rel = PathBuf::from(format!("{drive}tools\\mgy.exe"));
+            let abs = absolutize_path_strict(drive_rel).expect("drive-relative should absolutize");
+            assert!(abs.is_absolute(), "expected absolute path, got {abs:?}");
+            assert!(abs.ends_with(Path::new("tools").join("mgy.exe")));
+        }
     }
 }

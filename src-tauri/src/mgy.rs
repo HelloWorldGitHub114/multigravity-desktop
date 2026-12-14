@@ -1,7 +1,8 @@
 use crate::env_config::{
-    absolutize_path, load_effective_launch_config, resolve_data_dir, resolve_data_dir_strict,
-    resolve_default_unprofiled_data_dir, resolve_env_path, resolve_explicit_env_override,
-    save_env_settings, EnvSettingsPatch,
+    absolutize_path, absolutize_path_strict, atomic_write_file, load_effective_launch_config,
+    resolve_data_dir, resolve_data_dir_strict, resolve_default_unprofiled_data_dir,
+    resolve_env_path, resolve_explicit_env_override, save_env_settings, EnvSettings,
+    EnvSettingsPatch,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -9,16 +10,21 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter};
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as UnixCommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+
+static PREFS_FILE_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -255,6 +261,7 @@ struct CachedServiceState {
 struct ManagedProcess {
     child: Child,
     pid: u32,
+    /// 启动时解析固化的真实可执行文件路径（不随后续符号链接重定向漂移）
     mgy_bin: PathBuf,
     data_dir: PathBuf,
     bound_host: String,
@@ -263,6 +270,8 @@ struct ManagedProcess {
     supports_stop_v1: bool,
     #[cfg(windows)]
     _job: WinJobGuard,
+    #[cfg(target_os = "macos")]
+    _mac_guard: MacParentGuard,
 }
 
 enum ManagedSlot {
@@ -275,6 +284,8 @@ enum ManagedSlot {
         done: Arc<(Mutex<bool>, Condvar)>,
         #[cfg(windows)]
         _job: WinJobGuard,
+        #[cfg(target_os = "macos")]
+        _mac_guard: MacParentGuard,
     },
 }
 
@@ -285,22 +296,59 @@ struct LogStore {
 
 pub struct ActivePairWait {
     gen: u64,
+    window_session: u64,
+    attempt_id: u64,
     child: Child,
     #[cfg(windows)]
     _job: WinJobGuard,
+    #[cfg(target_os = "macos")]
+    _mac_guard: MacParentGuard,
 }
 
 impl ActivePairWait {
     pub fn terminate_and_reap(mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate_and_reap_child(&mut self.child);
     }
 }
 
 struct PairWaitState {
     active_window_session: u64,
     gen: u64,
+    cancelled_up_to_attempt: u64,
     active: Option<ActivePairWait>,
+}
+
+struct ActiveUpdateOp {
+    cancel: Arc<AtomicBool>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+struct ActiveUpdateGuard<'a> {
+    slot: &'a Mutex<Option<ActiveUpdateOp>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for ActiveUpdateGuard<'_> {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap() = None;
+        let (lock, cvar) = &*self.done;
+        let mut finished = lock.lock().unwrap();
+        *finished = true;
+        cvar.notify_all();
+    }
+}
+
+#[derive(Default)]
+struct StagedSettingsState {
+    env_patch: EnvSettingsPatch,
+    prefs: Option<AppPreferences>,
+    env_error: Option<String>,
+    prefs_error: Option<String>,
+    last_env_window_session: u64,
+    last_env_stage_gen: u64,
+    last_prefs_window_session: u64,
+    last_prefs_stage_gen: u64,
+    frozen_for_quit: bool,
 }
 
 struct FlagResetGuard<'a>(&'a AtomicBool);
@@ -366,11 +414,102 @@ fn attach_kill_on_close_job(child: &Child) -> Result<WinJobGuard, String> {
     }
 }
 
+#[cfg(unix)]
+fn kill_unix_process_group(pid: u32) {
+    if pid > 0 && pid <= i32::MAX as u32 {
+        unsafe {
+            let _ = libc::killpg(pid as i32, libc::SIGKILL);
+        }
+    }
+}
+
+fn terminate_and_reap_child(child: &mut Child) {
+    #[cfg(unix)]
+    kill_unix_process_group(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// macOS 强杀防孤儿监护句柄：父进程持有管道写端，一旦桌面端崩溃或被强杀，内核自动关闭写端触发监护进程终止并回收子网关
+#[cfg(target_os = "macos")]
+struct MacParentGuard(std::os::unix::io::OwnedFd);
+
+#[cfg(target_os = "macos")]
+fn spawn_with_macos_parent_guard(cmd: Command) -> std::io::Result<(Child, MacParentGuard)> {
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    unsafe {
+        libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(write_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+
+    let mut sup = Command::new("/bin/sh");
+    sup.arg("-c").arg(
+        r#"trap 'kill -TERM "$child" 2>/dev/null; wait "$child" 2>/dev/null; kill "$watcher" 2>/dev/null; exit 143' TERM INT
+"$@" 3<&- &
+child=$!
+( IFS= read -r _ <&3; kill -TERM "$child" 2>/dev/null; sleep 1; kill -KILL "$child" 2>/dev/null ) >/dev/null 2>&1 &
+watcher=$!
+exec 3<&-
+wait "$child"
+rc=$?
+kill "$watcher" 2>/dev/null
+wait "$watcher" 2>/dev/null
+exit "$rc""#,
+    );
+    sup.arg("mgy-supervisor");
+    sup.arg(cmd.get_program());
+    for a in cmd.get_args() {
+        sup.arg(a);
+    }
+    for (k, v) in cmd.get_envs() {
+        match v {
+            Some(val) => {
+                sup.env(k, val);
+            }
+            None => {
+                sup.env_remove(k);
+            }
+        }
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        sup.current_dir(dir);
+    }
+    sup.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let raw_read = read_fd.as_raw_fd();
+    unsafe {
+        sup.pre_exec(move || {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if raw_read != 3 && libc::dup2(raw_read, 3) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let flags = libc::fcntl(3, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let child = sup.spawn()?;
+    drop(read_fd);
+    Ok((child, MacParentGuard(write_fd)))
+}
+
 /// Linux 内核级父进程死亡信号保护：必须由与应用同生命周期的常驻线程执行 spawn，避免短命线程退出时提前触发 PR_SET_PDEATHSIG
 #[cfg(target_os = "linux")]
 fn spawn_with_linux_pdeathsig(cmd: Command) -> std::io::Result<Child> {
-    use std::os::unix::process::CommandExt;
-    use std::sync::mpsc;
     use std::sync::OnceLock;
 
     type SpawnReq = (Command, mpsc::Sender<std::io::Result<Child>>);
@@ -385,6 +524,7 @@ fn spawn_with_linux_pdeathsig(cmd: Command) -> std::io::Result<Child> {
                 for (mut c, reply_tx) in req_rx {
                     unsafe {
                         c.pre_exec(move || {
+                            let _ = libc::setpgid(0, 0);
                             if libc::prctl(
                                 libc::PR_SET_PDEATHSIG,
                                 libc::SIGTERM as libc::c_long,
@@ -426,19 +566,19 @@ pub struct GatewayManager {
     prefs: Mutex<AppPreferences>,
     /// 串行化启停、重启、接管、服务卸载与应用更新，避免并发竞态拉起双实例或覆盖句柄
     lifecycle: Mutex<()>,
+    /// 串行化设置保存与退出冻结落盘，确保退出期间不会有新写入被漏掉
+    settings_io_lock: Mutex<()>,
     shutting_down: AtomicBool,
     updating_binary: AtomicBool,
     env_config_rev: AtomicU64,
     managed: Mutex<ManagedSlot>,
+    active_update: Mutex<Option<ActiveUpdateOp>>,
     window_session_counter: AtomicU64,
     pair_wait: Mutex<PairWaitState>,
     binary_meta_cache: Mutex<Option<CachedBinaryMeta>>,
     last_service_state: Mutex<Option<CachedServiceState>>,
     last_overview: Mutex<Option<GatewayOverview>>,
-    staged_env: Mutex<EnvSettingsPatch>,
-    staged_prefs: Mutex<Option<AppPreferences>>,
-    staged_env_error: Mutex<Option<String>>,
-    staged_prefs_error: Mutex<Option<String>>,
+    staged: Mutex<StagedSettingsState>,
     quit_blocked_notice: AtomicBool,
     log_store: Arc<Mutex<LogStore>>,
 }
@@ -449,23 +589,23 @@ impl GatewayManager {
         Self {
             prefs: Mutex::new(prefs),
             lifecycle: Mutex::new(()),
+            settings_io_lock: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
             updating_binary: AtomicBool::new(false),
             env_config_rev: AtomicU64::new(0),
             managed: Mutex::new(ManagedSlot::Idle),
+            active_update: Mutex::new(None),
             window_session_counter: AtomicU64::new(0),
             pair_wait: Mutex::new(PairWaitState {
                 active_window_session: 0,
                 gen: 1,
+                cancelled_up_to_attempt: 0,
                 active: None,
             }),
             binary_meta_cache: Mutex::new(None),
             last_service_state: Mutex::new(None),
             last_overview: Mutex::new(None),
-            staged_env: Mutex::new(EnvSettingsPatch::default()),
-            staged_prefs: Mutex::new(None),
-            staged_env_error: Mutex::new(None),
-            staged_prefs_error: Mutex::new(None),
+            staged: Mutex::new(StagedSettingsState::default()),
             quit_blocked_notice: AtomicBool::new(false),
             log_store: Arc::new(Mutex::new(LogStore {
                 next_seq: 1,
@@ -478,6 +618,7 @@ impl GatewayManager {
         let id = self.window_session_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let mut pw = self.pair_wait.lock().unwrap();
         pw.active_window_session = id;
+        pw.cancelled_up_to_attempt = 0;
         id
     }
 
@@ -489,6 +630,7 @@ impl GatewayManager {
     pub fn on_main_window_destroyed(&self) -> Option<ActivePairWait> {
         let mut pw = self.pair_wait.lock().unwrap();
         pw.active_window_session = 0;
+        pw.cancelled_up_to_attempt = 0;
         pw.gen = pw.gen.saturating_add(1);
         pw.active.take()
     }
@@ -497,72 +639,173 @@ impl GatewayManager {
         self.env_config_rev.fetch_add(1, Ordering::SeqCst);
     }
 
-    pub fn stage_pending_env(&self, patch: Option<EnvSettingsPatch>) {
-        let mut guard = self.staged_env.lock().unwrap();
+    pub fn stage_pending_env(
+        &self,
+        window_session: u64,
+        stage_gen: u64,
+        patch: Option<EnvSettingsPatch>,
+    ) -> Result<(), String> {
+        let mut st = self.staged.lock().unwrap();
+        if st.frozen_for_quit {
+            return Err("应用正在退出，已暂停保存设置。".to_string());
+        }
+        let active_ws = self.current_window_session();
+        if window_session != 0 && active_ws != 0 && window_session != active_ws {
+            return Ok(());
+        }
+        if window_session == st.last_env_window_session && stage_gen < st.last_env_stage_gen {
+            return Ok(());
+        }
+        st.last_env_window_session = window_session;
+        st.last_env_stage_gen = stage_gen;
         match patch {
-            Some(p) if !p.is_empty() => *guard = p,
+            Some(p) if !p.is_empty() => st.env_patch = p,
             _ => {
-                *guard = EnvSettingsPatch::default();
-                *self.staged_env_error.lock().unwrap() = None;
+                st.env_patch = EnvSettingsPatch::default();
+                st.env_error = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stage_pending_prefs(
+        &self,
+        window_session: u64,
+        stage_gen: u64,
+        prefs: Option<AppPreferences>,
+    ) -> Result<(), String> {
+        let mut st = self.staged.lock().unwrap();
+        if st.frozen_for_quit {
+            return Err("应用正在退出，已暂停保存设置。".to_string());
+        }
+        let active_ws = self.current_window_session();
+        if window_session != 0 && active_ws != 0 && window_session != active_ws {
+            return Ok(());
+        }
+        if window_session == st.last_prefs_window_session && stage_gen < st.last_prefs_stage_gen {
+            return Ok(());
+        }
+        st.last_prefs_window_session = window_session;
+        st.last_prefs_stage_gen = stage_gen;
+        if prefs.is_none() {
+            st.prefs_error = None;
+        }
+        st.prefs = prefs;
+        Ok(())
+    }
+
+    pub fn save_env_settings_checked(&self, patch: &EnvSettingsPatch) -> Result<EnvSettings, String> {
+        let _io = self.settings_io_lock.lock().unwrap();
+        if self.staged.lock().unwrap().frozen_for_quit {
+            return Err("应用正在退出，已暂停保存设置。".to_string());
+        }
+        let dir = match self.active_data_dir_strict() {
+            Ok(d) => d,
+            Err(err) => {
+                self.record_failed_env(patch, &err);
+                return Err(err);
+            }
+        };
+        match save_env_settings(&dir, patch) {
+            Ok(saved) => {
+                self.mark_env_config_saved();
+                self.acknowledge_saved_env(patch);
+                Ok(saved)
+            }
+            Err(err) => {
+                self.record_failed_env(patch, &err);
+                Err(err)
             }
         }
     }
 
-    pub fn acknowledge_saved_env(&self, persisted: &EnvSettingsPatch) {
-        let mut guard = self.staged_env.lock().unwrap();
-        guard.clear_persisted(persisted);
-        if guard.is_empty() {
-            *self.staged_env_error.lock().unwrap() = None;
+    pub fn save_app_preferences_checked(
+        &self,
+        prefs: AppPreferences,
+    ) -> Result<AppPreferences, String> {
+        let _io = self.settings_io_lock.lock().unwrap();
+        if self.staged.lock().unwrap().frozen_for_quit {
+            return Err("应用正在退出，已暂停保存设置。".to_string());
+        }
+        let raw_prefs = prefs.clone();
+        match self.update_preferences(prefs) {
+            Ok(saved) => {
+                self.acknowledge_saved_prefs(&raw_prefs, &saved);
+                Ok(saved)
+            }
+            Err(err) => {
+                self.record_failed_prefs(&raw_prefs, &err);
+                Err(err)
+            }
         }
     }
 
-    pub fn record_failed_env(&self, failed_patch: &EnvSettingsPatch, err: &str) {
-        let mut guard = self.staged_env.lock().unwrap();
+    fn acknowledge_saved_env(&self, persisted: &EnvSettingsPatch) {
+        let mut st = self.staged.lock().unwrap();
+        st.env_patch.clear_persisted(persisted);
+        if st.env_patch.is_empty() {
+            st.env_error = None;
+        }
+    }
+
+    fn record_failed_env(&self, failed_patch: &EnvSettingsPatch, err: &str) {
+        let mut st = self.staged.lock().unwrap();
         // 仅补充尚未被更新草稿覆盖的字段，避免旧失败覆盖新输入
         let mut merged = failed_patch.clone();
-        merged.merge_from(&guard);
-        *guard = merged;
-        *self.staged_env_error.lock().unwrap() = Some(err.to_string());
+        merged.merge_from(&st.env_patch);
+        st.env_patch = merged;
+        st.env_error = Some(err.to_string());
     }
 
-    pub fn stage_pending_prefs(&self, prefs: Option<AppPreferences>) {
-        let mut guard = self.staged_prefs.lock().unwrap();
-        if prefs.is_none() {
-            *self.staged_prefs_error.lock().unwrap() = None;
-        }
-        *guard = prefs;
-    }
-
-    pub fn acknowledge_saved_prefs(&self, saved_raw: &AppPreferences, saved_norm: &AppPreferences) {
-        let mut guard = self.staged_prefs.lock().unwrap();
-        if let Some(cur) = guard.as_ref() {
-            if cur == saved_raw
-                || cur == saved_norm
-                || normalize_preferences(cur.clone()) == *saved_norm
-            {
-                *guard = None;
-                *self.staged_prefs_error.lock().unwrap() = None;
+    fn acknowledge_saved_prefs(&self, saved_raw: &AppPreferences, saved_norm: &AppPreferences) {
+        let mut st = self.staged.lock().unwrap();
+        if let Some(cur) = st.prefs.as_ref() {
+            let cur_norm = normalize_preferences(cur.clone()).ok();
+            if cur == saved_raw || cur == saved_norm || cur_norm.as_ref() == Some(saved_norm) {
+                st.prefs = None;
+                st.prefs_error = None;
             }
         }
     }
 
-    pub fn record_failed_prefs(&self, failed_prefs: &AppPreferences, err: &str) {
-        let mut guard = self.staged_prefs.lock().unwrap();
-        if guard.is_none() {
-            *guard = Some(failed_prefs.clone());
+    fn record_failed_prefs(&self, failed_prefs: &AppPreferences, err: &str) {
+        let mut st = self.staged.lock().unwrap();
+        if st.prefs.is_none() {
+            st.prefs = Some(failed_prefs.clone());
         }
-        *self.staged_prefs_error.lock().unwrap() = Some(err.to_string());
+        st.prefs_error = Some(err.to_string());
     }
 
     pub fn has_staged_settings(&self) -> bool {
-        !self.staged_env.lock().unwrap().is_empty() || self.staged_prefs.lock().unwrap().is_some()
+        let st = self.staged.lock().unwrap();
+        !st.env_patch.is_empty() || st.prefs.is_some()
     }
 
-    pub fn discard_staged_settings(&self) {
-        *self.staged_env.lock().unwrap() = EnvSettingsPatch::default();
-        *self.staged_prefs.lock().unwrap() = None;
-        *self.staged_env_error.lock().unwrap() = None;
-        *self.staged_prefs_error.lock().unwrap() = None;
+    pub fn discard_staged_settings(&self, window_session: u64, env_gen: u64, prefs_gen: u64) {
+        let mut st = self.staged.lock().unwrap();
+        if st.frozen_for_quit {
+            return;
+        }
+        let active_ws = self.current_window_session();
+        if window_session != 0 && active_ws != 0 && window_session != active_ws {
+            return;
+        }
+        if window_session == st.last_env_window_session {
+            st.last_env_stage_gen = st.last_env_stage_gen.max(env_gen);
+        } else {
+            st.last_env_window_session = window_session;
+            st.last_env_stage_gen = env_gen;
+        }
+        if window_session == st.last_prefs_window_session {
+            st.last_prefs_stage_gen = st.last_prefs_stage_gen.max(prefs_gen);
+        } else {
+            st.last_prefs_window_session = window_session;
+            st.last_prefs_stage_gen = prefs_gen;
+        }
+        st.env_patch = EnvSettingsPatch::default();
+        st.prefs = None;
+        st.env_error = None;
+        st.prefs_error = None;
         self.quit_blocked_notice.store(false, Ordering::SeqCst);
     }
 
@@ -571,17 +814,16 @@ impl GatewayManager {
     }
 
     pub fn get_staged_settings(&self) -> StagedSettingsView {
-        let env_patch = {
-            let g = self.staged_env.lock().unwrap();
-            if g.is_empty() {
-                None
-            } else {
-                Some(g.clone())
-            }
+        let st = self.staged.lock().unwrap();
+        let env_patch = if st.env_patch.is_empty() {
+            None
+        } else {
+            Some(st.env_patch.clone())
         };
-        let prefs = self.staged_prefs.lock().unwrap().clone();
-        let env_error = self.staged_env_error.lock().unwrap().clone();
-        let prefs_error = self.staged_prefs_error.lock().unwrap().clone();
+        let prefs = st.prefs.clone();
+        let env_error = st.env_error.clone();
+        let prefs_error = st.prefs_error.clone();
+        drop(st);
         let quit_blocked = self.quit_blocked_notice.swap(false, Ordering::SeqCst);
         StagedSettingsView {
             env_patch,
@@ -592,35 +834,55 @@ impl GatewayManager {
         }
     }
 
-    /// 退出前同步落盘防抖/失败中的设置草稿：仅在保存成功后清除对应草稿，失败时保留草稿并返回错误供调用方处理
+    /// 退出前先冻结后续设置变更再同步落盘全部暂存草稿：失败时自动解冻并保留草稿供用户修复，成功时保持冻结防止停机期间新编辑丢失
+    pub fn freeze_and_flush_staged_settings(&self, app: Option<&AppHandle>) -> Result<(), String> {
+        let _io = self.settings_io_lock.lock().unwrap();
+        {
+            self.staged.lock().unwrap().frozen_for_quit = true;
+        }
+        let res = self.flush_staged_settings_locked(app);
+        if res.is_err() {
+            self.staged.lock().unwrap().frozen_for_quit = false;
+        }
+        res
+    }
+
+    /// 退出兜底落盘（不可撤销的 RunEvent::Exit 路径调用）
     pub fn flush_staged_settings(&self, app: Option<&AppHandle>) -> Result<(), String> {
+        let _io = self.settings_io_lock.lock().unwrap();
+        self.staged.lock().unwrap().frozen_for_quit = true;
+        self.flush_staged_settings_locked(app)
+    }
+
+    fn flush_staged_settings_locked(&self, app: Option<&AppHandle>) -> Result<(), String> {
         let mut errors: Vec<String> = Vec::new();
 
-        let prefs_snapshot = self.staged_prefs.lock().unwrap().clone();
+        let prefs_snapshot = self.staged.lock().unwrap().prefs.clone();
         if let Some(prefs) = prefs_snapshot {
             match self.update_preferences(prefs.clone()) {
                 Ok(saved) => {
                     self.acknowledge_saved_prefs(&prefs, &saved);
                 }
                 Err(err) => {
-                    *self.staged_prefs_error.lock().unwrap() = Some(err.clone());
+                    self.staged.lock().unwrap().prefs_error = Some(err.clone());
                     self.push_log(app, "desktop", &format!("退出落盘桌面端偏好失败：{err}"));
                     errors.push(format!("桌面端偏好保存失败：{err}"));
                 }
             }
         }
 
-        let env_snapshot = self.staged_env.lock().unwrap().clone();
+        let env_snapshot = self.staged.lock().unwrap().env_patch.clone();
         if !env_snapshot.is_empty() {
-            match self.active_data_dir_strict().and_then(|dir| {
-                save_env_settings(&dir, &env_snapshot)
-            }) {
+            match self
+                .active_data_dir_strict()
+                .and_then(|dir| save_env_settings(&dir, &env_snapshot))
+            {
                 Ok(_) => {
                     self.mark_env_config_saved();
                     self.acknowledge_saved_env(&env_snapshot);
                 }
                 Err(err) => {
-                    *self.staged_env_error.lock().unwrap() = Some(err.clone());
+                    self.staged.lock().unwrap().env_error = Some(err.clone());
                     self.push_log(app, "desktop", &format!("退出落盘 .env 配置失败：{err}"));
                     errors.push(format!(".env 配置保存失败：{err}"));
                 }
@@ -651,7 +913,7 @@ impl GatewayManager {
     }
 
     pub fn update_preferences(&self, next: AppPreferences) -> Result<AppPreferences, String> {
-        let normalized = normalize_preferences(next);
+        let normalized = normalize_preferences(next)?;
         save_app_preferences(&normalized)?;
         {
             let mut guard = self.prefs.lock().unwrap();
@@ -791,30 +1053,60 @@ impl GatewayManager {
         matches!(*self.managed.lock().unwrap(), ManagedSlot::Stopping { .. })
     }
 
-    /// 为指定窗口会话同步预留配对等待代际票据；若窗口已销毁或已切换至新窗口则直接返回 None（绝不误伤新窗口）
-    pub fn reserve_pair_wait_ticket_for_window(&self, window_session: u64) -> Result<Option<u64>, String> {
+    /// 为指定窗口会话与尝试编号同步预留配对等待票据；若窗口已销毁或该尝试已被取消则返回 None
+    pub fn reserve_pair_wait_ticket_for_window(
+        &self,
+        window_session: u64,
+        attempt_id: u64,
+    ) -> Result<Option<u64>, String> {
         self.ensure_not_shutting_down()?;
-        if window_session == 0 {
+        if window_session == 0 || attempt_id == 0 {
             return Ok(None);
         }
         let mut pw = self.pair_wait.lock().unwrap();
-        if pw.active_window_session != window_session {
+        if pw.active_window_session != window_session || attempt_id <= pw.cancelled_up_to_attempt {
             return Ok(None);
         }
         pw.gen = pw.gen.saturating_add(1);
         Ok(Some(pw.gen))
     }
 
-    /// 取消当前正在后台阻塞等待扫码的 `mgy pair --wait-session` 子进程（锁外 kill/wait 防阻塞 UI）
-    pub fn cancel_pair_wait(&self) {
+    /// 按来源窗口会话与尝试编号取消配对等待：延迟到达的旧取消请求绝不会误杀新建立的配对等待
+    pub fn cancel_pair_wait_scoped(&self, window_session: Option<u64>, attempt_id: Option<u64>) {
         let taken = {
             let mut pw = self.pair_wait.lock().unwrap();
-            pw.gen = pw.gen.saturating_add(1);
-            pw.active.take()
+            match (window_session, attempt_id) {
+                (Some(ws), Some(aid)) => {
+                    if ws == 0 || pw.active_window_session != ws {
+                        None
+                    } else {
+                        pw.cancelled_up_to_attempt = pw.cancelled_up_to_attempt.max(aid);
+                        let should_take = pw
+                            .active
+                            .as_ref()
+                            .is_some_and(|a| a.window_session == ws && a.attempt_id <= aid);
+                        if should_take {
+                            pw.gen = pw.gen.saturating_add(1);
+                            pw.active.take()
+                        } else {
+                            None
+                        }
+                    }
+                }
+                _ => {
+                    pw.gen = pw.gen.saturating_add(1);
+                    pw.active.take()
+                }
+            }
         };
         if let Some(active) = taken {
             active.terminate_and_reap();
         }
+    }
+
+    /// 无条件取消当前正在后台阻塞等待扫码的 `mgy pair --wait-session` 子进程（用于后端停机/更新/退出）
+    pub fn cancel_pair_wait(&self) {
+        self.cancel_pair_wait_scoped(None, None);
     }
 
     /// 探测 mgy 版本、安装来源与官方 v1 --json 能力列表（携带目标 data_dir 与规范路径上下文并纳入缓存键）
@@ -1278,10 +1570,12 @@ impl GatewayManager {
             }
         }
 
-        let (mgy_bin, data_dir) = match target_override {
+        let (raw_mgy_bin, data_dir) = match target_override {
             Some((bin, dir)) => (bin.to_path_buf(), dir.to_path_buf()),
             None => (self.resolve_mgy_binary_strict()?, self.active_data_dir_strict()?),
         };
+        // 启动时即固化真实可执行文件路径，防止后续符号链接重定向导致更新/恢复误判运行身份
+        let mgy_bin = canonicalize_binary_path(&raw_mgy_bin);
         let (supports_data_dir_flag, supports_stop_v1) =
             match self.probe_binary_meta(&mgy_bin, &data_dir) {
                 BinaryProbeOutcome::V1 { capabilities, .. } => (
@@ -1322,15 +1616,17 @@ impl GatewayManager {
         #[cfg(target_os = "linux")]
         let mut child = spawn_with_linux_pdeathsig(cmd)
             .map_err(|e| format!("启动 mgy 失败: {e}"))?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let (mut child, mac_guard) = spawn_with_macos_parent_guard(cmd)
+            .map_err(|e| format!("启动 mgy 失败: {e}"))?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动 mgy 失败: {e}"))?;
         let pid = child.id();
 
         if self.shutting_down.load(Ordering::SeqCst) {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_and_reap_child(&mut child);
             return Err("应用正在退出，已中止拉起受管网关。".to_string());
         }
 
@@ -1338,8 +1634,7 @@ impl GatewayManager {
         let job = match attach_kill_on_close_job(&child) {
             Ok(j) => j,
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_and_reap_child(&mut child);
                 return Err(format!("绑定受管进程保护失败，已终止子进程：{err}"));
             }
         };
@@ -1360,6 +1655,8 @@ impl GatewayManager {
                 supports_stop_v1,
                 #[cfg(windows)]
                 _job: job,
+                #[cfg(target_os = "macos")]
+                _mac_guard: mac_guard,
             });
         }
 
@@ -1407,9 +1704,27 @@ impl GatewayManager {
         self.stop_managed_locked(app)
     }
 
-    /// 退出路径专用限时停机：全程受调用方传入的单一绝对截止时间约束；并发 Stop 正在执行时立即升级强杀并等待其完成回收
+    /// 取消正在执行中的更新辅助进程并等待其在截止时间内回收，避免退出后更新器仍在后台改写文件
+    fn cancel_active_update_and_wait(&self, deadline: Instant) {
+        let active = {
+            let guard = self.active_update.lock().unwrap();
+            guard.as_ref().map(|op| (Arc::clone(&op.cancel), Arc::clone(&op.done)))
+        };
+        if let Some((cancel, done)) = active {
+            cancel.store(true, Ordering::SeqCst);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                let (lock, cvar) = &*done;
+                let g = lock.lock().unwrap();
+                let _ = cvar.wait_timeout_while(g, remaining, |finished| !*finished);
+            }
+        }
+    }
+
+    /// 退出路径专用限时停机：先协同取消并回收在途更新器，再受同一绝对截止时间约束停止并回收受管网关
     pub fn stop_managed_for_shutdown(&self, app: Option<&AppHandle>, deadline: Instant) {
         self.begin_shutdown();
+        self.cancel_active_update_and_wait(deadline);
         let lock_deadline = (Instant::now() + Duration::from_millis(1000)).min(deadline);
 
         let acquired_life = loop {
@@ -1440,7 +1755,9 @@ impl GatewayManager {
 
     /// 绕过 lifecycle 锁直接升级终结/回收当前受管子进程（覆盖 Running 与并发 Stopping 两种状态）
     pub fn force_kill_managed_child(&self, app: Option<&AppHandle>) {
-        self.escalate_or_kill_managed(app, Instant::now() + Duration::from_secs(3));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        self.cancel_active_update_and_wait(deadline);
+        self.escalate_or_kill_managed(app, deadline);
     }
 
     fn escalate_or_kill_managed(&self, app: Option<&AppHandle>, deadline: Instant) {
@@ -1465,6 +1782,8 @@ impl GatewayManager {
                     done,
                     #[cfg(windows)]
                     _job,
+                    #[cfg(target_os = "macos")]
+                    _mac_guard,
                 } => {
                     let child_clone = Arc::clone(&child);
                     let esc_clone = Arc::clone(&escalated);
@@ -1475,6 +1794,8 @@ impl GatewayManager {
                         done,
                         #[cfg(windows)]
                         _job,
+                        #[cfg(target_os = "macos")]
+                        _mac_guard,
                     };
                     Action::EscalateStopping {
                         child: child_clone,
@@ -1489,8 +1810,7 @@ impl GatewayManager {
             Action::None => {}
             Action::KillDirect(mut proc) => {
                 let pid = proc.pid;
-                let _ = proc.child.kill();
-                let _ = proc.child.wait();
+                terminate_and_reap_child(&mut proc.child);
                 self.push_log(app, "desktop", &format!("退出清理：已终止受管 mgy 进程 (PID {pid})"));
             }
             Action::EscalateStopping {
@@ -1501,6 +1821,8 @@ impl GatewayManager {
                 escalated.store(true, Ordering::SeqCst);
                 if let Ok(mut ch_guard) = child.lock() {
                     if let Some(c) = ch_guard.as_mut() {
+                        #[cfg(unix)]
+                        kill_unix_process_group(c.id());
                         let _ = c.kill();
                     }
                 }
@@ -1539,6 +1861,8 @@ impl GatewayManager {
                     done,
                     #[cfg(windows)]
                     _job,
+                    #[cfg(target_os = "macos")]
+                    _mac_guard,
                 } => {
                     let done_clone = Arc::clone(&done);
                     *guard = ManagedSlot::Stopping {
@@ -1547,6 +1871,8 @@ impl GatewayManager {
                         done,
                         #[cfg(windows)]
                         _job,
+                        #[cfg(target_os = "macos")]
+                        _mac_guard,
                     };
                     drop(guard);
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1570,6 +1896,8 @@ impl GatewayManager {
                             done: Arc::clone(&done),
                             #[cfg(windows)]
                             _job: proc._job,
+                            #[cfg(target_os = "macos")]
+                            _mac_guard: proc._mac_guard,
                         };
                         Some((
                             proc.pid,
@@ -1642,8 +1970,7 @@ impl GatewayManager {
         if !exited {
             let taken = child_arc.lock().unwrap().take();
             if let Some(mut c) = taken {
-                let _ = c.kill();
-                let _ = c.wait();
+                terminate_and_reap_child(&mut c);
             }
         }
 
@@ -1860,13 +2187,14 @@ impl GatewayManager {
     }
 
     /// 两步式配对第二步：后台阻塞等待 `mgy pair --wait-session <id> --timeout <sec> --json`
-    /// 绑定窗口会话 ID 与代际票据，配合 Job Object / PDEATHSIG 保护，彻底隔离旧窗口销毁与新窗口等待。
+    /// 绑定窗口会话 ID、尝试编号与代际票据，配合 Job Object / PDEATHSIG / macOS 管道监护保护，彻底隔离旧窗口销毁与旧取消竞态。
     pub fn wait_pairing_session_with_ticket(
         &self,
         session_id: &str,
         timeout_sec: u32,
         my_gen: u64,
         window_session: u64,
+        attempt_id: u64,
     ) -> Result<PairWaitResult, String> {
         let sid = session_id.trim();
         if !is_safe_cli_token(sid) {
@@ -1876,12 +2204,13 @@ impl GatewayManager {
         let clamped_timeout = timeout_sec.clamp(1, 300);
         let data_dir = self.active_data_dir_strict()?;
 
-        // 取出旧等待句柄并在锁外终止回收（若窗口会话已失效或票据已被新代际覆盖则直接取消）
+        // 取出旧等待句柄并在锁外终止回收（若窗口会话已失效、尝试已被取消或票据已被覆盖则直接取消）
         let prev_wait = {
             let mut pw = self.pair_wait.lock().unwrap();
             if self.shutting_down.load(Ordering::SeqCst)
                 || window_session == 0
                 || pw.active_window_session != window_session
+                || attempt_id <= pw.cancelled_up_to_attempt
                 || pw.gen != my_gen
             {
                 return Ok(PairWaitResult {
@@ -1920,7 +2249,10 @@ impl GatewayManager {
         #[cfg(target_os = "linux")]
         let mut child = spawn_with_linux_pdeathsig(cmd)
             .map_err(|e| format!("启动配对等待进程失败: {e}"))?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let (mut child, mac_guard) = spawn_with_macos_parent_guard(cmd)
+            .map_err(|e| format!("启动配对等待进程失败: {e}"))?;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("启动配对等待进程失败: {e}"))?;
@@ -1928,8 +2260,7 @@ impl GatewayManager {
         let job = match attach_kill_on_close_job(&child) {
             Ok(j) => j,
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_and_reap_child(&mut child);
                 return Err(format!("绑定配对等待进程保护失败：{err}"));
             }
         };
@@ -1940,27 +2271,31 @@ impl GatewayManager {
             .ok_or_else(|| "无法读取配对等待输出流".to_string())?;
         let stderr = child.stderr.take();
 
-        // 登记前复核窗口会话与代际：若 spawn 期间已收到取消、窗口销毁或新等待请求，立刻终止并回收本进程
+        // 登记前复核窗口会话、尝试编号与代际：若 spawn 期间已收到取消、窗口销毁或新等待请求，立刻终止并回收本进程
         let superseded_child = {
             let mut pw = self.pair_wait.lock().unwrap();
             if self.shutting_down.load(Ordering::SeqCst)
                 || pw.active_window_session != window_session
+                || attempt_id <= pw.cancelled_up_to_attempt
                 || pw.gen != my_gen
             {
                 Some(child)
             } else {
                 pw.active = Some(ActivePairWait {
                     gen: my_gen,
+                    window_session,
+                    attempt_id,
                     child,
                     #[cfg(windows)]
                     _job: job,
+                    #[cfg(target_os = "macos")]
+                    _mac_guard: mac_guard,
                 });
                 None
             }
         };
         if let Some(mut stale_child) = superseded_child {
-            let _ = stale_child.kill();
-            let _ = stale_child.wait();
+            terminate_and_reap_child(&mut stale_child);
             return Ok(PairWaitResult {
                 status: "cancelled".to_string(),
                 device: None,
@@ -2386,16 +2721,27 @@ impl GatewayManager {
         }
     }
 
-    /// 统一更新入口：在生命周期锁内按规范路径校验目标可执行文件身份与版本，仅当当前受管实例与更新目标一致时才停机并在原目标上恢复重启
+    /// 统一更新入口：在生命周期锁内按规范路径与版本校验目标，锁定已检查版本标签，并仅在受管实例启动时固化的真实路径匹配时才停机恢复
     pub fn apply_mgy_update_verified(
         &self,
         app: &AppHandle,
         expected_path: Option<&str>,
         expected_version: Option<&str>,
+        target_tag: Option<&str>,
     ) -> Result<UpdateApplyView, String> {
         self.ensure_not_shutting_down()?;
         let _life = self.lifecycle.lock().unwrap();
         self.ensure_not_shutting_down()?;
+
+        let clean_target_tag = match target_tag.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(tag) => {
+                if !is_safe_cli_token(tag) {
+                    return Err("目标更新版本标签格式无效，请重新检查更新。".to_string());
+                }
+                Some(tag)
+            }
+            None => None,
+        };
 
         let bin = self.resolve_mgy_binary_strict()?;
         let concrete_bin = canonicalize_binary_path(&bin);
@@ -2436,14 +2782,13 @@ impl GatewayManager {
             }
         }
 
-        // 仅当当前运行中的受管子进程实际指向同一目标二进制时才执行停机与原目标恢复，避免更新 B 时误停/替换正在运行的 A
+        // 仅当当前受管进程启动时固化的真实路径与更新目标一致时才执行停机与原目标恢复，符号链接重定向绝不误停运行中的原实例
         let _ = self.poll_managed_pid();
         let managed_target_to_restart: Option<(PathBuf, PathBuf)> = {
             let guard = self.managed.lock().unwrap();
             match &*guard {
                 ManagedSlot::Running(proc) => {
-                    let managed_concrete = canonicalize_binary_path(&proc.mgy_bin);
-                    if same_canonical_path(&managed_concrete, &concrete_bin) {
+                    if same_canonical_path(&proc.mgy_bin, &concrete_bin) {
                         Some((proc.mgy_bin.clone(), proc.data_dir.clone()))
                     } else {
                         None
@@ -2461,12 +2806,24 @@ impl GatewayManager {
                 self.stop_managed_locked(Some(app))?;
                 thread::sleep(Duration::from_millis(300));
             }
-            self.apply_mgy_update_locked(app, &concrete_bin, &data_dir, &cur_ver, &fallback_source)
+            self.apply_mgy_update_locked(
+                app,
+                &concrete_bin,
+                &data_dir,
+                &cur_ver,
+                &fallback_source,
+                clean_target_tag,
+            )
         };
 
         // 退出替换保护后立刻清空状态与二进制元数据缓存，确保后续探活全部来自实时 status
         *self.last_overview.lock().unwrap() = None;
         *self.binary_meta_cache.lock().unwrap() = None;
+
+        // 若退出流程已经启动，不再重启受管网关，确保关闭过程立刻收敛
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("应用正在退出，已取消更新并停止恢复网关。".to_string());
+        }
 
         match update_outcome {
             Ok(mut res) => {
@@ -2541,15 +2898,41 @@ impl GatewayManager {
         data_dir: &Path,
         cur_ver: &str,
         fallback_source: &str,
+        target_tag: Option<&str>,
     ) -> Result<UpdateApplyView, String> {
         self.cancel_pair_wait();
+        self.ensure_not_shutting_down()?;
 
-        match run_mgy_json(
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        {
+            let mut slot = self.active_update.lock().unwrap();
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err("应用正在退出，已取消更新。".to_string());
+            }
+            *slot = Some(ActiveUpdateOp {
+                cancel: Arc::clone(&cancel),
+                done: Arc::clone(&done),
+            });
+        }
+        let _update_guard = ActiveUpdateGuard {
+            slot: &self.active_update,
+            done,
+        };
+
+        let mut args: Vec<&str> = vec!["update"];
+        if let Some(tag) = target_tag {
+            args.push("--version");
+            args.push(tag);
+        }
+
+        match run_mgy_json_cancellable(
             bin,
-            &["update"],
+            &args,
             Some(data_dir),
             TIMEOUT_UPDATE_APPLY,
             Some("update"),
+            Some(cancel.as_ref()),
         ) {
             Ok(d) => {
                 let updated = d.get("updated").and_then(Value::as_bool).unwrap_or(false);
@@ -2761,7 +3144,7 @@ struct CapturedOutput {
     truncated: bool,
 }
 
-/// 带超时、可中断信号与单路体积上限的隐藏子进程执行器（并发排空 stdout/stderr，超时或取消即终止回收）
+/// 带超时、可中断信号、进程组/Job 隔离与限时流回收的隐藏子进程执行器（防止孙进程继承管道拖死清理）
 fn run_command_with_timeout_cancellable(
     mut cmd: Command,
     timeout: Duration,
@@ -2774,6 +3157,13 @@ fn run_command_with_timeout_cancellable(
     #[cfg(windows)]
     {
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setpgid(0, 0);
+            Ok(())
+        });
     }
 
     if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
@@ -2792,22 +3182,27 @@ fn run_command_with_timeout_cancellable(
         details: None,
     })?;
 
+    #[cfg(windows)]
+    let job_guard = attach_kill_on_close_job(&child).ok();
+
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
 
-    let out_thread = thread::spawn(move || {
+    thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(p) = stdout_pipe {
             let _ = p.take(max_bytes + 1).read_to_end(&mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_thread = thread::spawn(move || {
+    thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(p) = stderr_pipe {
             let _ = p.take(max_bytes + 1).read_to_end(&mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
 
     enum WaitStop {
@@ -2822,20 +3217,17 @@ fn run_command_with_timeout_cancellable(
             Ok(Some(st)) => break WaitStop::Exited(st),
             Ok(None) => {
                 if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_and_reap_child(&mut child);
                     break WaitStop::Cancelled;
                 }
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_and_reap_child(&mut child);
                     break WaitStop::TimedOut;
                 }
                 thread::sleep(Duration::from_millis(25));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_and_reap_child(&mut child);
                 break WaitStop::TimedOut;
             }
         }
@@ -2844,8 +3236,10 @@ fn run_command_with_timeout_cancellable(
     let exit_status = match stop {
         WaitStop::Exited(st) => st,
         WaitStop::Cancelled => {
-            let _ = out_thread.join();
-            let _ = err_thread.join();
+            #[cfg(windows)]
+            drop(job_guard);
+            let _ = out_rx.recv_timeout(Duration::from_millis(120));
+            let _ = err_rx.recv_timeout(Duration::from_millis(120));
             return Err(CliJsonError {
                 code: "cancelled".to_string(),
                 message: "操作已被中断".to_string(),
@@ -2854,8 +3248,10 @@ fn run_command_with_timeout_cancellable(
             });
         }
         WaitStop::TimedOut => {
-            let _ = out_thread.join();
-            let _ = err_thread.join();
+            #[cfg(windows)]
+            drop(job_guard);
+            let _ = out_rx.recv_timeout(Duration::from_millis(120));
+            let _ = err_rx.recv_timeout(Duration::from_millis(120));
             return Err(CliJsonError {
                 code: "timeout".to_string(),
                 message: format!("mgy 命令执行超时（>{} 秒）", timeout.as_secs()),
@@ -2865,8 +3261,37 @@ fn run_command_with_timeout_cancellable(
         }
     };
 
-    let out_bytes = out_thread.join().unwrap_or_default();
-    let err_bytes = err_thread.join().unwrap_or_default();
+    // 将同一截止时间延伸至输出流收集，避免继承 stdout/stderr 的孙进程导致无限阻塞
+    let out_bytes = match out_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(b) => b,
+        Err(_) => {
+            #[cfg(unix)]
+            kill_unix_process_group(child.id());
+            #[cfg(windows)]
+            drop(job_guard);
+            return Err(CliJsonError {
+                code: "timeout".to_string(),
+                message: format!("等待 mgy 标准输出关闭超时（>{} 秒）", timeout.as_secs()),
+                retry_after_seconds: None,
+                details: None,
+            });
+        }
+    };
+    let err_bytes = match err_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(b) => b,
+        Err(_) => {
+            #[cfg(unix)]
+            kill_unix_process_group(child.id());
+            #[cfg(windows)]
+            drop(job_guard);
+            return Err(CliJsonError {
+                code: "timeout".to_string(),
+                message: format!("等待 mgy 错误输出关闭超时（>{} 秒）", timeout.as_secs()),
+                retry_after_seconds: None,
+                details: None,
+            });
+        }
+    };
     let truncated = out_bytes.len() as u64 > max_bytes || err_bytes.len() as u64 > max_bytes;
 
     Ok(CapturedOutput {
@@ -3594,25 +4019,33 @@ fn read_verified_runtime_bind_host(
     Some(rt_host)
 }
 
-/// 归一化应用偏好中的显式路径为稳定绝对路径，防止切换工作目录或开机自启时解析偏移
-fn normalize_preferences(mut prefs: AppPreferences) -> AppPreferences {
-    prefs.mgy_path = prefs.mgy_path.and_then(|raw| {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(absolutize_path(PathBuf::from(trimmed)).to_string_lossy().to_string())
+/// 严格归一化应用偏好中的显式路径为绝对路径（含 Windows 盘符相对路径），确保跨目录/自启启动稳定一致
+fn normalize_preferences(mut prefs: AppPreferences) -> Result<AppPreferences, String> {
+    prefs.mgy_path = match prefs.mgy_path {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let abs = absolutize_path_strict(PathBuf::from(trimmed))?;
+                Some(abs.to_string_lossy().to_string())
+            }
         }
-    });
-    prefs.custom_data_dir = prefs.custom_data_dir.and_then(|raw| {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(absolutize_path(PathBuf::from(trimmed)).to_string_lossy().to_string())
+        None => None,
+    };
+    prefs.custom_data_dir = match prefs.custom_data_dir {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let abs = absolutize_path_strict(PathBuf::from(trimmed))?;
+                Some(abs.to_string_lossy().to_string())
+            }
         }
-    });
-    prefs
+        None => None,
+    };
+    Ok(prefs)
 }
 
 pub fn discover_mgy_binary() -> Option<PathBuf> {
@@ -3721,7 +4154,7 @@ fn load_app_preferences() -> AppPreferences {
     let path = app_prefs_path();
     if let Ok(s) = fs::read_to_string(&path) {
         if let Ok(parsed) = serde_json::from_str::<AppPreferences>(&s) {
-            let normalized = normalize_preferences(parsed.clone());
+            let normalized = normalize_preferences(parsed.clone()).unwrap_or_else(|_| parsed.clone());
             if normalized != parsed {
                 let _ = save_app_preferences(&normalized);
             }
@@ -3759,7 +4192,7 @@ fn load_app_preferences() -> AppPreferences {
             }
             if let Ok(s) = fs::read_to_string(&candidate) {
                 if let Ok(parsed) = serde_json::from_str::<AppPreferences>(&s) {
-                    let normalized = normalize_preferences(parsed);
+                    let normalized = normalize_preferences(parsed.clone()).unwrap_or(parsed);
                     let _ = save_app_preferences(&normalized);
                     return normalized;
                 }
@@ -3769,13 +4202,12 @@ fn load_app_preferences() -> AppPreferences {
     AppPreferences::default()
 }
 
+/// 串行且原子写入桌面端偏好 JSON（同目录 0600 临时文件 + fsync + 原子替换，绝不截断损坏已有配置）
 fn save_app_preferences(prefs: &AppPreferences) -> Result<(), String> {
+    let _guard = PREFS_FILE_LOCK.lock().unwrap();
     let path = app_prefs_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
-    }
     let body = serde_json::to_string_pretty(prefs).map_err(|e| e.to_string())?;
-    fs::write(&path, body).map_err(|e| format!("保存应用设置失败: {e}"))
+    atomic_write_file(&path, body.as_bytes()).map_err(|e| format!("保存应用设置失败: {e}"))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -4114,7 +4546,13 @@ pub fn set_autostart_enabled(_enabled: bool, _current_exe: &Path) -> Result<bool
 
 fn is_loopback_listen_host(host: &str) -> bool {
     let h = host.trim().trim_matches(|c| c == '[' || c == ']');
-    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return ip.is_loopback();
+    }
+    false
 }
 
 fn parse_scheme_and_port(url: &str) -> Option<(&str, u16)> {
@@ -4583,10 +5021,20 @@ mod tests {
             mgy_path: Some("./tools/mgy".to_string()),
             custom_data_dir: Some("  ".to_string()),
             auto_start_gateway_on_launch: true,
-        });
+        })
+        .expect("normalize relative preferences");
         let mgy_p = PathBuf::from(normalized.mgy_path.expect("normalized mgy_path"));
         assert!(mgy_p.is_absolute());
         assert!(normalized.custom_data_dir.is_none());
+
+        // 完整覆盖 IPv4 127.0.0.0/8 与 IPv6 ::1 回环段判断
+        assert!(is_loopback_listen_host("127.0.0.1"));
+        assert!(is_loopback_listen_host("127.0.0.2"));
+        assert!(is_loopback_listen_host("127.255.255.254"));
+        assert!(is_loopback_listen_host("[::1]"));
+        assert!(is_loopback_listen_host("LOCALHOST"));
+        assert!(!is_loopback_listen_host("192.168.1.50"));
+        assert!(!is_loopback_listen_host("0.0.0.0"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
