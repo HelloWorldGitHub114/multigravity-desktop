@@ -732,13 +732,13 @@ export function App() {
       ? "dot dot-warn"
       : "dot dot-off";
 
-  const displayBindHost = overview
-    ? overview.effective_bind_host.trim() || "0.0.0.0"
-    : "";
   const overviewMeta = overview
     ? [
-        `${displayBindHost}:${overview.listen_port}`,
-        overview.running_version ? `v${overview.running_version}` : overview.mgy_version ? `v${overview.mgy_version}` : "",
+        overview.running_version
+          ? `v${overview.running_version}`
+          : overview.mgy_version
+            ? `v${overview.mgy_version}`
+            : "",
         overview.gateway_name,
       ]
         .filter(Boolean)
