@@ -154,7 +154,7 @@ export interface StagedSettingsView {
 }
 
 export interface QuitBlockedPayload {
-  req_id: number | null;
+  req_id: number;
   phase: "prepare_timeout" | "native_flush_failed";
   reason: string;
 }
@@ -187,6 +187,7 @@ export interface UpdateApplyView {
   running_version: string;
   service_installed: boolean;
   restart_required: boolean;
+  target_path: string;
   error_code: string | null;
   message: string;
 }

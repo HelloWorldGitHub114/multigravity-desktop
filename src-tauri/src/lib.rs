@@ -541,13 +541,14 @@ impl ShutdownCoordinator {
 
 #[derive(Debug, Clone, serde::Serialize)]
 struct QuitBlockedPayload {
-    req_id: Option<u64>,
+    req_id: u64,
     phase: &'static str,
     reason: String,
 }
 
 /// 可恢复退出流程（覆盖托盘退出与 macOS 原生 applicationShouldTerminate）：
-/// 若主窗口存活，先通知前端冻结编辑并排空全部在途暂存 IPC；确认交接后再冻结并落盘 Rust 暂存区，失败时携带请求 ID 与阶段取消退出并唤起主界面。
+/// 为每一次退出尝试（含仅托盘退出）分配唯一非零请求 ID；若主窗口存活，先通知前端冻结编辑并排空全部在途暂存 IPC；
+/// 确认交接后再冻结并落盘 Rust 暂存区，失败时在主线程原子消费 macOS 原生回复标记、派发事件并释放互斥锁。
 fn spawn_recoverable_quit(
     app: AppHandle,
     mgr: Arc<GatewayManager>,
@@ -563,26 +564,28 @@ fn spawn_recoverable_quit(
         return;
     }
     std::thread::spawn(move || {
-        let abort_quit = |req_id: Option<u64>, phase: &'static str, err: String| {
+        let quit_req_id = mgr.next_quit_req_id();
+
+        let abort_quit = |phase: &'static str, err: String| {
             mgr.mark_quit_blocked_notice(true);
             let h_ui = app.clone();
             let q_flag = Arc::clone(&quit_in_progress);
+            #[cfg(target_os = "macos")]
+            let ns_reply = Arc::clone(&pending_ns_reply);
             let payload = QuitBlockedPayload {
-                req_id,
+                req_id: quit_req_id,
                 phase,
                 reason: err,
             };
-            #[cfg(target_os = "macos")]
-            let reply_needed = pending_ns_reply.swap(false, Ordering::SeqCst);
             if app
                 .run_on_main_thread(move || {
+                    // 在主线程内原子消费 pending_ns_reply 并回复 AppKit，随后再释放 quit_in_progress，彻底避免与并发 Dock Quit 竞态
                     #[cfg(target_os = "macos")]
-                    if reply_needed {
+                    if ns_reply.swap(false, Ordering::SeqCst) {
                         macos_quit::reply_should_terminate(false);
                     }
                     ensure_main_window(&h_ui);
                     let _ = h_ui.emit("mgy-quit-blocked", payload);
-                    // 等主线程完成 mgy-quit-blocked 派发后再释放互斥锁，防止新一轮退出抢先到达前端
                     q_flag.store(false, Ordering::SeqCst);
                 })
                 .is_err()
@@ -592,11 +595,9 @@ fn spawn_recoverable_quit(
         };
 
         // 若主窗口当前存在，先等待前端冻结编辑并确认已把最新草稿交接给 Rust，再冻结落盘
-        let mut prepare_req_id: Option<u64> = None;
         if app.get_webview_window("main").is_some() {
-            let (req_id, done) = mgr.begin_quit_prepare();
-            prepare_req_id = Some(req_id);
-            let _ = app.emit("mgy-prepare-quit", req_id);
+            let done = mgr.begin_quit_prepare_with_id(quit_req_id);
+            let _ = app.emit("mgy-prepare-quit", quit_req_id);
             let acked = {
                 let (lock, cvar) = &*done;
                 let g = lock.lock().unwrap();
@@ -605,10 +606,9 @@ fn spawn_recoverable_quit(
                     .unwrap();
                 *res_g
             };
-            mgr.clear_quit_prepare(req_id);
+            mgr.clear_quit_prepare(quit_req_id);
             if !acked && app.get_webview_window("main").is_some() {
                 abort_quit(
-                    Some(req_id),
                     "prepare_timeout",
                     "前台设置草稿尚未完成交接，已取消本次退出，请确认保存后再试。".to_string(),
                 );
@@ -618,7 +618,7 @@ fn spawn_recoverable_quit(
 
         let deadline = Instant::now() + Duration::from_secs(6);
         if let Err(err) = mgr.freeze_and_flush_staged_settings(Some(&app)) {
-            abort_quit(prepare_req_id, "native_flush_failed", err);
+            abort_quit("native_flush_failed", err);
             return;
         }
         mgr.mark_quit_blocked_notice(false);
@@ -626,10 +626,18 @@ fn spawn_recoverable_quit(
         allow_exit.store(true, Ordering::SeqCst);
         #[cfg(target_os = "macos")]
         {
-            if pending_ns_reply.swap(false, Ordering::SeqCst) {
-                let _ = app.run_on_main_thread(move || {
-                    macos_quit::reply_should_terminate(true);
-                });
+            let h_exit = app.clone();
+            let ns_reply = Arc::clone(&pending_ns_reply);
+            if app
+                .run_on_main_thread(move || {
+                    if ns_reply.swap(false, Ordering::SeqCst) {
+                        macos_quit::reply_should_terminate(true);
+                    } else {
+                        h_exit.exit(0);
+                    }
+                })
+                .is_ok()
+            {
                 return;
             }
         }

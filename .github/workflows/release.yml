@@ -193,14 +193,41 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Download Windows release assets
+        uses: actions/download-artifact@v4
         with:
+          name: windows-assets
           path: all-assets
-          merge-multiple: true
 
-      - name: Generate SHA-256 checksums
+      - name: Download macOS release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-assets
+          path: all-assets
+
+      - name: Verify complete release deliverable set and generate SHA-256 checksums
+        shell: bash
         working-directory: all-assets
-        run: sha256sum * > SHA256SUMS.txt
+        env:
+          TARGET_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          EXPECTED=(
+            "multigravity-desktop-${TARGET_TAG}-windows-x64-portable.zip"
+            "multigravity-desktop-${TARGET_TAG}-windows-x64-setup.exe"
+            "multigravity-desktop-${TARGET_TAG}-macos-arm64.dmg"
+          )
+          for f in "${EXPECTED[@]}"; do
+            if [ ! -f "$f" ] || [ ! -s "$f" ]; then
+              echo "::error::Missing or empty required release deliverable: $f"
+              exit 1
+            fi
+          done
+          sha256sum "${EXPECTED[@]}" > SHA256SUMS.txt
+          if [ ! -s SHA256SUMS.txt ]; then
+            echo "::error::Generated SHA256SUMS.txt is empty"
+            exit 1
+          fi
 
       - name: Verify remote tag before uploading draft
         shell: bash
@@ -290,11 +317,23 @@ jobs:
               return peeled_sha or direct_sha
 
           asset_dir = "all-assets"
+          expected_deliverables = [
+              f"multigravity-desktop-{target}-windows-x64-portable.zip",
+              f"multigravity-desktop-{target}-windows-x64-setup.exe",
+              f"multigravity-desktop-{target}-macos-arm64.dmg",
+              "SHA256SUMS.txt",
+          ]
           asset_files = sorted(
               f for f in os.listdir(asset_dir) if os.path.isfile(os.path.join(asset_dir, f))
           )
-          if not asset_files:
-              raise SystemExit("::error::No release assets found in all-assets/")
+          if asset_files != sorted(expected_deliverables):
+              raise SystemExit(
+                  f"::error::Incomplete or unexpected release asset set: got {asset_files}, expected {sorted(expected_deliverables)}"
+              )
+          for fname in expected_deliverables:
+              fpath = os.path.join(asset_dir, fname)
+              if not os.path.isfile(fpath) or os.path.getsize(fpath) <= 0:
+                  raise SystemExit(f"::error::Required release asset missing or empty: {fname}")
 
           # Refuse to overwrite an already published release for this tag.
           tag_url = f"https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(target, safe='')}"

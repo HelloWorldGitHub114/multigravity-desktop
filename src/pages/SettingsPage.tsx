@@ -89,6 +89,7 @@ export function SettingsPage({
 }: Props) {
   const [env, setEnv] = useState<EnvSettings | null>(null);
   const [envLoadError, setEnvLoadError] = useState<string | null>(null);
+  const [prefsLoadError, setPrefsLoadError] = useState<string | null>(null);
   const [stagedHydrated, setStagedHydrated] = useState(false);
   const [hydrateError, setHydrateError] = useState<string | null>(null);
   const [reloadingAfterDiscard, setReloadingAfterDiscard] = useState(false);
@@ -170,9 +171,16 @@ export function SettingsPage({
 
   const reloadEnv = useCallback(async () => {
     setEnvLoadError(null);
+    const startEnvRev = settingsQueue.getEnvPersistRev();
     try {
       await settingsQueue.ensureHydrated().catch(() => {});
       const diskEnv = await desktopApi.getEnvSettings();
+      if (
+        settingsQueue.getEnvPersistRev() !== startEnvRev &&
+        envLatestRef.current !== null
+      ) {
+        return;
+      }
       const effectiveEnv = applyEnvOverlay(diskEnv, settingsQueue.getUnsavedEnvPatch());
       setEnv(effectiveEnv);
       envLatestRef.current = effectiveEnv;
@@ -182,6 +190,8 @@ export function SettingsPage({
     } catch (err) {
       setEnv(null);
       envLatestRef.current = null;
+      setPortInput("");
+      portRollbackTargetRef.current = null;
       setEnvLoadError(String(err));
     }
   }, [settingsQueue]);
@@ -191,6 +201,10 @@ export function SettingsPage({
     // 若跨页签期间有放弃草稿仍在进行，必须等待其完成后再读取磁盘状态，避免重挂载页面重载并复活已放弃草稿
     await settingsQueue.waitForDiscardIdle();
     if (loadSeqRef.current !== myLoadSeq) return;
+
+    // 读盘前捕获持久化版本号；若读盘期间有较新保存完成，丢弃过期旧快照避免覆盖新值
+    const startEnvRev = settingsQueue.getEnvPersistRev();
+    const startPrefsRev = settingsQueue.getPrefsPersistRev();
 
     const [envRes, prefsRes, autoRes, hydrateRes] = await Promise.allSettled([
       desktopApi.getEnvSettings(),
@@ -207,26 +221,45 @@ export function SettingsPage({
       hydratedOk ? null : String(hydrateRes.reason ?? "无法读取未保存草稿状态"),
     );
 
+    let needRetryEnv = false;
     if (envRes.status === "fulfilled") {
-      const effectiveEnv = applyEnvOverlay(
-        envRes.value,
-        settingsQueue.getUnsavedEnvPatch(),
-      );
-      setEnv(effectiveEnv);
-      envLatestRef.current = effectiveEnv;
-      lastSavedPortRef.current = envRes.value.port;
-      portRollbackTargetRef.current = null;
-      setPortInput(String(effectiveEnv.port));
-      setEnvLoadError(null);
+      if (settingsQueue.getEnvPersistRev() === startEnvRev) {
+        const effectiveEnv = applyEnvOverlay(
+          envRes.value,
+          settingsQueue.getUnsavedEnvPatch(),
+        );
+        setEnv(effectiveEnv);
+        envLatestRef.current = effectiveEnv;
+        lastSavedPortRef.current = envRes.value.port;
+        portRollbackTargetRef.current = null;
+        setPortInput(String(effectiveEnv.port));
+        setEnvLoadError(null);
+      } else if (envLatestRef.current === null) {
+        needRetryEnv = true;
+      }
     } else {
+      // 读盘失败（含放弃草稿后重载失败）必须清空旧表单状态，防止用户继续编辑并重新保存已放弃值
+      setEnv(null);
+      envLatestRef.current = null;
+      setPortInput("");
+      portRollbackTargetRef.current = null;
       setEnvLoadError(String(envRes.reason));
     }
+
+    let needRetryPrefs = false;
     if (prefsRes.status === "fulfilled") {
-      const effectivePrefs = settingsQueue.getUnsavedPrefs() ?? prefsRes.value;
-      setPrefs(effectivePrefs);
-      prefsLatestRef.current = effectivePrefs;
+      if (settingsQueue.getPrefsPersistRev() === startPrefsRev) {
+        const effectivePrefs = settingsQueue.getUnsavedPrefs() ?? prefsRes.value;
+        setPrefs(effectivePrefs);
+        prefsLatestRef.current = effectivePrefs;
+        setPrefsLoadError(null);
+      } else if (prefsLatestRef.current === null) {
+        needRetryPrefs = true;
+      }
     } else {
-      setError(String(prefsRes.reason));
+      setPrefs(null);
+      prefsLatestRef.current = null;
+      setPrefsLoadError(String(prefsRes.reason));
     }
     if (autoRes.status === "fulfilled") {
       setAutostart(autoRes.value);
@@ -235,6 +268,10 @@ export function SettingsPage({
     lastDiscardSeqRef.current = snap.discardCompletedSeq;
     setQueueState(snap);
     setPrefsLoaded(true);
+
+    if (needRetryEnv || needRetryPrefs) {
+      void loadAllSettings();
+    }
   }, [settingsQueue]);
 
   useEffect(() => {
@@ -282,13 +319,13 @@ export function SettingsPage({
   );
 
   useEffect(() => {
-    if (supportsUpdateV1) {
+    if (supportsUpdateV1 && !busy) {
       if (autoCheckNonce > 0) {
         setApplyOutcome(null);
       }
       onCheckUpdateRef.current(autoCheckNonce > 0);
     }
-  }, [supportsUpdateV1, autoCheckNonce]);
+  }, [supportsUpdateV1, autoCheckNonce, busy]);
 
   useEffect(() => {
     if (!prefsLoaded) return;
@@ -398,10 +435,14 @@ export function SettingsPage({
     const parsed = Number(trimmed);
     if (trimmed !== "" && Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
       portRollbackTargetRef.current = null;
+      const failedPort = settingsQueue.getFailedEnvPatch()?.port;
+      const unsavedPort = settingsQueue.getUnsavedEnvPatch()?.port;
+      // 失焦仅冲刷真正处于防抖中的改动或尚未入队的新端口；已保存失败的端口由“重试保存 / 放弃未保存更改”显式控制，防止点击放弃时 blur 抢先重放保存
       if (
-        parsed !== lastSavedPortRef.current ||
         hadPortTimer ||
-        settingsQueue.getUnsavedEnvPatch()?.port != null
+        (parsed !== lastSavedPortRef.current &&
+          failedPort !== parsed &&
+          unsavedPort !== parsed)
       ) {
         const next = { ...(envLatestRef.current ?? env), port: parsed };
         setEnv(next);
@@ -883,6 +924,18 @@ export function SettingsPage({
               <span className="toggle-track" />
             </label>
           </div>
+
+          {!prefs && prefsLoadError && (
+            <div className="form-row" style={{ background: "var(--danger-soft)", flexWrap: "wrap" }}>
+              <div className="form-row-copy">
+                <div className="form-label">无法读取桌面端偏好配置</div>
+                <div className="form-desc">{prefsLoadError}</div>
+              </div>
+              <button className="btn btn-sm" onClick={() => void loadAllSettings()}>
+                重新读取
+              </button>
+            </div>
+          )}
 
           {prefs && (
             <>

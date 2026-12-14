@@ -83,8 +83,13 @@ function normalizePathForCompare(raw: string): string {
     : trimmed.startsWith("\\\\?\\")
       ? trimmed.slice(4)
       : trimmed;
-  if (/^([a-zA-Z]:[\\/]|\\\\)/.test(stripped)) {
-    return stripped.replace(/\\/g, "/").toLowerCase();
+  // 后端 target_path 已经过文件系统 canonicalize（Windows GetFinalPathNameByHandleW），
+  // 仅统一盘符大小写与斜杠方向、保留目录/文件名真实大小写，从而兼容 Windows 大小写敏感 NTFS 目录
+  if (/^[a-zA-Z]:[\\/]/.test(stripped)) {
+    return `${stripped[0].toUpperCase()}:${stripped.slice(2).replace(/\\/g, "/")}`;
+  }
+  if (stripped.startsWith("\\\\")) {
+    return stripped.replace(/\\/g, "/");
   }
   return stripped;
 }
@@ -629,11 +634,11 @@ export function App() {
       }
       if (res.error_code === "windows_recovery_failed") {
         setUpdateRecoveryError({
-          targetPath: expectedTargetPath || startOverviewPath,
+          targetPath: res.target_path || expectedTargetPath || startOverviewPath,
           message: res.message,
         });
       } else if (res.updated || res.up_to_date) {
-        const verifiedPath = expectedTargetPath || startOverviewPath;
+        const verifiedPath = res.target_path || expectedTargetPath || startOverviewPath;
         setUpdateRecoveryError((prev) =>
           prev && verifiedPath && sameBinaryPath(prev.targetPath, verifiedPath)
             ? null

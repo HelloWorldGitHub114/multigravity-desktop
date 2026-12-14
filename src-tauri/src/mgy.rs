@@ -226,6 +226,7 @@ pub struct UpdateApplyView {
     pub running_version: String,
     pub service_installed: bool,
     pub restart_required: bool,
+    pub target_path: String,
     pub error_code: Option<String>,
     pub message: String,
 }
@@ -838,15 +839,19 @@ impl GatewayManager {
         self.pair_wait.lock().unwrap().active_window_session
     }
 
-    /// 发起退出前前端草稿准备握手：返回请求 ID 与等待条件变量
-    pub fn begin_quit_prepare(&self) -> (u64, Arc<(Mutex<bool>, Condvar)>) {
-        let req_id = self.quit_prepare_counter.fetch_add(1, Ordering::SeqCst) + 1;
+    /// 为每一次退出尝试（包括仅托盘常驻退出）分配全局唯一非零请求 ID
+    pub fn next_quit_req_id(&self) -> u64 {
+        self.quit_prepare_counter.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 以指定请求 ID 注册退出前前端草稿准备握手等待器
+    pub fn begin_quit_prepare_with_id(&self, req_id: u64) -> Arc<(Mutex<bool>, Condvar)> {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         *self.quit_prepare_waiter.lock().unwrap() = Some(QuitPrepareWaiter {
             req_id,
             done: Arc::clone(&done),
         });
-        (req_id, done)
+        done
     }
 
     pub fn ack_quit_prepare(&self, req_id: u64) {
@@ -3241,8 +3246,22 @@ impl GatewayManager {
         })
     }
 
-    /// 检查官方 mgy 更新（update.v1 模式下走纯结构化 `mgy update --check --json`，并在检查前后比对同一文件身份、绑定请求序号）
+    /// 仅清理属于当前检查请求 ID 的更新检查快照，避免旧请求擦除较新的检查快照
+    fn clear_checked_update_if_owned(&self, expected_check_id: Option<u64>) {
+        let mut guard = self.checked_update.lock().unwrap();
+        let should_clear = match (expected_check_id, guard.as_ref()) {
+            (Some(exp_cid), Some(snap)) => snap.check_id == exp_cid,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if should_clear {
+            *guard = None;
+        }
+    }
+
+    /// 检查官方 mgy 更新（通过 lifecycle 锁与更新执行串行化，并在检查前后比对同一文件身份、绑定请求序号）
     pub fn check_mgy_update(&self) -> Result<UpdateCheckView, String> {
+        let _life = self.lifecycle.lock().unwrap();
         let bin = self.resolve_mgy_binary_strict()?;
         let data_dir = self.active_data_dir_strict()?;
         let canonical_bin = canonicalize_binary_path(&bin);
@@ -3436,25 +3455,17 @@ impl GatewayManager {
         data_dir: &Path,
     ) -> Result<(PathBuf, FileIdentity, String, String), UpdateRevalidateError> {
         let invalidate_check = || {
-            let mut guard = self.checked_update.lock().unwrap();
-            let should_clear = match (expected_check_id, guard.as_ref()) {
-                (Some(exp_cid), Some(snap)) => snap.check_id <= exp_cid,
-                _ => true,
-            };
-            if should_clear {
-                *guard = None;
-            }
-            drop(guard);
+            self.clear_checked_update_if_owned(expected_check_id);
             *self.binary_meta_cache.lock().unwrap() = None;
         };
 
         let bin = self
             .resolve_mgy_binary_strict()
-            .map_err(UpdateRevalidateError::CheckInvalidated)?;
+            .map_err(UpdateRevalidateError::TargetChanged)?;
         let concrete_bin = canonicalize_binary_path(&bin);
         let Some(current_identity) = FileIdentity::of_concrete(&concrete_bin) else {
             invalidate_check();
-            return Err(UpdateRevalidateError::CheckInvalidated(format!(
+            return Err(UpdateRevalidateError::TargetChanged(format!(
                 "目标 mgy 可执行文件已不存在或无法读取：{}，已中止更新，请重新检查更新。",
                 concrete_bin.display()
             )));
@@ -3465,7 +3476,7 @@ impl GatewayManager {
             let exp_path_ref = Path::new(exp_path);
             if !same_canonical_path(&concrete_bin, exp_path_ref) {
                 invalidate_check();
-                return Err(UpdateRevalidateError::CheckInvalidated(format!(
+                return Err(UpdateRevalidateError::TargetChanged(format!(
                     "目标 mgy 程序已变更（当前实际指向 {}，而非此前检查的 {}），已中止更新，请重新检查更新。",
                     concrete_bin.display(),
                     exp_path_ref.display()
@@ -3475,7 +3486,7 @@ impl GatewayManager {
 
         let checked_snap = self.checked_update.lock().unwrap().clone();
         if require_checked_identity && checked_snap.is_none() {
-            return Err(UpdateRevalidateError::CheckInvalidated(
+            return Err(UpdateRevalidateError::IdSuperseded(
                 "更新检查状态已失效，请重新检查更新后再试。".to_string(),
             ));
         }
@@ -3483,14 +3494,14 @@ impl GatewayManager {
             if let Some(exp_cid) = expected_check_id {
                 if exp_cid == 0 || snap.check_id != exp_cid {
                     invalidate_check();
-                    return Err(UpdateRevalidateError::CheckInvalidated(
+                    return Err(UpdateRevalidateError::IdSuperseded(
                         "当前更新检查结果已被新的检查覆盖或失效，请重新检查更新。".to_string(),
                     ));
                 }
             }
             if !snap.identity.matches(&current_identity) {
                 invalidate_check();
-                return Err(UpdateRevalidateError::CheckInvalidated(format!(
+                return Err(UpdateRevalidateError::TargetChanged(format!(
                     "目标 mgy 可执行文件在检查更新后已被替换或修改（当前 {}，此前检查 {}），已中止更新，请重新检查更新。",
                     current_identity.canonical_path.display(),
                     snap.identity.canonical_path.display()
@@ -3500,7 +3511,7 @@ impl GatewayManager {
         if let Some(exp_id) = expected_identity {
             if !exp_id.matches(&current_identity) {
                 invalidate_check();
-                return Err(UpdateRevalidateError::CheckInvalidated(format!(
+                return Err(UpdateRevalidateError::TargetChanged(format!(
                     "停机期间目标 mgy 可执行文件已被替换（当前 {}，停机前为 {}），已中止更新并作废本次检查，请重新检查更新。",
                     current_identity.canonical_path.display(),
                     exp_id.canonical_path.display()
@@ -3523,7 +3534,7 @@ impl GatewayManager {
                 }
                 _ => {
                     invalidate_check();
-                    return Err(UpdateRevalidateError::CheckInvalidated(
+                    return Err(UpdateRevalidateError::TargetChanged(
                         "当前 mgy 版本不支持 `--json` 一键更新，请先手动升级一次 mgy。".to_string(),
                     ));
                 }
@@ -3532,7 +3543,7 @@ impl GatewayManager {
         if let Some(exp_ver) = expected_version.map(str::trim).filter(|s| !s.is_empty()) {
             if cur_ver.is_empty() || cur_ver != exp_ver {
                 invalidate_check();
-                return Err(UpdateRevalidateError::CheckInvalidated(format!(
+                return Err(UpdateRevalidateError::TargetChanged(format!(
                     "目标 mgy 版本已变更（当前 v{}，此前检查为 v{exp_ver}），已中止更新，请重新检查更新。",
                     if cur_ver.is_empty() { "unknown" } else { cur_ver.as_str() }
                 )));
@@ -3542,11 +3553,11 @@ impl GatewayManager {
         // 版本探测返回后、启动更新器前再次核验规范路径、原生文件身份与检查序号，防止探测窗口内被替换导致意外降级
         let post_bin = self
             .resolve_mgy_binary_strict()
-            .map_err(UpdateRevalidateError::CheckInvalidated)?;
+            .map_err(UpdateRevalidateError::TargetChanged)?;
         let post_concrete = canonicalize_binary_path(&post_bin);
         let Some(post_identity) = FileIdentity::of_concrete(&post_concrete) else {
             invalidate_check();
-            return Err(UpdateRevalidateError::CheckInvalidated(format!(
+            return Err(UpdateRevalidateError::TargetChanged(format!(
                 "版本探测完成后目标 mgy 可执行文件不可读取：{}，已中止更新，请重新检查更新。",
                 post_concrete.display()
             )));
@@ -3555,7 +3566,7 @@ impl GatewayManager {
             || !current_identity.matches(&post_identity)
         {
             invalidate_check();
-            return Err(UpdateRevalidateError::CheckInvalidated(format!(
+            return Err(UpdateRevalidateError::TargetChanged(format!(
                 "版本探测期间目标 mgy 可执行文件已被替换（当前 {}，探测前 {}），已中止更新，请重新检查更新。",
                 post_identity.canonical_path.display(),
                 current_identity.canonical_path.display()
@@ -3565,7 +3576,7 @@ impl GatewayManager {
             let exp_path_ref = Path::new(exp_path);
             if !same_canonical_path(&post_concrete, exp_path_ref) {
                 invalidate_check();
-                return Err(UpdateRevalidateError::CheckInvalidated(format!(
+                return Err(UpdateRevalidateError::TargetChanged(format!(
                     "目标 mgy 程序已变更（当前实际指向 {}，而非此前检查的 {}），已中止更新，请重新检查更新。",
                     post_concrete.display(),
                     exp_path_ref.display()
@@ -3574,7 +3585,7 @@ impl GatewayManager {
         }
         let post_checked_snap = self.checked_update.lock().unwrap().clone();
         if require_checked_identity && post_checked_snap.is_none() {
-            return Err(UpdateRevalidateError::CheckInvalidated(
+            return Err(UpdateRevalidateError::IdSuperseded(
                 "更新检查状态已失效，请重新检查更新后再试。".to_string(),
             ));
         }
@@ -3582,14 +3593,14 @@ impl GatewayManager {
             if let Some(exp_cid) = expected_check_id {
                 if exp_cid == 0 || snap.check_id != exp_cid {
                     invalidate_check();
-                    return Err(UpdateRevalidateError::CheckInvalidated(
+                    return Err(UpdateRevalidateError::IdSuperseded(
                         "当前更新检查结果已被新的检查覆盖或失效，请重新检查更新。".to_string(),
                     ));
                 }
             }
             if !snap.identity.matches(&post_identity) {
                 invalidate_check();
-                return Err(UpdateRevalidateError::CheckInvalidated(format!(
+                return Err(UpdateRevalidateError::TargetChanged(format!(
                     "版本探测期间目标 mgy 文件身份已变更（当前 {}，此前检查 {}），已中止更新，请重新检查更新。",
                     post_identity.canonical_path.display(),
                     snap.identity.canonical_path.display()
@@ -3599,7 +3610,7 @@ impl GatewayManager {
         if let Some(exp_id) = expected_identity {
             if !exp_id.matches(&post_identity) {
                 invalidate_check();
-                return Err(UpdateRevalidateError::CheckInvalidated(format!(
+                return Err(UpdateRevalidateError::TargetChanged(format!(
                     "停机期间目标 mgy 可执行文件已被替换（当前 {}，停机前为 {}），已中止更新并作废本次检查，请重新检查更新。",
                     post_identity.canonical_path.display(),
                     exp_id.canonical_path.display()
@@ -3610,7 +3621,7 @@ impl GatewayManager {
         Ok((post_concrete, post_identity, cur_ver, fallback_source))
     }
 
-    /// 统一更新入口：在生命周期锁内按规范路径、原生文件身份、检查序号与实时版本校验目标，锁定已检查版本标签，并仅在受管实例启动时固化的真实路径匹配时才停机恢复
+    /// 统一更新入口：在生命周期锁内先结束可能阻塞的配对等待，再按规范路径、原生文件身份、检查序号与实时版本核验目标并在拉起更新器边界再次复核
     pub fn apply_mgy_update_verified(
         &self,
         app: &AppHandle,
@@ -3623,7 +3634,10 @@ impl GatewayManager {
         let _life = self.lifecycle.lock().unwrap();
         self.ensure_not_shutting_down()?;
 
-        let make_check_invalidated_view = |msg: String| UpdateApplyView {
+        // 在最终校验之前先完成可能阻塞的配对等待取消，缩小校验到拉起更新器之间的窗口
+        self.cancel_pair_wait();
+
+        let make_check_invalidated_view = |msg: String, path_str: String| UpdateApplyView {
             updated: false,
             up_to_date: false,
             current_version: expected_version.unwrap_or("").to_string(),
@@ -3635,6 +3649,7 @@ impl GatewayManager {
             running_version: String::new(),
             service_installed: false,
             restart_required: false,
+            target_path: path_str,
             error_code: Some("check_invalidated".to_string()),
             message: msg,
         };
@@ -3642,9 +3657,10 @@ impl GatewayManager {
         let clean_target_tag = match target_tag.map(str::trim).filter(|s| !s.is_empty()) {
             Some(tag) => {
                 if !is_safe_cli_token(tag) {
-                    *self.checked_update.lock().unwrap() = None;
+                    self.clear_checked_update_if_owned(expected_check_id);
                     return Ok(make_check_invalidated_view(
                         "目标更新版本标签格式无效，请重新检查更新。".to_string(),
+                        expected_path.unwrap_or("").to_string(),
                     ));
                 }
                 Some(tag)
@@ -3667,8 +3683,12 @@ impl GatewayManager {
                 &data_dir,
             ) {
             Ok(v) => v,
-            Err(UpdateRevalidateError::CheckInvalidated(msg)) => {
-                return Ok(make_check_invalidated_view(msg));
+            Err(UpdateRevalidateError::TargetChanged(msg))
+            | Err(UpdateRevalidateError::IdSuperseded(msg)) => {
+                return Ok(make_check_invalidated_view(
+                    msg,
+                    expected_path.unwrap_or("").to_string(),
+                ));
             }
             Err(UpdateRevalidateError::Transient(msg)) => {
                 return Err(msg);
@@ -3705,8 +3725,8 @@ impl GatewayManager {
                 self.stop_managed_locked(Some(app))?;
                 thread::sleep(Duration::from_millis(300));
                 self.ensure_not_shutting_down()?;
-                // 停机等待结束后、启动更新器前再次绕开缓存核验规范路径、原生文件身份、检查序号与实时版本；
-                // 遇到单次临时探测超时时有限重试一次，确认目标文件身份未变时保留原受管网关自动恢复能力
+                // 停机等待结束后、启动更新器前先结束任何新配对等待，再绕开缓存核验规范路径、原生文件身份、检查序号与实时版本
+                self.cancel_pair_wait();
                 let mut post_check = self.revalidate_update_target(
                     expected_path,
                     expected_version,
@@ -3734,14 +3754,29 @@ impl GatewayManager {
                             app,
                             &post_bin,
                             Some(&post_identity),
+                            expected_check_id,
+                            require_checked,
                             &data_dir,
                             &post_ver,
                             &post_source,
                             clean_target_tag,
                         ),
-                    Err(UpdateRevalidateError::CheckInvalidated(msg)) => {
+                    Err(UpdateRevalidateError::TargetChanged(msg)) => {
                         aborted_due_to_target_change = true;
-                        Ok(make_check_invalidated_view(msg))
+                        Ok(make_check_invalidated_view(
+                            msg,
+                            concrete_bin.to_string_lossy().to_string(),
+                        ))
+                    }
+                    Err(UpdateRevalidateError::IdSuperseded(msg)) => {
+                        // 仅检查 ID 被更新覆盖而目标程序文件身份未变化时，允许恢复启动原受管网关
+                        let still_intact = FileIdentity::of_concrete(&concrete_bin)
+                            .is_some_and(|id| id.matches(&current_identity));
+                        aborted_due_to_target_change = !still_intact;
+                        Ok(make_check_invalidated_view(
+                            msg,
+                            concrete_bin.to_string_lossy().to_string(),
+                        ))
                     }
                     Err(UpdateRevalidateError::Transient(msg)) => {
                         let still_intact = FileIdentity::of_concrete(&concrete_bin)
@@ -3755,6 +3790,8 @@ impl GatewayManager {
                     app,
                     &concrete_bin,
                     Some(&current_identity),
+                    expected_check_id,
+                    require_checked,
                     &data_dir,
                     &cur_ver,
                     &fallback_source,
@@ -3763,12 +3800,12 @@ impl GatewayManager {
             }
         };
 
-        // 退出替换保护后清空状态与二进制元数据缓存；仅在更新已生效或确认最新时清掉 checked_update，
-        // 普通网络失败重试时保留此前检查身份快照，防止重试跳过替换校验
+        // 退出替换保护后清空状态与二进制元数据缓存；仅当更新已生效或确认最新时，按所属 check_id 精确清理 checked_update，
+        // 绝不误清并发或后续新建的检查快照
         *self.last_overview.lock().unwrap() = None;
         *self.binary_meta_cache.lock().unwrap() = None;
         if matches!(&update_outcome, Ok(res) if res.updated || res.up_to_date) {
-            *self.checked_update.lock().unwrap() = None;
+            self.clear_checked_update_if_owned(expected_check_id);
         }
 
         // 若退出流程已经启动，不再重启受管网关，确保关闭过程立刻收敛
@@ -3779,10 +3816,10 @@ impl GatewayManager {
         match update_outcome {
             Ok(mut res) => {
                 let skip_restart = aborted_due_to_target_change
-                    || matches!(
-                        res.error_code.as_deref(),
-                        Some("check_invalidated") | Some("windows_recovery_failed")
-                    );
+                    || res.error_code.as_deref() == Some("windows_recovery_failed")
+                    || (res.error_code.as_deref() == Some("check_invalidated")
+                        && !FileIdentity::of_concrete(&concrete_bin)
+                            .is_some_and(|id| id.matches(&current_identity)));
                 if !skip_restart {
                     if let Some((orig_bin, orig_data_dir)) = managed_target_to_restart {
                         match self.start_managed_with_target_locked(
@@ -3853,18 +3890,88 @@ impl GatewayManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_mgy_update_locked(
         &self,
         app: &AppHandle,
         bin: &Path,
         orig_identity: Option<&FileIdentity>,
+        expected_check_id: Option<u64>,
+        require_checked_identity: bool,
         data_dir: &Path,
         cur_ver: &str,
         fallback_source: &str,
         target_tag: Option<&str>,
     ) -> Result<UpdateApplyView, String> {
-        self.cancel_pair_wait();
         self.ensure_not_shutting_down()?;
+        let target_path_str = bin.to_string_lossy().to_string();
+
+        // 在拉起更新器子进程的最后边界执行非阻塞复核（规范路径、原生文件身份与检查序号），收窄校验到 spawn 之间的窗口
+        let launch_invalid_reason: Option<String> = (|| {
+            let resolved = match self.resolve_mgy_binary_strict() {
+                Ok(p) => canonicalize_binary_path(&p),
+                Err(e) => return Some(e),
+            };
+            if !same_canonical_path(&resolved, bin) {
+                return Some(format!(
+                    "启动更新器前目标 mgy 路径已变更（当前 {}，校验时 {}），已中止更新，请重新检查更新。",
+                    resolved.display(),
+                    bin.display()
+                ));
+            }
+            let Some(launch_id) = FileIdentity::of_concrete(&resolved) else {
+                return Some(format!(
+                    "启动更新器前目标 mgy 文件不可读取：{}，已中止更新，请重新检查更新。",
+                    resolved.display()
+                ));
+            };
+            if let Some(orig) = orig_identity {
+                if !orig.matches(&launch_id) {
+                    return Some(format!(
+                        "启动更新器前目标 mgy 可执行文件已被替换（{}），已中止更新，请重新检查更新。",
+                        resolved.display()
+                    ));
+                }
+            }
+            let snap = self.checked_update.lock().unwrap().clone();
+            if require_checked_identity && snap.is_none() {
+                return Some("更新检查状态已失效，请重新检查更新后再试。".to_string());
+            }
+            if let Some(ref s) = snap {
+                if let Some(exp_cid) = expected_check_id {
+                    if exp_cid == 0 || s.check_id != exp_cid {
+                        return Some("当前更新检查结果已被新的检查覆盖，请重新检查更新。".to_string());
+                    }
+                }
+                if !s.identity.matches(&launch_id) {
+                    return Some(format!(
+                        "启动更新器前目标 mgy 文件身份已与检查快照不一致（{}），已中止更新，请重新检查更新。",
+                        resolved.display()
+                    ));
+                }
+            }
+            None
+        })();
+        if let Some(reason) = launch_invalid_reason {
+            self.clear_checked_update_if_owned(expected_check_id);
+            *self.binary_meta_cache.lock().unwrap() = None;
+            return Ok(UpdateApplyView {
+                updated: false,
+                up_to_date: false,
+                current_version: cur_ver.to_string(),
+                latest_version: String::new(),
+                checksum_verified: false,
+                install_source: fallback_source.to_string(),
+                upgrade_command: String::new(),
+                gateway_running: false,
+                running_version: String::new(),
+                service_installed: false,
+                restart_required: false,
+                target_path: target_path_str,
+                error_code: Some("check_invalidated".to_string()),
+                message: reason,
+            });
+        }
 
         let cancel = Arc::new(AtomicBool::new(false));
         let done = Arc::new((Mutex::new(false), Condvar::new()));
@@ -4016,6 +4123,7 @@ impl GatewayManager {
                     running_version,
                     service_installed,
                     restart_required,
+                    target_path: target_path_str,
                     error_code: None,
                     message,
                 })
@@ -4068,6 +4176,7 @@ impl GatewayManager {
                     running_version,
                     service_installed,
                     restart_required: false,
+                    target_path: target_path_str,
                     error_code: Some(error_code),
                     message,
                 })
@@ -4077,7 +4186,8 @@ impl GatewayManager {
 }
 
 enum UpdateRevalidateError {
-    CheckInvalidated(String),
+    TargetChanged(String),
+    IdSuperseded(String),
     Transient(String),
 }
 
@@ -5143,11 +5253,28 @@ fn canonicalize_binary_path(path: &Path) -> PathBuf {
     fs::canonicalize(&abs).unwrap_or(abs)
 }
 
+#[cfg(windows)]
+fn canonical_windows_key(raw: &str) -> String {
+    let norm = normalize_windows_exe_path(raw);
+    let mut chars = norm.chars();
+    match (chars.next(), chars.next()) {
+        (Some(d), Some(':')) if d.is_ascii_alphabetic() => {
+            let mut out = String::with_capacity(norm.len());
+            out.push(d.to_ascii_uppercase());
+            out.push(':');
+            out.push_str(chars.as_str());
+            out
+        }
+        _ => norm,
+    }
+}
+
 fn same_canonical_path(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
-        normalize_windows_exe_path(&a.to_string_lossy())
-            .eq_ignore_ascii_case(&normalize_windows_exe_path(&b.to_string_lossy()))
+        // fs::canonicalize 在 Windows 上通过 GetFinalPathNameByHandleW 已经归一化大小写不敏感目录的磁盘真实大小写，
+        // 仅统一盘符大小写与前缀即可兼容大小写敏感 NTFS 目录，不会把 Work 与 work 混为一谈
+        canonical_windows_key(&a.to_string_lossy()) == canonical_windows_key(&b.to_string_lossy())
     }
     #[cfg(not(windows))]
     {
