@@ -115,7 +115,7 @@ export function App() {
   const settingsQueueRef = useRef<SettingsSaveQueue | null>(null);
   const getWindowSessionId = useCallback((): Promise<number> => {
     if (!windowSessionPromiseRef.current) {
-      windowSessionPromiseRef.current = desktopApi.getWindowSessionId().catch(() => 0);
+      windowSessionPromiseRef.current = desktopApi.initDocumentSession().catch(() => 0);
     }
     return windowSessionPromiseRef.current;
   }, []);
@@ -168,11 +168,32 @@ export function App() {
       }
     });
 
+    let unlistenPrepareQuit: (() => void) | null = null;
     let unlistenQuitBlocked: (() => void) | null = null;
     if (isTauriRuntime()) {
       void desktopApi
+        .onPrepareQuit((reqId) => {
+          if (disposed) return;
+          void (async () => {
+            settingsQueue.freezeForQuit();
+            const handedOff = await settingsQueue.syncStagedNow().catch(() => false);
+            if (handedOff) {
+              await desktopApi.ackQuitPrepare(reqId).catch(() => {});
+            } else {
+              settingsQueue.unfreezeAfterQuitCancelled();
+            }
+          })();
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlistenPrepareQuit = fn;
+        })
+        .catch(() => {});
+
+      void desktopApi
         .onQuitBlocked(() => {
           if (disposed) return;
+          settingsQueue.unfreezeAfterQuitCancelled();
           void settingsQueue.refreshFromStaged();
           setTab("settings");
         })
@@ -185,6 +206,7 @@ export function App() {
 
     return () => {
       disposed = true;
+      if (unlistenPrepareQuit) unlistenPrepareQuit();
       if (unlistenQuitBlocked) unlistenQuitBlocked();
     };
   }, [getWindowSessionId, settingsQueue]);

@@ -28,19 +28,33 @@ export function DevicesPage({
   const [clearingAll, setClearingAll] = useState(false);
 
   const loadSeqRef = useRef(0);
+  const confirmedClearIdsRef = useRef<string | null>(null);
   const supportsDevicesV1 = Boolean(
     overview?.mgy_found && overview?.capabilities.includes("devices.v1"),
   );
 
   const devicesFingerprint = useMemo(
-    () => devices.map((d) => d.id).join(","),
+    () =>
+      devices
+        .map((d) => d.id)
+        .slice()
+        .sort()
+        .join(","),
     [devices],
   );
 
   useEffect(() => {
     setConfirmClearAll(false);
+    confirmedClearIdsRef.current = null;
     setConfirmId(null);
-  }, [overview?.data_dir, listSource, devicesFingerprint]);
+  }, [
+    overview?.data_dir,
+    overview?.gateway_id,
+    overview?.managed_pid,
+    overview?.paired_device_count,
+    listSource,
+    devicesFingerprint,
+  ]);
 
   const load = useCallback(async () => {
     loadSeqRef.current += 1;
@@ -81,6 +95,9 @@ export function DevicesPage({
     overview?.gateway_online,
     overview?.control_endpoint_unavailable,
     overview?.data_dir,
+    overview?.gateway_id,
+    overview?.managed_pid,
+    overview?.paired_device_count,
   ]);
 
   const controlEndpointUnavailable =
@@ -106,11 +123,31 @@ export function DevicesPage({
   };
 
   const handleClearAll = async () => {
+    const expectedIds = confirmedClearIdsRef.current;
     setClearingAll(true);
     setError(null);
     try {
+      // 执行批量清空前先拉取实时设备快照核对 ID 集合，防止外部 CLI 刚刚配对的新设备被误清
+      const latest = await desktopApi.listDevices();
+      const latestIds = latest.devices
+        .map((d) => d.id)
+        .slice()
+        .sort()
+        .join(",");
+      if (expectedIds !== null && latestIds !== expectedIds) {
+        setDevices(latest.devices);
+        setListSource(latest.source);
+        setListWarnings(latest.warnings ?? []);
+        setListStale(false);
+        setConfirmClearAll(false);
+        confirmedClearIdsRef.current = null;
+        setConfirmId(null);
+        setError("设备列表已发生变化，已刷新最新列表并取消本次清空，请核对后再确认。");
+        return;
+      }
       await desktopApi.revokeAllDevices();
       setConfirmClearAll(false);
+      confirmedClearIdsRef.current = null;
       setConfirmId(null);
       await load();
       onDevicesChanged();
@@ -204,7 +241,10 @@ export function DevicesPage({
                 <button
                   className="btn btn-sm btn-ghost"
                   disabled={clearingAll}
-                  onClick={() => setConfirmClearAll(false)}
+                  onClick={() => {
+                    setConfirmClearAll(false);
+                    confirmedClearIdsRef.current = null;
+                  }}
                 >
                   取消
                 </button>
@@ -215,7 +255,10 @@ export function DevicesPage({
                 style={{ color: "var(--danger-text)" }}
                 disabled={revokeLocked}
                 title={isReadOnlyOffline ? "控制端点不可用时无法吊销设备" : undefined}
-                onClick={() => setConfirmClearAll(true)}
+                onClick={() => {
+                  confirmedClearIdsRef.current = devicesFingerprint;
+                  setConfirmClearAll(true);
+                }}
               >
                 <Trash2 size={13} />
                 清空全部

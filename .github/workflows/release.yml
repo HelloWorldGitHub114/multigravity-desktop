@@ -202,7 +202,7 @@ jobs:
         working-directory: all-assets
         run: sha256sum * > SHA256SUMS.txt
 
-      - name: Verify remote tag still matches built commit
+      - name: Verify remote tag before uploading draft
         shell: bash
         env:
           TARGET_TAG: ${{ needs.prepare.outputs.tag }}
@@ -223,34 +223,40 @@ jobs:
             exit 1
           fi
 
-      - name: Compute make_latest from published releases
-        id: latest
+      # Upload artifacts to a draft release first so assets are never publicly exposed before the final pre-publish SHA check.
+      # Pair this workflow with a GitHub repository tag ruleset restricting updates/deletions on v* to close server-side races.
+      - name: Upload assets to draft GitHub Release
+        id: draft_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Multigravity Desktop ${{ needs.prepare.outputs.tag }}
+          draft: true
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          make_latest: false
+          generate_release_notes: true
+          files: all-assets/*
+
+      - name: Re-verify remote tag commit and publish release
         shell: bash
         env:
           TARGET_TAG: ${{ needs.prepare.outputs.tag }}
+          EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          RELEASE_ID: ${{ steps.draft_release.outputs.id }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [ "$IS_PRERELEASE" = "true" ]; then
-            echo "make_latest=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          MAKE_LATEST="$(python3 - <<'PY'
-          import json, os, re, urllib.request
-
-          target = os.environ["TARGET_TAG"]
-          m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", target)
-          if not m:
-              print("false")
-              raise SystemExit(0)
-          target_ver = tuple(int(x) for x in m.groups())
-          highest = target_ver
+          python3 - <<'PY'
+          import json, os, re, subprocess, urllib.request
 
           repo = os.environ["GITHUB_REPOSITORY"]
+          rel_id = os.environ["RELEASE_ID"]
           token = os.environ["GITHUB_TOKEN"]
-          url = f"https://api.github.com/repos/{repo}/releases?per_page=100"
+          target = os.environ["TARGET_TAG"]
+          expected_sha = os.environ["EXPECTED_SHA"]
+          is_prerelease = os.environ["IS_PRERELEASE"] == "true"
+
           headers = {
               "Accept": "application/vnd.github+json",
               "Authorization": f"Bearer {token}",
@@ -258,39 +264,90 @@ jobs:
               "User-Agent": "multigravity-desktop-release",
           }
 
-          while url:
-              req = urllib.request.Request(url, headers=headers)
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  releases = json.loads(resp.read().decode("utf-8"))
-                  link_hdr = resp.headers.get("Link", "")
-              for rel in releases:
-                  if rel.get("draft") or rel.get("prerelease"):
-                      continue
-                  tag_name = (rel.get("tag_name") or "").strip()
-                  tm = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag_name)
-                  if tm:
-                      v = tuple(int(x) for x in tm.groups())
-                      if v > highest:
-                          highest = v
-              next_url = None
-              for part in link_hdr.split(","):
-                  sm = re.search(r'<([^>]+)>;\s*rel="next"', part)
-                  if sm:
-                      next_url = sm.group(1)
-                      break
-              url = next_url
+          make_latest = "false"
+          if not is_prerelease:
+              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", target)
+              if m:
+                  target_ver = tuple(int(x) for x in m.groups())
+                  highest = target_ver
+                  url = f"https://api.github.com/repos/{repo}/releases?per_page=100"
+                  while url:
+                      req = urllib.request.Request(url, headers=headers)
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          releases = json.loads(resp.read().decode("utf-8"))
+                          link_hdr = resp.headers.get("Link", "")
+                      for rel in releases:
+                          if rel.get("draft") or rel.get("prerelease"):
+                              continue
+                          tag_name = (rel.get("tag_name") or "").strip()
+                          tm = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag_name)
+                          if tm:
+                              v = tuple(int(x) for x in tm.groups())
+                              if v > highest:
+                                  highest = v
+                      next_url = None
+                      for part in link_hdr.split(","):
+                          sm = re.search(r'<([^>]+)>;\s*rel="next"', part)
+                          if sm:
+                              next_url = sm.group(1)
+                              break
+                      url = next_url
+                  make_latest = "true" if target_ver >= highest else "false"
 
-          print("true" if target_ver >= highest else "false")
+          # Run the final remote peeled-SHA verification after enumeration, immediately before publishing the draft.
+          ls_out = subprocess.check_output(
+              [
+                  "git",
+                  "ls-remote",
+                  f"https://x-access-token:{token}@github.com/{repo}.git",
+                  f"refs/tags/{target}",
+                  f"refs/tags/{target}^{{}}",
+              ],
+              text=True,
+          )
+          peeled_sha = ""
+          direct_sha = ""
+          for line in ls_out.splitlines():
+              parts = line.split("\t")
+              if len(parts) < 2:
+                  continue
+              sha, ref = parts[0].strip(), parts[1].strip()
+              if ref == f"refs/tags/{target}^{{}}":
+                  peeled_sha = sha
+              elif ref == f"refs/tags/{target}":
+                  direct_sha = sha
+          remote_sha = peeled_sha or direct_sha
+
+          if not remote_sha or remote_sha != expected_sha:
+              print(
+                  f"::error::Remote tag {target} changed ({remote_sha or 'deleted'} != {expected_sha}) before publish; deleting draft release {rel_id}"
+              )
+              del_req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/releases/{rel_id}",
+                  method="DELETE",
+                  headers=headers,
+              )
+              try:
+                  with urllib.request.urlopen(del_req, timeout=30):
+                      pass
+              except Exception:
+                  pass
+              raise SystemExit(1)
+
+          payload = json.dumps({
+              "draft": False,
+              "prerelease": is_prerelease,
+              "make_latest": make_latest,
+          }).encode("utf-8")
+          patch_headers = dict(headers)
+          patch_headers["Content-Type"] = "application/json"
+          patch_req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases/{rel_id}",
+              data=payload,
+              method="PATCH",
+              headers=patch_headers,
+          )
+          with urllib.request.urlopen(patch_req, timeout=30) as resp:
+              if resp.status not in (200, 201):
+                  raise SystemExit(f"Unexpected HTTP status publishing release: {resp.status}")
           PY
-          )"
-          echo "make_latest=${MAKE_LATEST}" >> "$GITHUB_OUTPUT"
-
-      - name: Create or update GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          name: Multigravity Desktop ${{ needs.prepare.outputs.tag }}
-          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
-          make_latest: ${{ steps.latest.outputs.make_latest }}
-          generate_release_notes: true
-          files: all-assets/*

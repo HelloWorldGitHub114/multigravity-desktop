@@ -298,9 +298,10 @@ export function SettingsPage({
       envLatestRef.current = next;
       settingsQueue.schedulePort(parsed, 450);
     } else {
-      // 非法端口草稿不进入待保存状态，立即取消端口待保存任务并保留最后一次成功保存值
-      settingsQueue.cancelDebouncedPort();
-      const reverted = { ...(envLatestRef.current ?? env), port: lastSavedPortRef.current };
+      // 非法端口草稿不进入待保存状态，立即清除防抖/排队/失败中的端口补丁并保留最后一次成功保存值
+      const safePort = lastSavedPortRef.current;
+      settingsQueue.reconcileRevertedPort(safePort);
+      const reverted = { ...(envLatestRef.current ?? env), port: safePort };
       setEnv(reverted);
       envLatestRef.current = reverted;
     }
@@ -321,8 +322,8 @@ export function SettingsPage({
       }
       setPortInput(String(parsed));
     } else {
-      settingsQueue.cancelDebouncedPort();
       const safePort = lastSavedPortRef.current;
+      settingsQueue.reconcileRevertedPort(safePort);
       const reverted = { ...(envLatestRef.current ?? env), port: safePort };
       setEnv(reverted);
       envLatestRef.current = reverted;
@@ -358,7 +359,12 @@ export function SettingsPage({
 
   const handleDiscardFailedDrafts = async () => {
     setError(null);
-    await settingsQueue.discardFailedDrafts();
+    try {
+      await settingsQueue.discardFailedDrafts();
+    } catch (e) {
+      setError(`放弃未保存更改失败：${String(e)}`);
+      return;
+    }
     const [envRes, prefsRes] = await Promise.allSettled([
       desktopApi.getEnvSettings(),
       desktopApi.getAppPreferences(),

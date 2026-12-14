@@ -258,11 +258,58 @@ struct CachedServiceState {
     name: String,
 }
 
+/// 不可变的文件系统身份快照（记录规范路径、大小、修改时间及 Unix 下的 dev/ino，防止检查后文件被替换或重定向）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileIdentity {
+    canonical_path: PathBuf,
+    file_len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileIdentity {
+    fn of_concrete(concrete_path: &Path) -> Option<Self> {
+        let meta = fs::metadata(concrete_path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Some(Self {
+            canonical_path: concrete_path.to_path_buf(),
+            file_len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        })
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        if !same_canonical_path(&self.canonical_path, &other.canonical_path) {
+            return false;
+        }
+        #[cfg(unix)]
+        if self.dev != other.dev || self.ino != other.ino {
+            return false;
+        }
+        self.file_len == other.file_len && self.modified == other.modified
+    }
+}
+
 struct ManagedProcess {
     child: Child,
     pid: u32,
     /// 启动时解析固化的真实可执行文件路径（不随后续符号链接重定向漂移）
     mgy_bin: PathBuf,
+    mgy_identity: Option<FileIdentity>,
     data_dir: PathBuf,
     bound_host: String,
     launched_trust_lan: bool,
@@ -298,7 +345,8 @@ pub struct ActivePairWait {
     gen: u64,
     window_session: u64,
     attempt_id: u64,
-    child: Child,
+    cancelled: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
     #[cfg(windows)]
     _job: WinJobGuard,
     #[cfg(target_os = "macos")]
@@ -306,8 +354,13 @@ pub struct ActivePairWait {
 }
 
 impl ActivePairWait {
-    pub fn terminate_and_reap(mut self) {
-        terminate_and_reap_child(&mut self.child);
+    pub fn terminate_and_reap(self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut c) = guard.take() {
+                terminate_and_reap_child(&mut c);
+            }
+        }
     }
 }
 
@@ -321,6 +374,8 @@ struct PairWaitState {
 struct ActiveUpdateOp {
     cancel: Arc<AtomicBool>,
     done: Arc<(Mutex<bool>, Condvar)>,
+    target_bin: PathBuf,
+    orig_identity: Option<FileIdentity>,
 }
 
 struct ActiveUpdateGuard<'a> {
@@ -336,6 +391,11 @@ impl Drop for ActiveUpdateGuard<'_> {
         *finished = true;
         cvar.notify_all();
     }
+}
+
+struct QuitPrepareWaiter {
+    req_id: u64,
+    done: Arc<(Mutex<bool>, Condvar)>,
 }
 
 #[derive(Default)]
@@ -432,7 +492,9 @@ fn terminate_and_reap_child(child: &mut Child) {
 
 /// macOS 强杀防孤儿监护句柄：父进程持有管道写端，一旦桌面端崩溃或被强杀，内核自动关闭写端触发监护进程终止并回收子网关
 #[cfg(target_os = "macos")]
-struct MacParentGuard(std::os::unix::io::OwnedFd);
+struct MacParentGuard {
+    _write_fd: std::os::unix::io::OwnedFd,
+}
 
 #[cfg(target_os = "macos")]
 fn spawn_with_macos_parent_guard(cmd: Command) -> std::io::Result<(Child, MacParentGuard)> {
@@ -504,7 +566,7 @@ exit "$rc""#,
 
     let child = sup.spawn()?;
     drop(read_fd);
-    Ok((child, MacParentGuard(write_fd)))
+    Ok((child, MacParentGuard { _write_fd: write_fd }))
 }
 
 /// Linux 内核级父进程死亡信号保护：必须由与应用同生命周期的常驻线程执行 spawn，避免短命线程退出时提前触发 PR_SET_PDEATHSIG
@@ -573,7 +635,10 @@ pub struct GatewayManager {
     env_config_rev: AtomicU64,
     managed: Mutex<ManagedSlot>,
     active_update: Mutex<Option<ActiveUpdateOp>>,
+    checked_update_identity: Mutex<Option<FileIdentity>>,
     window_session_counter: AtomicU64,
+    quit_prepare_counter: AtomicU64,
+    quit_prepare_waiter: Mutex<Option<QuitPrepareWaiter>>,
     pair_wait: Mutex<PairWaitState>,
     binary_meta_cache: Mutex<Option<CachedBinaryMeta>>,
     last_service_state: Mutex<Option<CachedServiceState>>,
@@ -595,7 +660,10 @@ impl GatewayManager {
             env_config_rev: AtomicU64::new(0),
             managed: Mutex::new(ManagedSlot::Idle),
             active_update: Mutex::new(None),
+            checked_update_identity: Mutex::new(None),
             window_session_counter: AtomicU64::new(0),
+            quit_prepare_counter: AtomicU64::new(0),
+            quit_prepare_waiter: Mutex::new(None),
             pair_wait: Mutex::new(PairWaitState {
                 active_window_session: 0,
                 gen: 1,
@@ -615,15 +683,70 @@ impl GatewayManager {
     }
 
     pub fn open_window_session(&self) -> u64 {
-        let id = self.window_session_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut pw = self.pair_wait.lock().unwrap();
-        pw.active_window_session = id;
-        pw.cancelled_up_to_attempt = 0;
+        let (id, detached) = self.rotate_document_session();
+        if let Some(old) = detached {
+            thread::spawn(move || old.terminate_and_reap());
+        }
         id
+    }
+
+    /// 每次文档初始化（含同窗口 WebView 重载）分配全新会话 ID，重置配对取消高水位与暂存代际，并分离旧文档配对等待进程
+    pub fn rotate_document_session(&self) -> (u64, Option<ActivePairWait>) {
+        let id = self.window_session_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let detached = {
+            let mut pw = self.pair_wait.lock().unwrap();
+            pw.active_window_session = id;
+            pw.cancelled_up_to_attempt = 0;
+            pw.gen = pw.gen.saturating_add(1);
+            pw.active.take()
+        };
+        {
+            let mut st = self.staged.lock().unwrap();
+            st.last_env_window_session = id;
+            st.last_env_stage_gen = 0;
+            st.last_prefs_window_session = id;
+            st.last_prefs_stage_gen = 0;
+        }
+        (id, detached)
     }
 
     pub fn current_window_session(&self) -> u64 {
         self.pair_wait.lock().unwrap().active_window_session
+    }
+
+    /// 发起退出前前端草稿准备握手：返回请求 ID 与等待条件变量
+    pub fn begin_quit_prepare(&self) -> (u64, Arc<(Mutex<bool>, Condvar)>) {
+        let req_id = self.quit_prepare_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        *self.quit_prepare_waiter.lock().unwrap() = Some(QuitPrepareWaiter {
+            req_id,
+            done: Arc::clone(&done),
+        });
+        (req_id, done)
+    }
+
+    pub fn ack_quit_prepare(&self, req_id: u64) {
+        let waiter = {
+            let mut guard = self.quit_prepare_waiter.lock().unwrap();
+            if guard.as_ref().is_some_and(|w| w.req_id == req_id) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(w) = waiter {
+            let (lock, cvar) = &*w.done;
+            let mut ready = lock.lock().unwrap();
+            *ready = true;
+            cvar.notify_all();
+        }
+    }
+
+    pub fn clear_quit_prepare(&self, req_id: u64) {
+        let mut guard = self.quit_prepare_waiter.lock().unwrap();
+        if guard.as_ref().is_some_and(|w| w.req_id == req_id) {
+            *guard = None;
+        }
     }
 
     /// 主窗口销毁时在主线程同步作废当前窗口会话并分离在途配对子进程，后台线程仅回收已分离句柄、绝不误伤新窗口
@@ -650,11 +773,11 @@ impl GatewayManager {
             return Err("应用正在退出，已暂停保存设置。".to_string());
         }
         let active_ws = self.current_window_session();
-        if window_session != 0 && active_ws != 0 && window_session != active_ws {
-            return Ok(());
+        if window_session == 0 || active_ws == 0 || window_session != active_ws {
+            return Err("当前窗口会话已过期，暂存请求已拒绝。".to_string());
         }
         if window_session == st.last_env_window_session && stage_gen < st.last_env_stage_gen {
-            return Ok(());
+            return Err("暂存请求代际过期，已拒绝覆盖最新草稿。".to_string());
         }
         st.last_env_window_session = window_session;
         st.last_env_stage_gen = stage_gen;
@@ -679,11 +802,11 @@ impl GatewayManager {
             return Err("应用正在退出，已暂停保存设置。".to_string());
         }
         let active_ws = self.current_window_session();
-        if window_session != 0 && active_ws != 0 && window_session != active_ws {
-            return Ok(());
+        if window_session == 0 || active_ws == 0 || window_session != active_ws {
+            return Err("当前窗口会话已过期，暂存请求已拒绝。".to_string());
         }
         if window_session == st.last_prefs_window_session && stage_gen < st.last_prefs_stage_gen {
-            return Ok(());
+            return Err("暂存请求代际过期，已拒绝覆盖最新草稿。".to_string());
         }
         st.last_prefs_window_session = window_session;
         st.last_prefs_stage_gen = stage_gen;
@@ -781,14 +904,19 @@ impl GatewayManager {
         !st.env_patch.is_empty() || st.prefs.is_some()
     }
 
-    pub fn discard_staged_settings(&self, window_session: u64, env_gen: u64, prefs_gen: u64) {
+    pub fn discard_staged_settings(
+        &self,
+        window_session: u64,
+        env_gen: u64,
+        prefs_gen: u64,
+    ) -> Result<(), String> {
         let mut st = self.staged.lock().unwrap();
         if st.frozen_for_quit {
-            return;
+            return Err("应用正在退出，暂时无法放弃草稿。".to_string());
         }
         let active_ws = self.current_window_session();
-        if window_session != 0 && active_ws != 0 && window_session != active_ws {
-            return;
+        if window_session == 0 || active_ws == 0 || window_session != active_ws {
+            return Err("当前窗口会话已过期，无法放弃草稿。".to_string());
         }
         if window_session == st.last_env_window_session {
             st.last_env_stage_gen = st.last_env_stage_gen.max(env_gen);
@@ -807,6 +935,7 @@ impl GatewayManager {
         st.env_error = None;
         st.prefs_error = None;
         self.quit_blocked_notice.store(false, Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn mark_quit_blocked_notice(&self, blocked: bool) {
@@ -1574,8 +1703,9 @@ impl GatewayManager {
             Some((bin, dir)) => (bin.to_path_buf(), dir.to_path_buf()),
             None => (self.resolve_mgy_binary_strict()?, self.active_data_dir_strict()?),
         };
-        // 启动时即固化真实可执行文件路径，防止后续符号链接重定向导致更新/恢复误判运行身份
+        // 启动时即固化真实可执行文件路径与文件系统身份，防止后续符号链接重定向或替换导致更新/恢复误判运行身份
         let mgy_bin = canonicalize_binary_path(&raw_mgy_bin);
+        let mgy_identity = FileIdentity::of_concrete(&mgy_bin);
         let (supports_data_dir_flag, supports_stop_v1) =
             match self.probe_binary_meta(&mgy_bin, &data_dir) {
                 BinaryProbeOutcome::V1 { capabilities, .. } => (
@@ -1648,6 +1778,7 @@ impl GatewayManager {
                 child,
                 pid,
                 mgy_bin: mgy_bin.clone(),
+                mgy_identity,
                 data_dir: data_dir.clone(),
                 bound_host,
                 launched_trust_lan,
@@ -1704,13 +1835,20 @@ impl GatewayManager {
         self.stop_managed_locked(app)
     }
 
-    /// 取消正在执行中的更新辅助进程并等待其在截止时间内回收，避免退出后更新器仍在后台改写文件
+    /// 取消正在执行中的更新辅助进程并等待其在截止时间内回收；Windows 下如更新中途被强停导致主程序停留在 .old，立即核验并恢复原程序
     fn cancel_active_update_and_wait(&self, deadline: Instant) {
         let active = {
             let guard = self.active_update.lock().unwrap();
-            guard.as_ref().map(|op| (Arc::clone(&op.cancel), Arc::clone(&op.done)))
+            guard.as_ref().map(|op| {
+                (
+                    Arc::clone(&op.cancel),
+                    Arc::clone(&op.done),
+                    op.target_bin.clone(),
+                    op.orig_identity.clone(),
+                )
+            })
         };
-        if let Some((cancel, done)) = active {
+        if let Some((cancel, done, target_bin, orig_identity)) = active {
             cancel.store(true, Ordering::SeqCst);
             let remaining = deadline.saturating_duration_since(Instant::now());
             if !remaining.is_zero() {
@@ -1718,6 +1856,12 @@ impl GatewayManager {
                 let g = lock.lock().unwrap();
                 let _ = cvar.wait_timeout_while(g, remaining, |finished| !*finished);
             }
+            #[cfg(windows)]
+            if let Some(orig) = orig_identity.as_ref() {
+                recover_interrupted_windows_binary(&target_bin, orig);
+            }
+            #[cfg(not(windows))]
+            let _ = (&target_bin, &orig_identity);
         }
     }
 
@@ -1920,6 +2064,7 @@ impl GatewayManager {
         };
 
         // 复用启动时缓存的 stop.v1 能力，并传入可中断标志，确保并发 Quit 升级时立刻终止并回收 stop 辅助子进程
+        let mut cli_stop_succeeded = false;
         if supports_stop_v1 && !escalated.load(Ordering::SeqCst) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let cli_timeout = remaining
@@ -1927,7 +2072,7 @@ impl GatewayManager {
                 .unwrap_or(Duration::ZERO)
                 .min(max_cli_timeout);
             if !cli_timeout.is_zero() {
-                if let Err(err) = run_mgy_json_cancellable(
+                match run_mgy_json_cancellable(
                     &mgy_bin,
                     &["stop", "--no-service"],
                     Some(&data_dir),
@@ -1935,16 +2080,38 @@ impl GatewayManager {
                     Some("stop"),
                     Some(escalated.as_ref()),
                 ) {
-                    if err.code != "cancelled" {
-                        self.push_log(
-                            app,
-                            "desktop",
-                            &format!("优雅停机返回提示 ({}): {}", err.code, err.message),
-                        );
+                    Ok(_) => {
+                        cli_stop_succeeded = true;
+                    }
+                    Err(err) => {
+                        if err.code != "cancelled" {
+                            self.push_log(
+                                app,
+                                "desktop",
+                                &format!("优雅停机返回提示 ({}): {}", err.code, err.message),
+                            );
+                        }
                     }
                 }
             }
         }
+
+        // Unix 下若命令行停机失败或未执行（如仅监听局域网网卡导致回环控制不可达），先发 SIGTERM 让上游网关自行优雅关闭其受管 CLI，超时后再升级 SIGKILL
+        #[cfg(unix)]
+        if !cli_stop_succeeded && !escalated.load(Ordering::SeqCst) {
+            if let Ok(ch_guard) = child_arc.lock() {
+                if let Some(c) = ch_guard.as_ref() {
+                    let cid = c.id();
+                    if cid > 0 && cid <= i32::MAX as u32 {
+                        unsafe {
+                            let _ = libc::kill(cid as i32, libc::SIGTERM);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = cli_stop_succeeded;
 
         let mut exited = false;
         let grace_deadline = (Instant::now() + max_grace_wait).min(deadline);
@@ -1964,7 +2131,7 @@ impl GatewayManager {
             if escalated.load(Ordering::SeqCst) || Instant::now() >= grace_deadline {
                 break;
             }
-            thread::sleep(Duration::from_millis(80));
+            thread::sleep(Duration::from_millis(50));
         }
 
         if !exited {
@@ -2112,9 +2279,25 @@ impl GatewayManager {
         Ok(view)
     }
 
-    /// 签发一次性配对二维码会话（仅在 pair.v1 静默协议下签发，避免旧版向日志泄露明文配对码）
-    pub fn create_pairing_session(&self) -> Result<PairingSessionInfo, String> {
-        self.cancel_pair_wait();
+    /// 签发一次性配对二维码会话（按来源窗口会话与尝试编号限定作用域，延迟到达的旧生成请求绝不会误杀更新的配对等待）
+    pub fn create_pairing_session(
+        &self,
+        window_session: u64,
+        attempt_id: u64,
+    ) -> Result<PairingSessionInfo, String> {
+        {
+            let pw = self.pair_wait.lock().unwrap();
+            if window_session == 0
+                || attempt_id == 0
+                || pw.active_window_session != window_session
+                || attempt_id <= pw.cancelled_up_to_attempt
+            {
+                return Err("当前配对生成请求已过期，请重试。".to_string());
+            }
+        }
+        if attempt_id > 1 {
+            self.cancel_pair_wait_scoped(Some(window_session), Some(attempt_id - 1));
+        }
 
         let overview = self.get_overview(false);
         if !overview.gateway_online {
@@ -2270,32 +2453,39 @@ impl GatewayManager {
             .take()
             .ok_or_else(|| "无法读取配对等待输出流".to_string())?;
         let stderr = child.stderr.take();
+        #[cfg(unix)]
+        let child_pid = child.id();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let child_arc = Arc::new(Mutex::new(Some(child)));
 
         // 登记前复核窗口会话、尝试编号与代际：若 spawn 期间已收到取消、窗口销毁或新等待请求，立刻终止并回收本进程
-        let superseded_child = {
+        let superseded = {
             let mut pw = self.pair_wait.lock().unwrap();
             if self.shutting_down.load(Ordering::SeqCst)
                 || pw.active_window_session != window_session
                 || attempt_id <= pw.cancelled_up_to_attempt
                 || pw.gen != my_gen
             {
-                Some(child)
+                true
             } else {
                 pw.active = Some(ActivePairWait {
                     gen: my_gen,
                     window_session,
                     attempt_id,
-                    child,
+                    cancelled: Arc::clone(&cancelled),
+                    child: Arc::clone(&child_arc),
                     #[cfg(windows)]
                     _job: job,
                     #[cfg(target_os = "macos")]
                     _mac_guard: mac_guard,
                 });
-                None
+                false
             }
         };
-        if let Some(mut stale_child) = superseded_child {
-            terminate_and_reap_child(&mut stale_child);
+        if superseded {
+            if let Some(mut stale_child) = child_arc.lock().unwrap().take() {
+                terminate_and_reap_child(&mut stale_child);
+            }
             return Ok(PairWaitResult {
                 status: "cancelled".to_string(),
                 device: None,
@@ -2303,39 +2493,156 @@ impl GatewayManager {
             });
         }
 
-        // 并发排空 stderr，锁外读取 stdout（带上限防止异常输出撑爆内存）
-        let stderr_handle = stderr.map(|err_pipe| {
-            thread::spawn(move || {
-                let mut buf = Vec::new();
+        // 后台非阻塞收集 stdout/stderr，主等待循环全程保持取消句柄注册直至子进程确认终止且流回收完毕
+        let (out_tx, out_rx) = mpsc::channel();
+        let (err_tx, err_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.take(256 * 1024).read_to_end(&mut buf);
+            let _ = out_tx.send(buf);
+        });
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(err_pipe) = stderr {
                 let _ = err_pipe.take(64 * 1024).read_to_end(&mut buf);
-                String::from_utf8_lossy(&buf).trim().to_string()
-            })
+            }
+            let _ = err_tx.send(buf);
         });
 
-        let mut stdout_buf = Vec::new();
-        let _ = stdout.take(256 * 1024).read_to_end(&mut stdout_buf);
-        let raw = String::from_utf8_lossy(&stdout_buf).to_string();
-        let stderr_text = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
+        let deadline = Instant::now() + Duration::from_secs(clamped_timeout as u64 + 10);
+        enum PairStop {
+            Exited,
+            Cancelled,
+            TimedOut,
+        }
 
-        // 仅在锁内认领自己的句柄，wait() 放在锁外执行，避免阻塞 cancel_pair_wait
-        let (own_handle, still_current) = {
-            let mut pw = self.pair_wait.lock().unwrap();
-            let owned = match pw.active.as_ref() {
-                Some(active) if active.gen == my_gen => pw.active.take(),
-                _ => None,
-            };
-            let current = pw.active_window_session == window_session && pw.gen == my_gen;
-            (owned, current)
-        };
-        let was_cancelled = match own_handle {
-            Some(mut owned) => {
-                let _ = owned.child.wait();
-                !still_current
+        let stop = loop {
+            if cancelled.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
+                if let Some(mut c) = child_arc.lock().unwrap().take() {
+                    terminate_and_reap_child(&mut c);
+                }
+                break PairStop::Cancelled;
             }
-            None => true,
+            let exited_now = {
+                let mut ch_guard = child_arc.lock().unwrap();
+                match ch_guard.as_mut() {
+                    Some(c) => match c.try_wait() {
+                        Ok(Some(_)) => {
+                            *ch_guard = None;
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(_) => {
+                            if let Some(mut c_err) = ch_guard.take() {
+                                terminate_and_reap_child(&mut c_err);
+                            }
+                            true
+                        }
+                    },
+                    None => true,
+                }
+            };
+            if exited_now {
+                if cancelled.load(Ordering::SeqCst) {
+                    break PairStop::Cancelled;
+                }
+                break PairStop::Exited;
+            }
+            if Instant::now() >= deadline {
+                if let Some(mut c) = child_arc.lock().unwrap().take() {
+                    terminate_and_reap_child(&mut c);
+                }
+                break PairStop::TimedOut;
+            }
+            thread::sleep(Duration::from_millis(25));
         };
+
+        let release_active_slot = || {
+            let mut pw = self.pair_wait.lock().unwrap();
+            if pw.active.as_ref().is_some_and(|a| a.gen == my_gen) {
+                let _ = pw.active.take();
+            }
+        };
+
+        match stop {
+            PairStop::Cancelled => {
+                release_active_slot();
+                let _ = out_rx.recv_timeout(Duration::from_millis(120));
+                let _ = err_rx.recv_timeout(Duration::from_millis(120));
+                return Ok(PairWaitResult {
+                    status: "cancelled".to_string(),
+                    device: None,
+                    message: String::new(),
+                });
+            }
+            PairStop::TimedOut => {
+                release_active_slot();
+                let _ = out_rx.recv_timeout(Duration::from_millis(120));
+                let _ = err_rx.recv_timeout(Duration::from_millis(120));
+                return Ok(PairWaitResult {
+                    status: "timeout".to_string(),
+                    device: None,
+                    message: "等待扫码超时，配对码仍在有效期内".to_string(),
+                });
+            }
+            PairStop::Exited => {}
+        }
+
+        // 受本地绝对截止时间与取消信号双重约束的流收集，防止孙进程继承管道拖死配对线程
+        let stdout_buf = match recv_stream_cancellable(&out_rx, deadline, Some(cancelled.as_ref())) {
+            Ok(b) => b,
+            Err(StreamWaitErr::Cancelled) => {
+                #[cfg(unix)]
+                kill_unix_process_group(child_pid);
+                release_active_slot();
+                return Ok(PairWaitResult {
+                    status: "cancelled".to_string(),
+                    device: None,
+                    message: String::new(),
+                });
+            }
+            Err(StreamWaitErr::TimedOut) => {
+                #[cfg(unix)]
+                kill_unix_process_group(child_pid);
+                release_active_slot();
+                return Ok(PairWaitResult {
+                    status: "timeout".to_string(),
+                    device: None,
+                    message: "等待扫码超时，配对码仍在有效期内".to_string(),
+                });
+            }
+        };
+        let stderr_buf = match recv_stream_cancellable(&err_rx, deadline, Some(cancelled.as_ref())) {
+            Ok(b) => b,
+            Err(StreamWaitErr::Cancelled) => {
+                #[cfg(unix)]
+                kill_unix_process_group(child_pid);
+                release_active_slot();
+                return Ok(PairWaitResult {
+                    status: "cancelled".to_string(),
+                    device: None,
+                    message: String::new(),
+                });
+            }
+            Err(StreamWaitErr::TimedOut) => {
+                #[cfg(unix)]
+                kill_unix_process_group(child_pid);
+                release_active_slot();
+                Vec::new()
+            }
+        };
+
+        let was_cancelled = {
+            let mut pw = self.pair_wait.lock().unwrap();
+            if pw.active.as_ref().is_some_and(|a| a.gen == my_gen) {
+                let _ = pw.active.take();
+            }
+            cancelled.load(Ordering::SeqCst)
+                || pw.active_window_session != window_session
+                || pw.gen != my_gen
+        };
+        let raw = String::from_utf8_lossy(&stdout_buf).to_string();
+        let stderr_text = String::from_utf8_lossy(&stderr_buf).trim().to_string();
 
         if raw.trim().is_empty() {
             if was_cancelled {
@@ -2639,15 +2946,16 @@ impl GatewayManager {
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("https://github.com/GHSaiMo/antigravity-mobile/releases/latest")
                     .to_string();
-                let target_path = d
+                let resolved_target_path = d
                     .get("target_path")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|s| canonicalize_binary_path(Path::new(s)))
-                    .unwrap_or_else(|| canonical_bin.clone())
-                    .to_string_lossy()
-                    .to_string();
+                    .unwrap_or_else(|| canonical_bin.clone());
+                *self.checked_update_identity.lock().unwrap() =
+                    FileIdentity::of_concrete(&resolved_target_path);
+                let target_path = resolved_target_path.to_string_lossy().to_string();
 
                 let message = if up_to_date {
                     format!("当前已是最新版本 v{current_version}")
@@ -2745,16 +3053,29 @@ impl GatewayManager {
 
         let bin = self.resolve_mgy_binary_strict()?;
         let concrete_bin = canonicalize_binary_path(&bin);
+        let current_identity = FileIdentity::of_concrete(&concrete_bin);
         let data_dir = self.active_data_dir_strict()?;
 
+        // 绝不对已记录的 expected_path 再次解析符号链接，直接与当前规范路径精确比对，并核验文件系统身份快照
         if let Some(exp_path) = expected_path.map(str::trim).filter(|s| !s.is_empty()) {
-            let exp_concrete = canonicalize_binary_path(Path::new(exp_path));
-            if !same_canonical_path(&concrete_bin, &exp_concrete) {
+            let exp_path_ref = Path::new(exp_path);
+            if !same_canonical_path(&concrete_bin, exp_path_ref) {
                 return Err(format!(
                     "目标 mgy 程序已变更（当前实际指向 {}，而非此前检查的 {}），已中止更新，请重新检查更新。",
                     concrete_bin.display(),
-                    exp_concrete.display()
+                    exp_path_ref.display()
                 ));
+            }
+        }
+        if let Some(checked_id) = self.checked_update_identity.lock().unwrap().clone() {
+            if let Some(cur_id) = current_identity.as_ref() {
+                if !checked_id.matches(cur_id) {
+                    return Err(format!(
+                        "目标 mgy 可执行文件在检查更新后已被替换或重定向（当前 {}，此前检查 {}），已中止更新，请重新检查更新。",
+                        cur_id.canonical_path.display(),
+                        checked_id.canonical_path.display()
+                    ));
+                }
             }
         }
 
@@ -2782,13 +3103,18 @@ impl GatewayManager {
             }
         }
 
-        // 仅当当前受管进程启动时固化的真实路径与更新目标一致时才执行停机与原目标恢复，符号链接重定向绝不误停运行中的原实例
+        // 仅当当前受管进程启动时固化的真实路径与文件身份均与更新目标一致时才停机恢复，绝不误停运行中的其他实例
         let _ = self.poll_managed_pid();
         let managed_target_to_restart: Option<(PathBuf, PathBuf)> = {
             let guard = self.managed.lock().unwrap();
             match &*guard {
                 ManagedSlot::Running(proc) => {
-                    if same_canonical_path(&proc.mgy_bin, &concrete_bin) {
+                    let path_match = same_canonical_path(&proc.mgy_bin, &concrete_bin);
+                    let id_match = match (&proc.mgy_identity, &current_identity) {
+                        (Some(a), Some(b)) => a.matches(b),
+                        _ => path_match,
+                    };
+                    if path_match && id_match {
                         Some((proc.mgy_bin.clone(), proc.data_dir.clone()))
                     } else {
                         None
@@ -2809,6 +3135,7 @@ impl GatewayManager {
             self.apply_mgy_update_locked(
                 app,
                 &concrete_bin,
+                current_identity.as_ref(),
                 &data_dir,
                 &cur_ver,
                 &fallback_source,
@@ -2819,6 +3146,7 @@ impl GatewayManager {
         // 退出替换保护后立刻清空状态与二进制元数据缓存，确保后续探活全部来自实时 status
         *self.last_overview.lock().unwrap() = None;
         *self.binary_meta_cache.lock().unwrap() = None;
+        *self.checked_update_identity.lock().unwrap() = None;
 
         // 若退出流程已经启动，不再重启受管网关，确保关闭过程立刻收敛
         if self.shutting_down.load(Ordering::SeqCst) {
@@ -2895,6 +3223,7 @@ impl GatewayManager {
         &self,
         app: &AppHandle,
         bin: &Path,
+        orig_identity: Option<&FileIdentity>,
         data_dir: &Path,
         cur_ver: &str,
         fallback_source: &str,
@@ -2913,6 +3242,8 @@ impl GatewayManager {
             *slot = Some(ActiveUpdateOp {
                 cancel: Arc::clone(&cancel),
                 done: Arc::clone(&done),
+                target_bin: bin.to_path_buf(),
+                orig_identity: orig_identity.cloned(),
             });
         }
         let _update_guard = ActiveUpdateGuard {
@@ -2926,14 +3257,23 @@ impl GatewayManager {
             args.push(tag);
         }
 
-        match run_mgy_json_cancellable(
+        let run_res = run_mgy_json_cancellable(
             bin,
             &args,
             Some(data_dir),
             TIMEOUT_UPDATE_APPLY,
             Some("update"),
             Some(cancel.as_ref()),
-        ) {
+        );
+        #[cfg(windows)]
+        if let Err(ref err) = run_res {
+            if err.code == "cancelled" || err.code == "timeout" {
+                if let Some(orig) = orig_identity {
+                    recover_interrupted_windows_binary(bin, orig);
+                }
+            }
+        }
+        match run_res {
             Ok(d) => {
                 let updated = d.get("updated").and_then(Value::as_bool).unwrap_or(false);
                 let up_to_date = d
@@ -3144,6 +3484,61 @@ struct CapturedOutput {
     truncated: bool,
 }
 
+enum StreamWaitErr {
+    Cancelled,
+    TimedOut,
+}
+
+/// 以 50ms 步进在截止时间内收集子进程输出流，确保流等待阶段同样可被取消信号立即打断
+fn recv_stream_cancellable(
+    rx: &mpsc::Receiver<Vec<u8>>,
+    deadline: Instant,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<Vec<u8>, StreamWaitErr> {
+    loop {
+        if cancel_flag.is_some_and(|f| f.load(Ordering::SeqCst)) {
+            return Err(StreamWaitErr::Cancelled);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(StreamWaitErr::TimedOut);
+        }
+        let slice = remaining.min(Duration::from_millis(50));
+        match rx.recv_timeout(slice) {
+            Ok(bytes) => return Ok(bytes),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(Vec::new()),
+        }
+    }
+}
+
+/// Windows 下更新器被强停时的校验式回滚：若目标可执行文件已缺失而同名 `.old` 备份与更新前原文件身份一致，立即原子恢复
+#[cfg(any(windows, test))]
+fn recover_interrupted_windows_binary(target_bin: &Path, orig_identity: &FileIdentity) -> bool {
+    if target_bin.exists() {
+        return false;
+    }
+    let mut old_os = target_bin.as_os_str().to_os_string();
+    old_os.push(".old");
+    let old_path = PathBuf::from(old_os);
+    let Ok(meta) = fs::symlink_metadata(&old_path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    if meta.len() != orig_identity.file_len || meta.modified().ok() != orig_identity.modified {
+        return false;
+    }
+    for _ in 0..6 {
+        if fs::rename(&old_path, target_bin).is_ok() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
 /// 带超时、可中断信号、进程组/Job 隔离与限时流回收的隐藏子进程执行器（防止孙进程继承管道拖死清理）
 fn run_command_with_timeout_cancellable(
     mut cmd: Command,
@@ -3261,10 +3656,22 @@ fn run_command_with_timeout_cancellable(
         }
     };
 
-    // 将同一截止时间延伸至输出流收集，避免继承 stdout/stderr 的孙进程导致无限阻塞
-    let out_bytes = match out_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    // 将同一截止时间与取消信号延伸至输出流收集，防止继承 stdout/stderr 的孙进程阻塞退出或超时清理
+    let out_bytes = match recv_stream_cancellable(&out_rx, deadline, cancel_flag) {
         Ok(b) => b,
-        Err(_) => {
+        Err(StreamWaitErr::Cancelled) => {
+            #[cfg(unix)]
+            kill_unix_process_group(child.id());
+            #[cfg(windows)]
+            drop(job_guard);
+            return Err(CliJsonError {
+                code: "cancelled".to_string(),
+                message: "操作已被中断".to_string(),
+                retry_after_seconds: None,
+                details: None,
+            });
+        }
+        Err(StreamWaitErr::TimedOut) => {
             #[cfg(unix)]
             kill_unix_process_group(child.id());
             #[cfg(windows)]
@@ -3277,9 +3684,21 @@ fn run_command_with_timeout_cancellable(
             });
         }
     };
-    let err_bytes = match err_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    let err_bytes = match recv_stream_cancellable(&err_rx, deadline, cancel_flag) {
         Ok(b) => b,
-        Err(_) => {
+        Err(StreamWaitErr::Cancelled) => {
+            #[cfg(unix)]
+            kill_unix_process_group(child.id());
+            #[cfg(windows)]
+            drop(job_guard);
+            return Err(CliJsonError {
+                code: "cancelled".to_string(),
+                message: "操作已被中断".to_string(),
+                retry_after_seconds: None,
+                details: None,
+            });
+        }
+        Err(StreamWaitErr::TimedOut) => {
             #[cfg(unix)]
             kill_unix_process_group(child.id());
             #[cfg(windows)]
@@ -3969,13 +4388,9 @@ fn same_canonical_path(a: &Path, b: &Path) -> bool {
         normalize_windows_exe_path(&a.to_string_lossy())
             .eq_ignore_ascii_case(&normalize_windows_exe_path(&b.to_string_lossy()))
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     {
-        a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
+        // macOS 与 Linux 上 canonicalize 已归一化大小写敏感/不敏感卷的真实路径，精确比对避免在区分大小写 APFS 卷上混淆不同文件
         a == b
     }
 }
@@ -5035,6 +5450,17 @@ mod tests {
         assert!(is_loopback_listen_host("LOCALHOST"));
         assert!(!is_loopback_listen_host("192.168.1.50"));
         assert!(!is_loopback_listen_host("0.0.0.0"));
+
+        // 验证 Windows 更新中断后 .old 校验恢复与文件身份比对
+        let bin_path = tmp.join("mgy.exe");
+        let old_path = tmp.join("mgy.exe.old");
+        fs::write(&bin_path, b"original-mgy-binary").unwrap();
+        let orig_id = FileIdentity::of_concrete(&bin_path).expect("file identity");
+        fs::rename(&bin_path, &old_path).unwrap();
+        assert!(!bin_path.exists());
+        assert!(recover_interrupted_windows_binary(&bin_path, &orig_id));
+        assert!(bin_path.exists());
+        assert!(!old_path.exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

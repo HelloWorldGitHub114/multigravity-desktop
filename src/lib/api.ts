@@ -19,7 +19,8 @@ import type {
 
 export const desktopApi = {
   getAppVersion: () => getVersion().catch(() => "0.1.0"),
-  getWindowSessionId: () => invoke<number>("get_window_session_id"),
+  initDocumentSession: () => invoke<number>("init_document_session"),
+  ackQuitPrepare: (reqId: number) => invoke<void>("ack_quit_prepare", { reqId }),
   getOverview: (checkService = false) =>
     invoke<GatewayOverview>("get_overview", { checkService }),
   startGateway: () => invoke<GatewayOverview>("start_gateway"),
@@ -29,8 +30,11 @@ export const desktopApi = {
     invoke<GatewayOverview>("takeover_external_gateway"),
   uninstallOsService: () =>
     invoke<ServiceUninstallView>("uninstall_os_service"),
-  createPairingSession: () =>
-    invoke<PairingSessionInfo>("create_pairing_session"),
+  createPairingSession: (windowSession: number, attemptId: number) =>
+    invoke<PairingSessionInfo>("create_pairing_session", {
+      windowSession,
+      attemptId,
+    }),
   waitPairingSession: (
     sessionId: string,
     timeoutSec: number,
@@ -111,6 +115,8 @@ export const desktopApi = {
   openExternalUrl: (url: string) => openUrl(url),
   onLog: (cb: (entry: LogEntry) => void): Promise<UnlistenFn> =>
     listen<LogEntry>("mgy-log", (ev) => cb(ev.payload)),
+  onPrepareQuit: (cb: (reqId: number) => void): Promise<UnlistenFn> =>
+    listen<number>("mgy-prepare-quit", (ev) => cb(ev.payload)),
   onQuitBlocked: (cb: (reason: string) => void): Promise<UnlistenFn> =>
     listen<string>("mgy-quit-blocked", (ev) => cb(ev.payload)),
 };

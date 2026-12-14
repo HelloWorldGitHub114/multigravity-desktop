@@ -88,16 +88,31 @@ async fn uninstall_os_service(
 }
 
 #[tauri::command]
-async fn create_pairing_session(state: State<'_, AppState>) -> Result<PairingSessionInfo, String> {
+async fn create_pairing_session(
+    state: State<'_, AppState>,
+    window_session: u64,
+    attempt_id: u64,
+) -> Result<PairingSessionInfo, String> {
     let mgr = Arc::clone(&state.manager);
-    tauri::async_runtime::spawn_blocking(move || mgr.create_pairing_session())
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        mgr.create_pairing_session(window_session, attempt_id)
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
-fn get_window_session_id(state: State<'_, AppState>) -> u64 {
-    state.manager.current_window_session()
+fn init_document_session(state: State<'_, AppState>) -> u64 {
+    let (id, detached) = state.manager.rotate_document_session();
+    if let Some(old) = detached {
+        std::thread::spawn(move || old.terminate_and_reap());
+    }
+    id
+}
+
+#[tauri::command]
+fn ack_quit_prepare(state: State<'_, AppState>, req_id: u64) {
+    state.manager.ack_quit_prepare(req_id);
 }
 
 #[tauri::command]
@@ -203,10 +218,10 @@ fn discard_staged_settings(
     window_session: u64,
     env_gen: u64,
     prefs_gen: u64,
-) {
+) -> Result<(), String> {
     state
         .manager
-        .discard_staged_settings(window_session, env_gen, prefs_gen);
+        .discard_staged_settings(window_session, env_gen, prefs_gen)
 }
 
 #[tauri::command]
@@ -509,7 +524,7 @@ impl ShutdownCoordinator {
 }
 
 /// 可恢复退出流程（覆盖托盘退出与 macOS 原生 applicationShouldTerminate）：
-/// 先冻结后续设置修改再同步落盘，失败时解冻并保留草稿、取消退出并唤起主界面；成功时在单一截止时间内取消在途更新并停机受管网关。
+/// 若主窗口存活，先通知前端冻结编辑并排空全部在途暂存 IPC；确认交接后再冻结并落盘 Rust 暂存区，失败时解冻、取消退出并唤起主界面。
 fn spawn_recoverable_quit(
     app: AppHandle,
     mgr: Arc<GatewayManager>,
@@ -525,8 +540,7 @@ fn spawn_recoverable_quit(
         return;
     }
     std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(6);
-        if let Err(err) = mgr.freeze_and_flush_staged_settings(Some(&app)) {
+        let abort_quit = |err: String| {
             mgr.mark_quit_blocked_notice(true);
             quit_in_progress.store(false, Ordering::SeqCst);
             let h_ui = app.clone();
@@ -540,6 +554,30 @@ fn spawn_recoverable_quit(
                 ensure_main_window(&h_ui);
                 let _ = h_ui.emit("mgy-quit-blocked", err);
             });
+        };
+
+        // 若主窗口当前存在，先等待前端冻结编辑并确认已把最新草稿交接给 Rust，再冻结落盘
+        if app.get_webview_window("main").is_some() {
+            let (req_id, done) = mgr.begin_quit_prepare();
+            let _ = app.emit("mgy-prepare-quit", req_id);
+            let acked = {
+                let (lock, cvar) = &*done;
+                let g = lock.lock().unwrap();
+                let (res_g, _) = cvar
+                    .wait_timeout_while(g, Duration::from_millis(1800), |ready| !*ready)
+                    .unwrap();
+                *res_g
+            };
+            mgr.clear_quit_prepare(req_id);
+            if !acked && app.get_webview_window("main").is_some() {
+                abort_quit("前台设置草稿尚未完成交接，已取消本次退出，请确认保存后再试。".to_string());
+                return;
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        if let Err(err) = mgr.freeze_and_flush_staged_settings(Some(&app)) {
+            abort_quit(err);
             return;
         }
         mgr.mark_quit_blocked_notice(false);
@@ -844,7 +882,8 @@ pub fn run() {
             takeover_external_gateway,
             uninstall_os_service,
             create_pairing_session,
-            get_window_session_id,
+            init_document_session,
+            ack_quit_prepare,
             wait_pairing_session,
             cancel_pair_wait,
             list_devices,

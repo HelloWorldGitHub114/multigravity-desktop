@@ -98,9 +98,9 @@ export function PairPage({
   }, [overview?.gateway_online, instanceKey, cancelScopedAttempt]);
 
   const startWaiting = useCallback(
-    (sessionId: string, timeoutSec: number, mySeq: number) => {
+    (sessionId: string, timeoutSec: number, mySeq: number, explicitAttemptId?: number) => {
       const clamped = Math.max(15, Math.min(300, timeoutSec));
-      const attemptId = ++globalPairAttemptSeq;
+      const attemptId = explicitAttemptId ?? ++globalPairAttemptSeq;
       activeAttemptIdRef.current = attemptId;
       setWaitStatus("waiting");
       setWaitResult(null);
@@ -152,7 +152,8 @@ export function PairPage({
     waitSeqRef.current += 1;
     const mySeq = waitSeqRef.current;
     const prevAttempt = activeAttemptIdRef.current;
-    activeAttemptIdRef.current = 0;
+    const attemptId = ++globalPairAttemptSeq;
+    activeAttemptIdRef.current = attemptId;
 
     setLoading(true);
     setError(null);
@@ -166,7 +167,10 @@ export function PairPage({
       await cancelScopedAttempt(prevAttempt);
       if (!mountedRef.current || waitSeqRef.current !== mySeq) return;
 
-      const s = await desktopApi.createPairingSession();
+      const ws = await getWindowSessionId();
+      if (!mountedRef.current || waitSeqRef.current !== mySeq) return;
+
+      const s = await desktopApi.createPairingSession(ws, attemptId);
       if (!mountedRef.current || waitSeqRef.current !== mySeq) return;
 
       const dataUrl = await QRCode.toDataURL(s.uri, {
@@ -188,7 +192,7 @@ export function PairPage({
       setRemainingSec(initialSec);
 
       if (s.supports_wait && s.session_id) {
-        startWaiting(s.session_id, initialSec, mySeq);
+        startWaiting(s.session_id, initialSec, mySeq, attemptId);
       }
     } catch (e) {
       if (mountedRef.current && waitSeqRef.current === mySeq) {
