@@ -1,6 +1,6 @@
 [package]
 name = "multigravity-desktop"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lightweight companion desktop client for Multigravity (mgy)"
 authors = ["HelloWorldGitHub114"]
 license = "MIT"
