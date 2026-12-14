@@ -127,6 +127,7 @@ pub struct EffectiveLaunchConfig {
     pub port: u16,
     pub host: String,
     pub trust_lan: bool,
+    pub log_level: Option<String>,
 }
 
 /// 校验隔离 profile 名称，严格对齐上游 `config.ValidateProfileName` 规则
@@ -489,6 +490,7 @@ pub fn load_effective_launch_config(data_dir: &Path) -> EffectiveLaunchConfig {
         "ALLOW_LAN",
         "MGY_PROFILE",
         "MULTIGRAVITY_PROFILE",
+        "MULTIGRAVITY_LOG_LEVEL",
     ];
     let mut effective: HashMap<String, String> = HashMap::new();
     for key in KEYS {
@@ -530,11 +532,16 @@ pub fn load_effective_launch_config(data_dir: &Path) -> EffectiveLaunchConfig {
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
     let trust_lan = trust_lan_from_map(&effective);
+    let log_level = effective
+        .get(&canonical_env_key("MULTIGRAVITY_LOG_LEVEL"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     EffectiveLaunchConfig {
         port,
         host,
         trust_lan,
+        log_level,
     }
 }
 
@@ -1075,5 +1082,32 @@ MULTIGRAVITY_LOG_LEVEL=info
             assert!(abs.is_absolute(), "expected absolute path, got {abs:?}");
             assert!(abs.ends_with(Path::new("tools").join("mgy.exe")));
         }
+    }
+
+    #[test]
+    fn load_effective_launch_config_reads_log_level_from_dotenv() {
+        let dir = std::env::temp_dir().join(format!(
+            "mgy-launch-cfg-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(".env"),
+            "MULTIGRAVITY_PORT=58912\nMULTIGRAVITY_LOG_LEVEL=error\n",
+        )
+        .unwrap();
+
+        let cfg = load_effective_launch_config(&dir);
+        assert_eq!(cfg.port, 58912);
+        if std::env::var("MULTIGRAVITY_LOG_LEVEL")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .is_none()
+        {
+            assert_eq!(cfg.log_level.as_deref(), Some("error"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

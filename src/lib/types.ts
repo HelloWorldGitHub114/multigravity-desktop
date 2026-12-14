@@ -98,6 +98,16 @@ export interface DevicesListView {
   warnings: string[];
 }
 
+export interface RevokeDeviceFailure {
+  device_id: string;
+  error: string;
+}
+
+export interface RevokeDevicesResult {
+  revoked_count: number;
+  failed: RevokeDeviceFailure[];
+}
+
 export interface ServiceUninstallView {
   backend: string;
   name: string;

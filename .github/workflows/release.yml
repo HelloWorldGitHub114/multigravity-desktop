@@ -223,35 +223,22 @@ jobs:
             exit 1
           fi
 
-      # Upload artifacts to a draft release first so assets are never publicly exposed before the final pre-publish SHA check.
+      # Create a fresh owned draft release via the Releases API (refusing to overwrite any existing published release),
+      # upload all artifacts to that draft, run the final peeled-SHA check, and publish or delete only our verified draft.
       # Pair this workflow with a GitHub repository tag ruleset restricting updates/deletions on v* to close server-side races.
-      - name: Upload assets to draft GitHub Release
-        id: draft_release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          name: Multigravity Desktop ${{ needs.prepare.outputs.tag }}
-          draft: true
-          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
-          make_latest: false
-          generate_release_notes: true
-          files: all-assets/*
-
-      - name: Re-verify remote tag commit and publish release
+      - name: Create draft release, upload assets, re-verify tag and publish
         shell: bash
         env:
           TARGET_TAG: ${{ needs.prepare.outputs.tag }}
           EXPECTED_SHA: ${{ needs.prepare.outputs.sha }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
-          RELEASE_ID: ${{ steps.draft_release.outputs.id }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os, re, subprocess, urllib.request
+          import json, os, re, subprocess, urllib.error, urllib.parse, urllib.request
 
           repo = os.environ["GITHUB_REPOSITORY"]
-          rel_id = os.environ["RELEASE_ID"]
           token = os.environ["GITHUB_TOKEN"]
           target = os.environ["TARGET_TAG"]
           expected_sha = os.environ["EXPECTED_SHA"]
@@ -264,90 +251,178 @@ jobs:
               "User-Agent": "multigravity-desktop-release",
           }
 
-          make_latest = "false"
-          if not is_prerelease:
-              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", target)
-              if m:
-                  target_ver = tuple(int(x) for x in m.groups())
-                  highest = target_ver
-                  url = f"https://api.github.com/repos/{repo}/releases?per_page=100"
-                  while url:
-                      req = urllib.request.Request(url, headers=headers)
-                      with urllib.request.urlopen(req, timeout=30) as resp:
-                          releases = json.loads(resp.read().decode("utf-8"))
-                          link_hdr = resp.headers.get("Link", "")
-                      for rel in releases:
-                          if rel.get("draft") or rel.get("prerelease"):
-                              continue
-                          tag_name = (rel.get("tag_name") or "").strip()
+          def api_json(url, method="GET", payload=None, extra_headers=None):
+              req_headers = dict(headers)
+              if extra_headers:
+                  req_headers.update(extra_headers)
+              data = None
+              if payload is not None:
+                  data = json.dumps(payload).encode("utf-8")
+                  req_headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=data, method=method, headers=req_headers)
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  body = resp.read().decode("utf-8")
+                  return resp.status, (json.loads(body) if body else None), resp.headers
+
+          def fetch_remote_tag_sha():
+              ls_out = subprocess.check_output(
+                  [
+                      "git",
+                      "ls-remote",
+                      f"https://x-access-token:{token}@github.com/{repo}.git",
+                      f"refs/tags/{target}",
+                      f"refs/tags/{target}^{{}}",
+                  ],
+                  text=True,
+              )
+              peeled_sha = ""
+              direct_sha = ""
+              for line in ls_out.splitlines():
+                  parts = line.split("\t")
+                  if len(parts) < 2:
+                      continue
+                  sha, ref = parts[0].strip(), parts[1].strip()
+                  if ref == f"refs/tags/{target}^{{}}":
+                      peeled_sha = sha
+                  elif ref == f"refs/tags/{target}":
+                      direct_sha = sha
+              return peeled_sha or direct_sha
+
+          asset_dir = "all-assets"
+          asset_files = sorted(
+              f for f in os.listdir(asset_dir) if os.path.isfile(os.path.join(asset_dir, f))
+          )
+          if not asset_files:
+              raise SystemExit("::error::No release assets found in all-assets/")
+
+          # Refuse to overwrite an already published release for this tag.
+          tag_url = f"https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(target, safe='')}"
+          try:
+              _, existing, _ = api_json(tag_url)
+              existing_id = existing.get("id") if isinstance(existing, dict) else "unknown"
+              raise SystemExit(
+                  f"::error::Published release for {target} already exists (id={existing_id}); refusing to overwrite."
+              )
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  raise
+
+          # Explicitly create a fresh draft release and record ownership strictly for this ID.
+          status, created, _ = api_json(
+              f"https://api.github.com/repos/{repo}/releases",
+              method="POST",
+              payload={
+                  "tag_name": target,
+                  "target_commitish": expected_sha,
+                  "name": f"Multigravity Desktop {target}",
+                  "draft": True,
+                  "prerelease": is_prerelease,
+                  "generate_release_notes": True,
+              },
+          )
+          if status not in (200, 201) or not isinstance(created, dict):
+              raise SystemExit(f"::error::Failed to create draft release (HTTP {status})")
+          if created.get("draft") is not True:
+              raise SystemExit("::error::Created release is unexpectedly non-draft; aborting without modifying it.")
+
+          owned_draft_id = created.get("id")
+          upload_template = created.get("upload_url") or ""
+          if not owned_draft_id or not upload_template:
+              raise SystemExit("::error::Draft release response missing id or upload_url")
+          upload_base = upload_template.split("{", 1)[0]
+          published = False
+
+          def cleanup_owned_draft():
+              if published or not owned_draft_id:
+                  return
+              rel_url = f"https://api.github.com/repos/{repo}/releases/{owned_draft_id}"
+              try:
+                  _, info, _ = api_json(rel_url)
+                  if not isinstance(info, dict) or info.get("draft") is not True:
+                      print(
+                          f"::warning::Refusing to delete release {owned_draft_id} because it is not a draft."
+                      )
+                      return
+                  del_req = urllib.request.Request(rel_url, method="DELETE", headers=headers)
+                  with urllib.request.urlopen(del_req, timeout=30):
+                      pass
+              except Exception as exc:
+                  print(f"::warning::Failed to clean up draft release {owned_draft_id}: {exc}")
+
+          try:
+              for fname in asset_files:
+                  fpath = os.path.join(asset_dir, fname)
+                  with open(fpath, "rb") as fh:
+                      blob = fh.read()
+                  ctype = "text/plain; charset=utf-8" if fname.endswith(".txt") else "application/octet-stream"
+                  upload_headers = dict(headers)
+                  upload_headers["Content-Type"] = ctype
+                  upload_headers["Content-Length"] = str(len(blob))
+                  upload_url = f"{upload_base}?name={urllib.parse.quote(fname, safe='')}"
+                  up_req = urllib.request.Request(upload_url, data=blob, method="POST", headers=upload_headers)
+                  with urllib.request.urlopen(up_req, timeout=180) as resp:
+                      if resp.status not in (200, 201):
+                          raise RuntimeError(f"Asset upload failed for {fname} (HTTP {resp.status})")
+
+              # Enumerate published releases across all pages to compute make_latest and catch concurrent publishes.
+              make_latest = "false"
+              m_target = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", target)
+              target_ver = tuple(int(x) for x in m_target.groups()) if m_target else None
+              highest = target_ver
+              url = f"https://api.github.com/repos/{repo}/releases?per_page=100"
+              while url:
+                  _, releases, resp_headers = api_json(url)
+                  link_hdr = resp_headers.get("Link", "")
+                  for rel in releases or []:
+                      if rel.get("draft"):
+                          continue
+                      tag_name = (rel.get("tag_name") or "").strip()
+                      if tag_name == target:
+                          raise RuntimeError(
+                              f"Published release for {target} appeared concurrently (id={rel.get('id')}); aborting."
+                          )
+                      if not is_prerelease and target_ver is not None and not rel.get("prerelease"):
                           tm = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag_name)
                           if tm:
                               v = tuple(int(x) for x in tm.groups())
                               if v > highest:
                                   highest = v
-                      next_url = None
-                      for part in link_hdr.split(","):
-                          sm = re.search(r'<([^>]+)>;\s*rel="next"', part)
-                          if sm:
-                              next_url = sm.group(1)
-                              break
-                      url = next_url
+                  next_url = None
+                  for part in link_hdr.split(","):
+                      sm = re.search(r'<([^>]+)>;\s*rel="next"', part)
+                      if sm:
+                          next_url = sm.group(1)
+                          break
+                  url = next_url
+              if not is_prerelease and target_ver is not None and highest is not None:
                   make_latest = "true" if target_ver >= highest else "false"
 
-          # Run the final remote peeled-SHA verification after enumeration, immediately before publishing the draft.
-          ls_out = subprocess.check_output(
-              [
-                  "git",
-                  "ls-remote",
-                  f"https://x-access-token:{token}@github.com/{repo}.git",
-                  f"refs/tags/{target}",
-                  f"refs/tags/{target}^{{}}",
-              ],
-              text=True,
-          )
-          peeled_sha = ""
-          direct_sha = ""
-          for line in ls_out.splitlines():
-              parts = line.split("\t")
-              if len(parts) < 2:
-                  continue
-              sha, ref = parts[0].strip(), parts[1].strip()
-              if ref == f"refs/tags/{target}^{{}}":
-                  peeled_sha = sha
-              elif ref == f"refs/tags/{target}":
-                  direct_sha = sha
-          remote_sha = peeled_sha or direct_sha
+              # Run the final remote peeled-SHA verification after enumeration, immediately before publishing our draft.
+              remote_sha = fetch_remote_tag_sha()
+              if not remote_sha or remote_sha != expected_sha:
+                  raise RuntimeError(
+                      f"Remote tag {target} changed ({remote_sha or 'deleted'} != {expected_sha}) before publish"
+                  )
 
-          if not remote_sha or remote_sha != expected_sha:
-              print(
-                  f"::error::Remote tag {target} changed ({remote_sha or 'deleted'} != {expected_sha}) before publish; deleting draft release {rel_id}"
+              rel_url = f"https://api.github.com/repos/{repo}/releases/{owned_draft_id}"
+              _, pre_info, _ = api_json(rel_url)
+              if not isinstance(pre_info, dict) or pre_info.get("draft") is not True:
+                  raise RuntimeError(f"Owned draft {owned_draft_id} is no longer in draft state; aborting publish.")
+
+              patch_status, _, _ = api_json(
+                  rel_url,
+                  method="PATCH",
+                  payload={
+                      "draft": False,
+                      "prerelease": is_prerelease,
+                      "make_latest": make_latest,
+                  },
               )
-              del_req = urllib.request.Request(
-                  f"https://api.github.com/repos/{repo}/releases/{rel_id}",
-                  method="DELETE",
-                  headers=headers,
-              )
-              try:
-                  with urllib.request.urlopen(del_req, timeout=30):
-                      pass
-              except Exception:
-                  pass
+              if patch_status not in (200, 201):
+                  raise RuntimeError(f"Unexpected HTTP status publishing release: {patch_status}")
+              published = True
+          except BaseException as exc:
+              print(f"::error::{exc}")
+              cleanup_owned_draft()
               raise SystemExit(1)
-
-          payload = json.dumps({
-              "draft": False,
-              "prerelease": is_prerelease,
-              "make_latest": make_latest,
-          }).encode("utf-8")
-          patch_headers = dict(headers)
-          patch_headers["Content-Type"] = "application/json"
-          patch_req = urllib.request.Request(
-              f"https://api.github.com/repos/{repo}/releases/{rel_id}",
-              data=payload,
-              method="PATCH",
-              headers=patch_headers,
-          )
-          with urllib.request.urlopen(patch_req, timeout=30) as resp:
-              if resp.status not in (200, 201):
-                  raise SystemExit(f"Unexpected HTTP status publishing release: {resp.status}")
           PY

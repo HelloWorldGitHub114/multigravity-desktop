@@ -28,7 +28,7 @@ export function DevicesPage({
   const [clearingAll, setClearingAll] = useState(false);
 
   const loadSeqRef = useRef(0);
-  const confirmedClearIdsRef = useRef<string | null>(null);
+  const confirmedClearIdsRef = useRef<string[] | null>(null);
   const supportsDevicesV1 = Boolean(
     overview?.mgy_found && overview?.capabilities.includes("devices.v1"),
   );
@@ -124,17 +124,23 @@ export function DevicesPage({
 
   const handleClearAll = async () => {
     const expectedIds = confirmedClearIdsRef.current;
+    if (!expectedIds || expectedIds.length === 0) {
+      setConfirmClearAll(false);
+      confirmedClearIdsRef.current = null;
+      return;
+    }
+    const expectedFingerprint = expectedIds.slice().sort().join(",");
     setClearingAll(true);
     setError(null);
     try {
-      // 执行批量清空前先拉取实时设备快照核对 ID 集合，防止外部 CLI 刚刚配对的新设备被误清
+      // 执行前先拉取实时设备快照核对 ID 集合；真正执行时仅按已确认 ID 逐台吊销，绝不波及并发新配对设备
       const latest = await desktopApi.listDevices();
-      const latestIds = latest.devices
+      const latestFingerprint = latest.devices
         .map((d) => d.id)
         .slice()
         .sort()
         .join(",");
-      if (expectedIds !== null && latestIds !== expectedIds) {
+      if (latestFingerprint !== expectedFingerprint) {
         setDevices(latest.devices);
         setListSource(latest.source);
         setListWarnings(latest.warnings ?? []);
@@ -145,12 +151,20 @@ export function DevicesPage({
         setError("设备列表已发生变化，已刷新最新列表并取消本次清空，请核对后再确认。");
         return;
       }
-      await desktopApi.revokeAllDevices();
+      const res = await desktopApi.revokeDevices(expectedIds);
       setConfirmClearAll(false);
       confirmedClearIdsRef.current = null;
       setConfirmId(null);
       await load();
       onDevicesChanged();
+      if (res.failed.length > 0) {
+        const failedSummary = res.failed
+          .map((item) => `${item.device_id}（${item.error}）`)
+          .join("；");
+        setError(
+          `已吊销 ${res.revoked_count} 台设备，仍有 ${res.failed.length} 台失败：${failedSummary}`,
+        );
+      }
     } catch (e) {
       setError(String(e));
     } finally {
@@ -256,7 +270,7 @@ export function DevicesPage({
                 disabled={revokeLocked}
                 title={isReadOnlyOffline ? "控制端点不可用时无法吊销设备" : undefined}
                 onClick={() => {
-                  confirmedClearIdsRef.current = devicesFingerprint;
+                  confirmedClearIdsRef.current = devices.map((d) => d.id);
                   setConfirmClearAll(true);
                 }}
               >

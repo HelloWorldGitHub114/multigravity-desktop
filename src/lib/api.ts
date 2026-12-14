@@ -11,6 +11,7 @@ import type {
   LogEntry,
   PairingSessionInfo,
   PairWaitResult,
+  RevokeDevicesResult,
   ServiceUninstallView,
   StagedSettingsView,
   UpdateApplyView,
@@ -55,7 +56,8 @@ export const desktopApi = {
   listDevices: () => invoke<DevicesListView>("list_devices"),
   revokeDevice: (deviceId: string) =>
     invoke<void>("revoke_device", { deviceId }),
-  revokeAllDevices: () => invoke<number>("revoke_all_devices"),
+  revokeDevices: (deviceIds: string[]) =>
+    invoke<RevokeDevicesResult>("revoke_devices", { deviceIds }),
   getLogs: () => invoke<LogEntry[]>("get_logs"),
   clearLogs: () => invoke<number>("clear_logs"),
   exportLogs: () => invoke<string>("export_logs"),
@@ -71,16 +73,32 @@ export const desktopApi = {
       envGen,
       prefsGen,
     }),
-  saveEnvSettings: (patch: EnvSettingsPatch) =>
-    invoke<EnvSettings>("save_env_settings_cmd", { patch }),
+  saveEnvSettings: (
+    windowSession: number,
+    writeGen: number,
+    patch: EnvSettingsPatch,
+  ) =>
+    invoke<EnvSettings>("save_env_settings_cmd", {
+      windowSession,
+      writeGen,
+      patch,
+    }),
   stagePendingEnv: (
     windowSession: number,
     stageGen: number,
     patch: EnvSettingsPatch | null,
   ) => invoke<void>("stage_pending_env", { windowSession, stageGen, patch }),
   getAppPreferences: () => invoke<AppPreferences>("get_app_preferences"),
-  saveAppPreferences: (prefs: AppPreferences) =>
-    invoke<AppPreferences>("save_app_preferences_cmd", { prefs }),
+  saveAppPreferences: (
+    windowSession: number,
+    writeGen: number,
+    prefs: AppPreferences,
+  ) =>
+    invoke<AppPreferences>("save_app_preferences_cmd", {
+      windowSession,
+      writeGen,
+      prefs,
+    }),
   stagePendingPrefs: (
     windowSession: number,
     stageGen: number,

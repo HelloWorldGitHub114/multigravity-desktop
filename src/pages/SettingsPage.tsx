@@ -108,6 +108,7 @@ export function SettingsPage({
   const envLatestRef = useRef<EnvSettings | null>(null);
   const lastSavedPortRef = useRef<number>(58900);
   const portEditingRef = useRef<boolean>(false);
+  const portRollbackTargetRef = useRef<number | null>(null);
   const prefsLatestRef = useRef<AppPreferences | null>(null);
   const prevCustomPathRef = useRef<string | null>(null);
   const overviewPathRef = useRef<string>("");
@@ -128,13 +129,21 @@ export function SettingsPage({
     onRegisterEnvSync((saved) => {
       lastSavedPortRef.current = saved.port;
       const unsaved = settingsQueue.getUnsavedEnvPatch();
+      if (
+        portRollbackTargetRef.current !== null &&
+        saved.port === portRollbackTargetRef.current &&
+        unsaved?.port == null
+      ) {
+        portRollbackTargetRef.current = null;
+      }
       const reconciled = applyEnvOverlay(saved, unsaved);
       envLatestRef.current = reconciled;
       setEnv(reconciled);
       if (
         !portEditingRef.current &&
         !settingsQueue.hasDebouncedPort() &&
-        unsaved?.port == null
+        unsaved?.port == null &&
+        portRollbackTargetRef.current === null
       ) {
         setPortInput(String(reconciled.port));
       }
@@ -154,12 +163,13 @@ export function SettingsPage({
   const reloadEnv = useCallback(async () => {
     setEnvLoadError(null);
     try {
-      await settingsQueue.ensureHydrated();
+      await settingsQueue.ensureHydrated().catch(() => {});
       const diskEnv = await desktopApi.getEnvSettings();
       const effectiveEnv = applyEnvOverlay(diskEnv, settingsQueue.getUnsavedEnvPatch());
       setEnv(effectiveEnv);
       envLatestRef.current = effectiveEnv;
       lastSavedPortRef.current = diskEnv.port;
+      portRollbackTargetRef.current = null;
       setPortInput(String(effectiveEnv.port));
     } catch (err) {
       setEnv(null);
@@ -293,14 +303,18 @@ export function SettingsPage({
     const trimmed = raw.trim();
     const parsed = Number(trimmed);
     if (trimmed !== "" && Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
+      portRollbackTargetRef.current = null;
       const next = { ...(envLatestRef.current ?? env), port: parsed };
       setEnv(next);
       envLatestRef.current = next;
       settingsQueue.schedulePort(parsed, 450);
     } else {
-      // 非法端口草稿不进入待保存状态，立即清除防抖/排队/失败中的端口补丁并保留最后一次成功保存值
-      const safePort = lastSavedPortRef.current;
-      settingsQueue.reconcileRevertedPort(safePort);
+      // 首次检测到非法输入时锁定回滚目标端口，直到补偿保存完成或用户输入新的合法端口，避免中间在途端口覆盖回滚目标
+      if (portRollbackTargetRef.current === null) {
+        portRollbackTargetRef.current = lastSavedPortRef.current;
+      }
+      const safePort = portRollbackTargetRef.current;
+      settingsQueue.reconcileRevertedPort(safePort, lastSavedPortRef.current);
       const reverted = { ...(envLatestRef.current ?? env), port: safePort };
       setEnv(reverted);
       envLatestRef.current = reverted;
@@ -314,7 +328,12 @@ export function SettingsPage({
     const trimmed = portInput.trim();
     const parsed = Number(trimmed);
     if (trimmed !== "" && Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
-      if (parsed !== lastSavedPortRef.current || hadPortTimer) {
+      portRollbackTargetRef.current = null;
+      if (
+        parsed !== lastSavedPortRef.current ||
+        hadPortTimer ||
+        settingsQueue.getUnsavedEnvPatch()?.port != null
+      ) {
         const next = { ...(envLatestRef.current ?? env), port: parsed };
         setEnv(next);
         envLatestRef.current = next;
@@ -322,8 +341,9 @@ export function SettingsPage({
       }
       setPortInput(String(parsed));
     } else {
-      const safePort = lastSavedPortRef.current;
-      settingsQueue.reconcileRevertedPort(safePort);
+      const safePort = portRollbackTargetRef.current ?? lastSavedPortRef.current;
+      portRollbackTargetRef.current = safePort;
+      settingsQueue.reconcileRevertedPort(safePort, lastSavedPortRef.current);
       const reverted = { ...(envLatestRef.current ?? env), port: safePort };
       setEnv(reverted);
       envLatestRef.current = reverted;
@@ -377,6 +397,7 @@ export function SettingsPage({
       setEnv(effectiveEnv);
       envLatestRef.current = effectiveEnv;
       lastSavedPortRef.current = envRes.value.port;
+      portRollbackTargetRef.current = null;
       setPortInput(String(effectiveEnv.port));
     }
     if (prefsRes.status === "fulfilled") {

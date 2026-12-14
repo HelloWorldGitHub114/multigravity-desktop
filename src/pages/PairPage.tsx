@@ -62,6 +62,7 @@ export function PairPage({
     async (attemptId: number) => {
       if (attemptId <= 0) return;
       const ws = await getWindowSessionId().catch(() => 0);
+      if (ws <= 0) return;
       await desktopApi.cancelPairWait(ws, attemptId).catch(() => {});
     },
     [getWindowSessionId],

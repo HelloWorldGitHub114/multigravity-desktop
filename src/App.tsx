@@ -115,7 +115,24 @@ export function App() {
   const settingsQueueRef = useRef<SettingsSaveQueue | null>(null);
   const getWindowSessionId = useCallback((): Promise<number> => {
     if (!windowSessionPromiseRef.current) {
-      windowSessionPromiseRef.current = desktopApi.initDocumentSession().catch(() => 0);
+      const req = desktopApi.initDocumentSession().then(
+        (id) => {
+          if (!Number.isInteger(id) || id <= 0) {
+            if (windowSessionPromiseRef.current === req) {
+              windowSessionPromiseRef.current = null;
+            }
+            throw new Error("无效的文档会话 ID");
+          }
+          return id;
+        },
+        (err) => {
+          if (windowSessionPromiseRef.current === req) {
+            windowSessionPromiseRef.current = null;
+          }
+          throw err;
+        },
+      );
+      windowSessionPromiseRef.current = req;
     }
     return windowSessionPromiseRef.current;
   }, []);
@@ -159,14 +176,17 @@ export function App() {
 
   useEffect(() => {
     void desktopApi.getAppVersion().then(setAppVersion);
-    void getWindowSessionId();
+    void getWindowSessionId().catch(() => {});
 
     let disposed = false;
-    void settingsQueue.ensureHydrated().then((staged) => {
-      if (!disposed && staged.quit_blocked) {
-        setTab("settings");
-      }
-    });
+    void settingsQueue
+      .ensureHydrated()
+      .then((staged) => {
+        if (!disposed && staged.quit_blocked) {
+          setTab("settings");
+        }
+      })
+      .catch(() => {});
 
     let unlistenPrepareQuit: (() => void) | null = null;
     let unlistenQuitBlocked: (() => void) | null = null;
@@ -176,7 +196,13 @@ export function App() {
           if (disposed) return;
           void (async () => {
             settingsQueue.freezeForQuit();
-            const handedOff = await settingsQueue.syncStagedNow().catch(() => false);
+            let handedOff = false;
+            try {
+              await settingsQueue.ensureHydrated();
+              handedOff = await settingsQueue.syncStagedNow();
+            } catch {
+              handedOff = false;
+            }
             if (handedOff) {
               await desktopApi.ackQuitPrepare(reqId).catch(() => {});
             } else {
@@ -193,8 +219,7 @@ export function App() {
       void desktopApi
         .onQuitBlocked(() => {
           if (disposed) return;
-          settingsQueue.unfreezeAfterQuitCancelled();
-          void settingsQueue.refreshFromStaged();
+          void settingsQueue.reconcileAfterQuitBlocked();
           setTab("settings");
         })
         .then((fn) => {

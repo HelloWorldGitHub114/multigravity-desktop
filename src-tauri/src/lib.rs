@@ -4,7 +4,8 @@ mod mgy;
 use env_config::{load_env_settings_strict, EnvSettings, EnvSettingsPatch};
 use mgy::{
     AppPreferences, DevicesListView, GatewayManager, GatewayOverview, LogEntry, PairWaitResult,
-    PairingSessionInfo, ServiceUninstallView, StagedSettingsView, UpdateApplyView, UpdateCheckView,
+    PairingSessionInfo, RevokeDevicesResult, ServiceUninstallView, StagedSettingsView,
+    UpdateApplyView, UpdateCheckView,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -179,9 +180,12 @@ async fn revoke_device(state: State<'_, AppState>, device_id: String) -> Result<
 }
 
 #[tauri::command]
-async fn revoke_all_devices(state: State<'_, AppState>) -> Result<usize, String> {
+async fn revoke_devices(
+    state: State<'_, AppState>,
+    device_ids: Vec<String>,
+) -> Result<RevokeDevicesResult, String> {
     let mgr = Arc::clone(&state.manager);
-    tauri::async_runtime::spawn_blocking(move || mgr.revoke_all_devices())
+    tauri::async_runtime::spawn_blocking(move || mgr.revoke_devices(&device_ids))
         .await
         .map_err(|e| format!("task join error: {e}"))?
 }
@@ -227,9 +231,13 @@ fn discard_staged_settings(
 #[tauri::command]
 fn save_env_settings_cmd(
     state: State<'_, AppState>,
+    window_session: u64,
+    write_gen: u64,
     patch: EnvSettingsPatch,
 ) -> Result<EnvSettings, String> {
-    state.manager.save_env_settings_checked(&patch)
+    state
+        .manager
+        .save_env_settings_checked(window_session, write_gen, &patch)
 }
 
 #[tauri::command]
@@ -252,9 +260,13 @@ fn get_app_preferences(state: State<'_, AppState>) -> AppPreferences {
 #[tauri::command]
 fn save_app_preferences_cmd(
     state: State<'_, AppState>,
+    window_session: u64,
+    write_gen: u64,
     prefs: AppPreferences,
 ) -> Result<AppPreferences, String> {
-    state.manager.save_app_preferences_checked(prefs)
+    state
+        .manager
+        .save_app_preferences_checked(window_session, write_gen, prefs)
 }
 
 #[tauri::command]
@@ -888,7 +900,7 @@ pub fn run() {
             cancel_pair_wait,
             list_devices,
             revoke_device,
-            revoke_all_devices,
+            revoke_devices,
             get_logs,
             clear_logs,
             export_logs,
