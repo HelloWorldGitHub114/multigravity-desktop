@@ -21,7 +21,8 @@ export function DevicesPage({
   const [listWarnings, setListWarnings] = useState<string[]>([]);
   const [listStale, setListStale] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
@@ -68,7 +69,7 @@ export function DevicesPage({
       return;
     }
     setLoading(true);
-    setError(null);
+    setLoadError(null);
     try {
       const res = await desktopApi.listDevices();
       if (loadSeqRef.current !== mySeq) return;
@@ -79,7 +80,7 @@ export function DevicesPage({
     } catch (e) {
       if (loadSeqRef.current !== mySeq) return;
       // 刷新失败时保留原有只读来源与告警标记，并锁定吊销操作直到下一次成功拉取
-      setError(String(e));
+      setLoadError(String(e));
       setListStale(true);
     } finally {
       if (loadSeqRef.current === mySeq) {
@@ -109,14 +110,14 @@ export function DevicesPage({
 
   const handleRevoke = async (id: string) => {
     setRevokingId(id);
-    setError(null);
+    setActionError(null);
     try {
       await desktopApi.revokeDevice(id);
       setConfirmId(null);
       await load();
       onDevicesChanged();
     } catch (e) {
-      setError(String(e));
+      setActionError(String(e));
     } finally {
       setRevokingId(null);
     }
@@ -131,7 +132,7 @@ export function DevicesPage({
     }
     const expectedFingerprint = expectedIds.slice().sort().join(",");
     setClearingAll(true);
-    setError(null);
+    setActionError(null);
     try {
       // 执行前先拉取实时设备快照核对 ID 集合；真正执行时仅按已确认 ID 逐台吊销，绝不波及并发新配对设备
       const latest = await desktopApi.listDevices();
@@ -148,7 +149,7 @@ export function DevicesPage({
         setConfirmClearAll(false);
         confirmedClearIdsRef.current = null;
         setConfirmId(null);
-        setError("设备列表已发生变化，已刷新最新列表并取消本次清空，请核对后再确认。");
+        setActionError("设备列表已发生变化，已刷新最新列表并取消本次清空，请核对后再确认。");
         return;
       }
       const res = await desktopApi.revokeDevices(expectedIds);
@@ -161,12 +162,12 @@ export function DevicesPage({
         const failedSummary = res.failed
           .map((item) => `${item.device_id}（${item.error}）`)
           .join("；");
-        setError(
+        setActionError(
           `已吊销 ${res.revoked_count} 台设备，仍有 ${res.failed.length} 台失败：${failedSummary}`,
         );
       }
     } catch (e) {
-      setError(String(e));
+      setActionError(String(e));
     } finally {
       setClearingAll(false);
     }
@@ -202,12 +203,29 @@ export function DevicesPage({
 
   return (
     <div>
-      {error && (
+      {actionError && (
         <div className="banner banner-danger">
           <div className="banner-body">
             <div>
               <div className="banner-title">设备操作失败</div>
-              <div className="banner-desc">{error}</div>
+              <div className="banner-desc">{actionError}</div>
+            </div>
+          </div>
+          <button
+            className="btn btn-sm btn-ghost"
+            onClick={() => setActionError(null)}
+          >
+            关闭
+          </button>
+        </div>
+      )}
+
+      {loadError && (
+        <div className="banner banner-danger">
+          <div className="banner-body">
+            <div>
+              <div className="banner-title">加载设备列表失败</div>
+              <div className="banner-desc">{loadError}</div>
             </div>
           </div>
         </div>

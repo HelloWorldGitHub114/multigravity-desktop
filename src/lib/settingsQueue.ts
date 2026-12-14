@@ -3,6 +3,7 @@ import type {
   AppPreferences,
   EnvSettings,
   EnvSettingsPatch,
+  QuitBlockedPayload,
   StagedSettingsView,
 } from "./types";
 
@@ -17,6 +18,7 @@ export interface SettingsQueueSnapshot {
   prefsError: string | null;
   hasFailedEnv: boolean;
   hasFailedPrefs: boolean;
+  frozenForQuit: boolean;
 }
 
 interface Callbacks {
@@ -107,6 +109,9 @@ export class SettingsSaveQueue {
   private discardingPrefsEpoch: number | null = null;
 
   private frozenForQuit = false;
+  private activeQuitReqId: number | null = null;
+  private handedOffQuitReqId: number | null = null;
+  private abortedQuitReqIds = new Set<number>();
   private hydrated = false;
   private lastHydratedView: StagedSettingsView = EMPTY_STAGED;
   private hydratePromise: Promise<StagedSettingsView> | null = null;
@@ -132,7 +137,12 @@ export class SettingsSaveQueue {
       prefsError: this.prefsError,
       hasFailedEnv: this.failedEnvPatch !== null,
       hasFailedPrefs: this.failedPrefs !== null,
+      frozenForQuit: this.frozenForQuit,
     };
+  }
+
+  isFrozenForQuit(): boolean {
+    return this.frozenForQuit;
   }
 
   hasPendingWork(): boolean {
@@ -168,10 +178,48 @@ export class SettingsSaveQueue {
     );
   }
 
-  /** 原生退出准备阶段冻结前端新编辑并停掉防抖定时器，保留当前草稿交由 syncStagedNow 交接给 Rust */
+  /** 原生退出准备阶段冻结前端新编辑并停掉防抖定时器，绑定当前退出请求 ID 并通知 UI 禁用编辑控件 */
+  beginQuitPrepare(reqId: number) {
+    this.frozenForQuit = true;
+    this.activeQuitReqId = reqId;
+    this.handedOffQuitReqId = null;
+    this.clearDebounceTimersOnly();
+    this.emit();
+  }
+
+  /** 仅当该请求仍是当前活跃退出准备且未被超时作废时，才允许向 Rust 发送 ackQuitPrepare */
+  canAckQuitPrepare(reqId: number): boolean {
+    return (
+      this.frozenForQuit &&
+      this.activeQuitReqId === reqId &&
+      !this.abortedQuitReqIds.has(reqId)
+    );
+  }
+
+  markQuitHandedOff(reqId: number) {
+    if (this.activeQuitReqId === reqId && !this.abortedQuitReqIds.has(reqId)) {
+      this.handedOffQuitReqId = reqId;
+    }
+  }
+
+  /** 退出准备在发送 ack 之前本地失败时解冻前端编辑，并将冻结中的防抖缓冲转为显式可重试/可放弃的失败草稿 */
+  cancelQuitPrepareLocally(reqId: number) {
+    if (this.activeQuitReqId !== reqId) {
+      return;
+    }
+    this.promoteFrozenDebouncedToFailed(
+      "退出前同步设置草稿失败，请重试保存或放弃更改。",
+    );
+    this.activeQuitReqId = null;
+    this.handedOffQuitReqId = null;
+    this.frozenForQuit = false;
+    this.emit();
+  }
+
   freezeForQuit() {
     this.frozenForQuit = true;
     this.clearDebounceTimersOnly();
+    this.emit();
   }
 
   private clearDebounceTimersOnly() {
@@ -231,13 +279,13 @@ export class SettingsSaveQueue {
 
   /** 退出准备阶段交接失败被取消后解冻前端编辑，并将冻结中的防抖缓冲转为显式可重试/可放弃的失败草稿 */
   unfreezeAfterQuitCancelled() {
-    const promoted = this.promoteFrozenDebouncedToFailed(
+    this.promoteFrozenDebouncedToFailed(
       "退出前同步设置草稿失败，请重试保存或放弃更改。",
     );
+    this.activeQuitReqId = null;
+    this.handedOffQuitReqId = null;
     this.frozenForQuit = false;
-    if (promoted) {
-      this.emit();
-    }
+    this.emit();
   }
 
   /** 窗口首次挂载时从 Rust 暂存区拉取未落盘/失败草稿；失败时清除缓存 Promise 以便后续操作自动重试 */
@@ -265,12 +313,44 @@ export class SettingsSaveQueue {
     return this.hydratePromise;
   }
 
-  /** 收到原生退出受阻事件时，按是否处于退出冻结态选择权威对账或非破坏性合并 */
-  async reconcileAfterQuitBlocked(): Promise<StagedSettingsView> {
-    const wasFrozen = this.frozenForQuit;
+  /**
+   * 收到原生退出受阻事件时严格按阶段与请求 ID 处置：
+   * - prepare_timeout：作废迟到的握手并保留前端最新草稿，绝不用旧原生草稿覆盖用户输入；
+   * - native_flush_failed：仅对已确认交接且实际执行过原生落盘的同一请求执行权威对账。
+   */
+  async reconcileAfterQuitBlocked(
+    payload?: QuitBlockedPayload,
+  ): Promise<StagedSettingsView> {
+    const reqId = payload?.req_id ?? null;
+    const phase = payload?.phase ?? "native_flush_failed";
+
+    if (phase === "prepare_timeout") {
+      if (reqId !== null) {
+        this.abortedQuitReqIds.add(reqId);
+      }
+      const isActive =
+        reqId === null || this.activeQuitReqId === reqId || this.frozenForQuit;
+      if (isActive) {
+        this.promoteFrozenDebouncedToFailed(
+          payload?.reason || "前台设置草稿交接超时，已保留当前修改，请重试保存。",
+        );
+        this.activeQuitReqId = null;
+        this.handedOffQuitReqId = null;
+        this.frozenForQuit = false;
+        this.emit();
+        void this.syncStagedEnv();
+        void this.syncStagedPrefs();
+      }
+      return this.lastHydratedView;
+    }
+
+    const canAuthoritativeReconcile =
+      this.frozenForQuit &&
+      (reqId === null || this.handedOffQuitReqId === reqId);
+
     try {
       const staged = await desktopApi.getStagedSettings();
-      if (wasFrozen) {
+      if (canAuthoritativeReconcile) {
         const hadFrozenEnv =
           Object.keys(this.debouncedEnvPatch).length > 0 ||
           this.debouncedPort !== null ||
@@ -302,16 +382,18 @@ export class SettingsSaveQueue {
       this.hydratePromise = Promise.resolve(staged);
       return staged;
     } catch {
-      if (wasFrozen) {
+      if (canAuthoritativeReconcile) {
         this.promoteFrozenDebouncedToFailed(
           "退出时部分设置未保存，且读取原生暂存状态失败，请重试保存或放弃更改。",
         );
-        this.emit();
       }
       return EMPTY_STAGED;
     } finally {
-      if (wasFrozen) {
+      if (canAuthoritativeReconcile || reqId === null || this.activeQuitReqId === reqId) {
+        this.activeQuitReqId = null;
+        this.handedOffQuitReqId = null;
         this.frozenForQuit = false;
+        this.emit();
       }
     }
   }
@@ -374,9 +456,9 @@ export class SettingsSaveQueue {
     }
 
     if (staged.prefs) {
-      const activeNonFailedPrefs =
-        this.debouncedPrefs ?? this.pendingPrefs ?? this.inFlightPrefs;
-      if (authoritativeReconcile || activeNonFailedPrefs === null) {
+      // 非权威合并时，已有的本地 failedPrefs 同样视作较新修改，绝不让旧原生草稿覆盖它
+      const anyLocalUnsavedPrefs = this.getUnsavedPrefs();
+      if (authoritativeReconcile || anyLocalUnsavedPrefs === null) {
         this.failedPrefs = staged.prefs;
         this.prefsFailedEpoch += 1;
         if (staged.prefs_error) {
@@ -700,7 +782,8 @@ export class SettingsSaveQueue {
       this.pendingEnvPatch = omitPortKey(this.pendingEnvPatch);
       changed = true;
     }
-    if (this.failedEnvPatch?.port != null) {
+    // 保留等于 safePort 的失败补偿草稿，直到确认恢复落盘或用户输入新合法端口
+    if (this.failedEnvPatch?.port != null && this.failedEnvPatch.port !== safePort) {
       this.failedEnvPatch = omitPortKey(this.failedEnvPatch);
       this.envFailedEpoch += 1;
       if (this.failedEnvPatch === null && !this.envSaving) {

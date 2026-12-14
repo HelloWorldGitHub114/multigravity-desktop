@@ -312,6 +312,7 @@ async fn apply_mgy_update(
     expected_path: Option<String>,
     expected_version: Option<String>,
     target_tag: Option<String>,
+    expected_check_id: Option<u64>,
 ) -> Result<UpdateApplyView, String> {
     let mgr = Arc::clone(&state.manager);
     tauri::async_runtime::spawn_blocking(move || {
@@ -320,6 +321,7 @@ async fn apply_mgy_update(
             expected_path.as_deref(),
             expected_version.as_deref(),
             target_tag.as_deref(),
+            expected_check_id,
         )
     })
     .await
@@ -333,6 +335,7 @@ async fn stop_and_apply_mgy_update(
     expected_path: Option<String>,
     expected_version: Option<String>,
     target_tag: Option<String>,
+    expected_check_id: Option<u64>,
 ) -> Result<UpdateApplyView, String> {
     let mgr = Arc::clone(&state.manager);
     tauri::async_runtime::spawn_blocking(move || {
@@ -341,6 +344,7 @@ async fn stop_and_apply_mgy_update(
             expected_path.as_deref(),
             expected_version.as_deref(),
             target_tag.as_deref(),
+            expected_check_id,
         )
     })
     .await
@@ -535,8 +539,15 @@ impl ShutdownCoordinator {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+struct QuitBlockedPayload {
+    req_id: Option<u64>,
+    phase: &'static str,
+    reason: String,
+}
+
 /// 可恢复退出流程（覆盖托盘退出与 macOS 原生 applicationShouldTerminate）：
-/// 若主窗口存活，先通知前端冻结编辑并排空全部在途暂存 IPC；确认交接后再冻结并落盘 Rust 暂存区，失败时解冻、取消退出并唤起主界面。
+/// 若主窗口存活，先通知前端冻结编辑并排空全部在途暂存 IPC；确认交接后再冻结并落盘 Rust 暂存区，失败时携带请求 ID 与阶段取消退出并唤起主界面。
 fn spawn_recoverable_quit(
     app: AppHandle,
     mgr: Arc<GatewayManager>,
@@ -552,10 +563,15 @@ fn spawn_recoverable_quit(
         return;
     }
     std::thread::spawn(move || {
-        let abort_quit = |err: String| {
+        let abort_quit = |req_id: Option<u64>, phase: &'static str, err: String| {
             mgr.mark_quit_blocked_notice(true);
             quit_in_progress.store(false, Ordering::SeqCst);
             let h_ui = app.clone();
+            let payload = QuitBlockedPayload {
+                req_id,
+                phase,
+                reason: err,
+            };
             #[cfg(target_os = "macos")]
             let reply_needed = pending_ns_reply.swap(false, Ordering::SeqCst);
             let _ = app.run_on_main_thread(move || {
@@ -564,13 +580,15 @@ fn spawn_recoverable_quit(
                     macos_quit::reply_should_terminate(false);
                 }
                 ensure_main_window(&h_ui);
-                let _ = h_ui.emit("mgy-quit-blocked", err);
+                let _ = h_ui.emit("mgy-quit-blocked", payload);
             });
         };
 
         // 若主窗口当前存在，先等待前端冻结编辑并确认已把最新草稿交接给 Rust，再冻结落盘
+        let mut prepare_req_id: Option<u64> = None;
         if app.get_webview_window("main").is_some() {
             let (req_id, done) = mgr.begin_quit_prepare();
+            prepare_req_id = Some(req_id);
             let _ = app.emit("mgy-prepare-quit", req_id);
             let acked = {
                 let (lock, cvar) = &*done;
@@ -582,14 +600,18 @@ fn spawn_recoverable_quit(
             };
             mgr.clear_quit_prepare(req_id);
             if !acked && app.get_webview_window("main").is_some() {
-                abort_quit("前台设置草稿尚未完成交接，已取消本次退出，请确认保存后再试。".to_string());
+                abort_quit(
+                    Some(req_id),
+                    "prepare_timeout",
+                    "前台设置草稿尚未完成交接，已取消本次退出，请确认保存后再试。".to_string(),
+                );
                 return;
             }
         }
 
         let deadline = Instant::now() + Duration::from_secs(6);
         if let Err(err) = mgr.freeze_and_flush_staged_settings(Some(&app)) {
-            abort_quit(err);
+            abort_quit(prepare_req_id, "native_flush_failed", err);
             return;
         }
         mgr.mark_quit_blocked_notice(false);

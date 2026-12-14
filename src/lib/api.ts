@@ -11,6 +11,7 @@ import type {
   LogEntry,
   PairingSessionInfo,
   PairWaitResult,
+  QuitBlockedPayload,
   RevokeDevicesResult,
   ServiceUninstallView,
   StagedSettingsView,
@@ -112,21 +113,25 @@ export const desktopApi = {
     expectedPath?: string,
     expectedVersion?: string,
     targetTag?: string,
+    expectedCheckId?: number,
   ) =>
     invoke<UpdateApplyView>("apply_mgy_update", {
       expectedPath: expectedPath ?? null,
       expectedVersion: expectedVersion ?? null,
       targetTag: targetTag ?? null,
+      expectedCheckId: expectedCheckId ?? null,
     }),
   stopAndApplyMgyUpdate: (
     expectedPath?: string,
     expectedVersion?: string,
     targetTag?: string,
+    expectedCheckId?: number,
   ) =>
     invoke<UpdateApplyView>("stop_and_apply_mgy_update", {
       expectedPath: expectedPath ?? null,
       expectedVersion: expectedVersion ?? null,
       targetTag: targetTag ?? null,
+      expectedCheckId: expectedCheckId ?? null,
     }),
   revealKnownPath: (kind: "mgy" | "data_dir" | "env") =>
     invoke<void>("reveal_known_path", { kind }),
@@ -135,6 +140,6 @@ export const desktopApi = {
     listen<LogEntry>("mgy-log", (ev) => cb(ev.payload)),
   onPrepareQuit: (cb: (reqId: number) => void): Promise<UnlistenFn> =>
     listen<number>("mgy-prepare-quit", (ev) => cb(ev.payload)),
-  onQuitBlocked: (cb: (reason: string) => void): Promise<UnlistenFn> =>
-    listen<string>("mgy-quit-blocked", (ev) => cb(ev.payload)),
+  onQuitBlocked: (cb: (payload: QuitBlockedPayload) => void): Promise<UnlistenFn> =>
+    listen<QuitBlockedPayload>("mgy-quit-blocked", (ev) => cb(ev.payload)),
 };

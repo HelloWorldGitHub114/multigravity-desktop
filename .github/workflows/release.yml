@@ -224,7 +224,8 @@ jobs:
           fi
 
       # Create a fresh owned draft release via the Releases API (refusing to overwrite any existing published release),
-      # upload all artifacts to that draft, run the final peeled-SHA check, and publish or delete only our verified draft.
+      # upload all artifacts, verify draft metadata (id/draft/tag_name), run the final peeled-SHA check immediately
+      # before PATCH publish, and leave any failed draft unpublished rather than issuing an unconditioned DELETE.
       # Pair this workflow with a GitHub repository tag ruleset restricting updates/deletions on v* to close server-side races.
       - name: Create draft release, upload assets, re-verify tag and publish
         shell: bash
@@ -332,23 +333,6 @@ jobs:
           upload_base = upload_template.split("{", 1)[0]
           published = False
 
-          def cleanup_owned_draft():
-              if published or not owned_draft_id:
-                  return
-              rel_url = f"https://api.github.com/repos/{repo}/releases/{owned_draft_id}"
-              try:
-                  _, info, _ = api_json(rel_url)
-                  if not isinstance(info, dict) or info.get("draft") is not True:
-                      print(
-                          f"::warning::Refusing to delete release {owned_draft_id} because it is not a draft."
-                      )
-                      return
-                  del_req = urllib.request.Request(rel_url, method="DELETE", headers=headers)
-                  with urllib.request.urlopen(del_req, timeout=30):
-                      pass
-              except Exception as exc:
-                  print(f"::warning::Failed to clean up draft release {owned_draft_id}: {exc}")
-
           try:
               for fname in asset_files:
                   fpath = os.path.join(asset_dir, fname)
@@ -397,22 +381,32 @@ jobs:
               if not is_prerelease and target_ver is not None and highest is not None:
                   make_latest = "true" if target_ver >= highest else "false"
 
-              # Run the final remote peeled-SHA verification after enumeration, immediately before publishing our draft.
+              # Verify our owned draft's id, draft state, and bound tag_name BEFORE the final peeled-SHA check.
+              rel_url = f"https://api.github.com/repos/{repo}/releases/{owned_draft_id}"
+              _, pre_info, _ = api_json(rel_url)
+              if (
+                  not isinstance(pre_info, dict)
+                  or pre_info.get("id") != owned_draft_id
+                  or pre_info.get("draft") is not True
+                  or (pre_info.get("tag_name") or "").strip() != target
+              ):
+                  raise RuntimeError(
+                      f"Owned draft {owned_draft_id} state/tag mismatch before publish; aborting."
+                  )
+
+              # Run the final remote peeled-SHA verification immediately before PATCH with no intervening API calls.
               remote_sha = fetch_remote_tag_sha()
               if not remote_sha or remote_sha != expected_sha:
                   raise RuntimeError(
                       f"Remote tag {target} changed ({remote_sha or 'deleted'} != {expected_sha}) before publish"
                   )
 
-              rel_url = f"https://api.github.com/repos/{repo}/releases/{owned_draft_id}"
-              _, pre_info, _ = api_json(rel_url)
-              if not isinstance(pre_info, dict) or pre_info.get("draft") is not True:
-                  raise RuntimeError(f"Owned draft {owned_draft_id} is no longer in draft state; aborting publish.")
-
               patch_status, _, _ = api_json(
                   rel_url,
                   method="PATCH",
                   payload={
+                      "tag_name": target,
+                      "target_commitish": expected_sha,
                       "draft": False,
                       "prerelease": is_prerelease,
                       "make_latest": make_latest,
@@ -423,6 +417,11 @@ jobs:
               published = True
           except BaseException as exc:
               print(f"::error::{exc}")
-              cleanup_owned_draft()
+              if not published and owned_draft_id:
+                  # GitHub's DELETE /releases/{id} endpoint offers no conditional draft-only guarantee;
+                  # retain the draft id in logs instead of issuing DELETE so an externally published release can never be deleted.
+                  print(
+                      f"::warning::Release publish aborted; leaving draft release id={owned_draft_id} for tag {target} untouched for managed cleanup."
+                  )
               raise SystemExit(1)
           PY

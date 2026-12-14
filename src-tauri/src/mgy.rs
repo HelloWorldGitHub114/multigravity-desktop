@@ -186,6 +186,7 @@ pub struct ServiceUninstallView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpdateCheckView {
+    pub check_id: u64,
     pub current_version: String,
     pub latest_version: String,
     pub tag: String,
@@ -270,7 +271,7 @@ struct CachedServiceState {
     name: String,
 }
 
-/// 不可变的文件系统身份快照（记录规范路径、大小、修改时间及 Unix 下的 dev/ino，防止检查后文件被替换或重定向）
+/// 不可变的文件系统身份快照（记录规范路径、大小、修改时间，以及 Unix 的 dev/ino 或 Windows 的卷序列号与文件 ID）
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileIdentity {
     canonical_path: PathBuf,
@@ -280,6 +281,16 @@ struct FileIdentity {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(windows)]
+    volume_serial: u32,
+    #[cfg(windows)]
+    file_index: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CheckedUpdateSnapshot {
+    check_id: u64,
+    identity: FileIdentity,
 }
 
 impl FileIdentity {
@@ -293,6 +304,8 @@ impl FileIdentity {
             use std::os::unix::fs::MetadataExt;
             (meta.dev(), meta.ino())
         };
+        #[cfg(windows)]
+        let (volume_serial, file_index) = windows_file_volume_and_index(concrete_path)?;
         Some(Self {
             canonical_path: concrete_path.to_path_buf(),
             file_len: meta.len(),
@@ -301,19 +314,53 @@ impl FileIdentity {
             dev,
             #[cfg(unix)]
             ino,
+            #[cfg(windows)]
+            volume_serial,
+            #[cfg(windows)]
+            file_index,
         })
     }
 
-    fn matches(&self, other: &Self) -> bool {
-        if !same_canonical_path(&self.canonical_path, &other.canonical_path) {
-            return false;
-        }
+    /// 跨路径比对底层物理文件身份与元数据（用于校验 Windows `.old` 备份与更新前原程序是否为同一文件）
+    fn matches_same_file_contents(&self, other: &Self) -> bool {
         #[cfg(unix)]
         if self.dev != other.dev || self.ino != other.ino {
             return false;
         }
+        #[cfg(windows)]
+        if self.volume_serial != other.volume_serial || self.file_index != other.file_index {
+            return false;
+        }
         self.file_len == other.file_len && self.modified == other.modified
     }
+
+    fn matches(&self, other: &Self) -> bool {
+        same_canonical_path(&self.canonical_path, &other.canonical_path)
+            && self.matches_same_file_contents(other)
+    }
+}
+
+#[cfg(windows)]
+fn windows_file_volume_and_index(path: &Path) -> Option<(u32, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(path)
+        .ok()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let idx = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+    Some((info.dwVolumeSerialNumber, idx))
 }
 
 struct ManagedProcess {
@@ -538,6 +585,24 @@ fn terminate_and_reap_child(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// 优雅终止并回收子进程：Unix 下先发 SIGTERM 等待有限宽限时间，超时后再强杀进程组
+fn graceful_terminate_and_reap_child(child: &mut Child, grace: Duration) {
+    #[cfg(unix)]
+    {
+        send_unix_sigterm_to_child(child);
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = grace;
+    terminate_and_reap_child(child);
+}
+
 /// macOS 强杀防孤儿监护句柄：父进程持有管道写端，一旦桌面端崩溃或被强杀，内核自动关闭写端触发监护进程终止并回收子网关
 #[cfg(target_os = "macos")]
 struct MacParentGuard {
@@ -683,7 +748,8 @@ pub struct GatewayManager {
     env_config_rev: AtomicU64,
     managed: Mutex<ManagedSlot>,
     active_update: Mutex<Option<ActiveUpdateOp>>,
-    checked_update_identity: Mutex<Option<FileIdentity>>,
+    update_check_seq: AtomicU64,
+    checked_update: Mutex<Option<CheckedUpdateSnapshot>>,
     window_session_counter: AtomicU64,
     quit_prepare_counter: AtomicU64,
     quit_prepare_waiter: Mutex<Option<QuitPrepareWaiter>>,
@@ -708,7 +774,8 @@ impl GatewayManager {
             env_config_rev: AtomicU64::new(0),
             managed: Mutex::new(ManagedSlot::Idle),
             active_update: Mutex::new(None),
-            checked_update_identity: Mutex::new(None),
+            update_check_seq: AtomicU64::new(0),
+            checked_update: Mutex::new(None),
             window_session_counter: AtomicU64::new(0),
             quit_prepare_counter: AtomicU64::new(0),
             quit_prepare_waiter: Mutex::new(None),
@@ -1147,7 +1214,7 @@ impl GatewayManager {
         };
         *self.binary_meta_cache.lock().unwrap() = None;
         if mgy_path_changed {
-            *self.checked_update_identity.lock().unwrap() = None;
+            *self.checked_update.lock().unwrap() = None;
         }
         Ok(normalized)
     }
@@ -1346,28 +1413,10 @@ impl GatewayManager {
         self.cancel_pair_wait_scoped(None, None);
     }
 
-    /// 探测 mgy 版本、安装来源与官方 v1 --json 能力列表（携带目标 data_dir 与规范路径上下文并纳入缓存键）
-    fn probe_binary_meta(&self, mgy_bin: &Path, data_dir: &Path) -> BinaryProbeOutcome {
+    /// 绕开共享元数据缓存直接执行一次独立的 `mgy version --json` 探测（用于更新校验，防止同长度/同时间戳原地替换命中旧缓存）
+    fn probe_binary_meta_uncached(&self, mgy_bin: &Path, data_dir: &Path) -> BinaryProbeOutcome {
         let canonical_path = canonicalize_binary_path(mgy_bin);
-        let meta_sig = fs::metadata(&canonical_path)
-            .ok()
-            .map(|m| (m.len(), m.modified().ok()));
-
-        if let Some((len, modified)) = meta_sig {
-            let guard = self.binary_meta_cache.lock().unwrap();
-            if let Some(cached) = guard.as_ref() {
-                if cached.path == mgy_bin
-                    && cached.canonical_path == canonical_path
-                    && cached.data_dir == data_dir
-                    && cached.file_len == len
-                    && cached.modified == modified
-                {
-                    return cached.outcome.clone();
-                }
-            }
-        }
-
-        let outcome = match run_mgy_json(
+        match run_mgy_json(
             mgy_bin,
             &["version"],
             Some(data_dir),
@@ -1402,7 +1451,6 @@ impl GatewayManager {
                 }
             }
             Err(err) if err.code == "non_json_output" || err.code == "legacy_cli" => {
-                // 明确返回非 JSON 文本，说明是尚未支持 v1 --json 契约的旧版 mgy
                 match run_hidden_command(mgy_bin, &["version"], Some(data_dir), TIMEOUT_FAST_CLI) {
                     Ok(s) => {
                         let ver = s
@@ -1419,7 +1467,31 @@ impl GatewayManager {
                 }
             }
             Err(err) => BinaryProbeOutcome::Failed(err.message),
-        };
+        }
+    }
+
+    /// 探测 mgy 版本、安装来源与官方 v1 --json 能力列表（携带目标 data_dir 与规范路径上下文并纳入缓存键）
+    fn probe_binary_meta(&self, mgy_bin: &Path, data_dir: &Path) -> BinaryProbeOutcome {
+        let canonical_path = canonicalize_binary_path(mgy_bin);
+        let meta_sig = fs::metadata(&canonical_path)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+
+        if let Some((len, modified)) = meta_sig {
+            let guard = self.binary_meta_cache.lock().unwrap();
+            if let Some(cached) = guard.as_ref() {
+                if cached.path == mgy_bin
+                    && cached.canonical_path == canonical_path
+                    && cached.data_dir == data_dir
+                    && cached.file_len == len
+                    && cached.modified == modified
+                {
+                    return cached.outcome.clone();
+                }
+            }
+        }
+
+        let outcome = self.probe_binary_meta_uncached(mgy_bin, data_dir);
 
         // 仅缓存确定性结果（V1 / Legacy），临时超时或文件占用错误不写入缓存
         if let Some((len, modified)) = meta_sig {
@@ -1868,7 +1940,7 @@ impl GatewayManager {
         let pid = child.id();
 
         if self.shutting_down.load(Ordering::SeqCst) {
-            terminate_and_reap_child(&mut child);
+            graceful_terminate_and_reap_child(&mut child, Duration::from_millis(800));
             return Err("应用正在退出，已中止拉起受管网关。".to_string());
         }
 
@@ -1923,8 +1995,8 @@ impl GatewayManager {
         for _ in 0..20 {
             thread::sleep(Duration::from_millis(300));
             if self.shutting_down.load(Ordering::SeqCst) {
-                self.force_kill_managed_child(Some(app));
-                return Err("应用正在退出，已停止受管网关。".to_string());
+                // 进程已登记到 self.managed，直接返回释放 lifecycle 锁，交由统一退出协调器按剩余预算先发 SIGTERM 优雅停机
+                return Err("应用正在退出，已交由退出流程优雅停止受管网关。".to_string());
             }
             if self.poll_managed_pid().is_none() {
                 return Err(
@@ -1947,8 +2019,8 @@ impl GatewayManager {
         self.stop_managed_locked(app)
     }
 
-    /// 取消正在执行中的更新辅助进程并等待其在截止时间内回收；Windows 下如更新中途被强停导致主程序停留在 .old，立即核验并恢复原程序
-    fn cancel_active_update_and_wait(&self, deadline: Instant) {
+    /// 取消正在执行中的更新辅助进程并等待其在截止时间内回收；Windows 下如更新中途被强停导致主程序停留在 .old，立即核验并恢复原程序并记录诊断
+    fn cancel_active_update_and_wait(&self, app: Option<&AppHandle>, deadline: Instant) {
         let active = {
             let guard = self.active_update.lock().unwrap();
             guard.as_ref().map(|op| {
@@ -1970,17 +2042,39 @@ impl GatewayManager {
             }
             #[cfg(windows)]
             if let Some(orig) = orig_identity.as_ref() {
-                let _ = recover_interrupted_windows_binary(&target_bin, orig);
+                match recover_interrupted_windows_binary(&target_bin, orig) {
+                    WindowsBinaryRecovery::TargetPresent => {}
+                    WindowsBinaryRecovery::Recovered => {
+                        self.push_log(
+                            app,
+                            "desktop",
+                            &format!(
+                                "退出清理：检测到更新中断导致 {} 缺失，已校验并从 .old 备份恢复原程序",
+                                target_bin.display()
+                            ),
+                        );
+                    }
+                    WindowsBinaryRecovery::Failed(reason) => {
+                        self.push_log(
+                            app,
+                            "desktop",
+                            &format!(
+                                "退出清理：更新中断导致 {} 缺失且自动恢复 .old 失败：{reason}",
+                                target_bin.display()
+                            ),
+                        );
+                    }
+                }
             }
             #[cfg(not(windows))]
-            let _ = (&target_bin, &orig_identity);
+            let _ = (app, &target_bin, &orig_identity);
         }
     }
 
     /// 退出路径专用限时停机：先协同取消并回收在途更新器，再受同一绝对截止时间约束停止并回收受管网关
     pub fn stop_managed_for_shutdown(&self, app: Option<&AppHandle>, deadline: Instant) {
         self.begin_shutdown();
-        self.cancel_active_update_and_wait(deadline);
+        self.cancel_active_update_and_wait(app, deadline);
         let lock_deadline = (Instant::now() + Duration::from_millis(1000)).min(deadline);
 
         let acquired_life = loop {
@@ -2012,7 +2106,7 @@ impl GatewayManager {
     /// 绕过 lifecycle 锁直接升级终结/回收当前受管子进程（覆盖 Running 与并发 Stopping 两种状态）
     pub fn force_kill_managed_child(&self, app: Option<&AppHandle>) {
         let deadline = Instant::now() + Duration::from_secs(3);
-        self.cancel_active_update_and_wait(deadline);
+        self.cancel_active_update_and_wait(app, deadline);
         self.escalate_managed_for_shutdown(app, deadline, true);
     }
 
@@ -2860,17 +2954,17 @@ impl GatewayManager {
                 || pw.active_window_session != window_session
                 || pw.gen != my_gen
         };
+        if was_cancelled {
+            return Ok(PairWaitResult {
+                status: "cancelled".to_string(),
+                device: None,
+                message: String::new(),
+            });
+        }
         let raw = String::from_utf8_lossy(&stdout_buf).to_string();
         let stderr_text = String::from_utf8_lossy(&stderr_buf).trim().to_string();
 
         if raw.trim().is_empty() {
-            if was_cancelled {
-                return Ok(PairWaitResult {
-                    status: "cancelled".to_string(),
-                    device: None,
-                    message: String::new(),
-                });
-            }
             return Ok(PairWaitResult {
                 status: "failed".to_string(),
                 device: None,
@@ -3134,20 +3228,27 @@ impl GatewayManager {
         })
     }
 
-    /// 检查官方 mgy 更新（update.v1 模式下走纯结构化 `mgy update --check --json`）
+    /// 检查官方 mgy 更新（update.v1 模式下走纯结构化 `mgy update --check --json`，并在检查前后比对同一文件身份、绑定请求序号）
     pub fn check_mgy_update(&self) -> Result<UpdateCheckView, String> {
         let bin = self.resolve_mgy_binary_strict()?;
         let data_dir = self.active_data_dir_strict()?;
         let canonical_bin = canonicalize_binary_path(&bin);
+        let my_check_id = self.update_check_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let pre_check_identity = FileIdentity::of_concrete(&canonical_bin).ok_or_else(|| {
+            format!(
+                "无法读取目标 mgy 文件身份信息：{}",
+                canonical_bin.display()
+            )
+        })?;
 
-        match self.probe_binary_meta(&bin, &data_dir) {
+        match self.probe_binary_meta_uncached(&canonical_bin, &data_dir) {
             BinaryProbeOutcome::V1 {
                 version: cur_ver,
                 install_source: fallback_source,
                 capabilities,
             } if has_cap(&capabilities, "update.v1") => {
                 let d = run_mgy_json(
-                    &bin,
+                    &canonical_bin,
                     &["update", "--check"],
                     Some(&data_dir),
                     TIMEOUT_UPDATE_CHECK,
@@ -3207,8 +3308,28 @@ impl GatewayManager {
                     .filter(|s| !s.is_empty())
                     .map(|s| canonicalize_binary_path(Path::new(s)))
                     .unwrap_or_else(|| canonical_bin.clone());
-                *self.checked_update_identity.lock().unwrap() =
-                    FileIdentity::of_concrete(&resolved_target_path);
+
+                // 检查返回后复核文件身份：仅当检查前后为同一物理文件且未被更新的检查请求取代时才记录检查快照
+                let post_check_identity = FileIdentity::of_concrete(&resolved_target_path)
+                    .ok_or_else(|| {
+                        format!(
+                            "检查更新完成后目标 mgy 文件不可读取：{}",
+                            resolved_target_path.display()
+                        )
+                    })?;
+                if !pre_check_identity.matches(&post_check_identity) {
+                    return Err(format!(
+                        "检查更新期间目标 mgy 可执行文件已发生变化（检查前 {}，返回后 {}），请重新检查更新。",
+                        pre_check_identity.canonical_path.display(),
+                        post_check_identity.canonical_path.display()
+                    ));
+                }
+                if self.update_check_seq.load(Ordering::SeqCst) == my_check_id {
+                    *self.checked_update.lock().unwrap() = Some(CheckedUpdateSnapshot {
+                        check_id: my_check_id,
+                        identity: post_check_identity,
+                    });
+                }
                 let target_path = resolved_target_path.to_string_lossy().to_string();
 
                 let message = if up_to_date {
@@ -3230,6 +3351,7 @@ impl GatewayManager {
                 };
 
                 Ok(UpdateCheckView {
+                    check_id: my_check_id,
                     current_version,
                     latest_version,
                     tag,
@@ -3265,6 +3387,7 @@ impl GatewayManager {
                     || out.to_ascii_lowercase().contains("new version")
                     || out.to_ascii_lowercase().contains("update available");
                 Ok(UpdateCheckView {
+                    check_id: 0,
                     current_version: cur_ver,
                     latest_version: String::new(),
                     tag: String::new(),
@@ -3283,29 +3406,31 @@ impl GatewayManager {
         }
     }
 
-    /// 核验更新目标的规范路径、文件系统身份与当前版本；任一不匹配均立即作废本次更新检查并返回错误
+    /// 核验更新目标的规范路径、文件系统身份、检查请求 ID 与实时版本（始终绕开共享缓存直查 `version --json`）
     fn revalidate_update_target(
         &self,
         expected_path: Option<&str>,
         expected_version: Option<&str>,
+        expected_check_id: Option<u64>,
         require_checked_identity: bool,
         expected_identity: Option<&FileIdentity>,
         data_dir: &Path,
-        bypass_cache: bool,
-    ) -> Result<(PathBuf, FileIdentity, String, String), String> {
+    ) -> Result<(PathBuf, FileIdentity, String, String), UpdateRevalidateError> {
         let invalidate_check = || {
-            *self.checked_update_identity.lock().unwrap() = None;
+            *self.checked_update.lock().unwrap() = None;
             *self.binary_meta_cache.lock().unwrap() = None;
         };
 
-        let bin = self.resolve_mgy_binary_strict()?;
+        let bin = self
+            .resolve_mgy_binary_strict()
+            .map_err(UpdateRevalidateError::CheckInvalidated)?;
         let concrete_bin = canonicalize_binary_path(&bin);
         let Some(current_identity) = FileIdentity::of_concrete(&concrete_bin) else {
             invalidate_check();
-            return Err(format!(
+            return Err(UpdateRevalidateError::CheckInvalidated(format!(
                 "目标 mgy 可执行文件已不存在或无法读取：{}，已中止更新，请重新检查更新。",
                 concrete_bin.display()
-            ));
+            )));
         };
 
         // 绝不对已记录的 expected_path 再次解析符号链接，直接与当前规范路径精确比对
@@ -3313,88 +3438,119 @@ impl GatewayManager {
             let exp_path_ref = Path::new(exp_path);
             if !same_canonical_path(&concrete_bin, exp_path_ref) {
                 invalidate_check();
-                return Err(format!(
+                return Err(UpdateRevalidateError::CheckInvalidated(format!(
                     "目标 mgy 程序已变更（当前实际指向 {}，而非此前检查的 {}），已中止更新，请重新检查更新。",
                     concrete_bin.display(),
                     exp_path_ref.display()
-                ));
+                )));
             }
         }
 
-        let checked_id = self.checked_update_identity.lock().unwrap().clone();
-        if require_checked_identity && checked_id.is_none() {
-            return Err("更新检查状态已失效，请重新检查更新后再试。".to_string());
+        let checked_snap = self.checked_update.lock().unwrap().clone();
+        if require_checked_identity && checked_snap.is_none() {
+            return Err(UpdateRevalidateError::CheckInvalidated(
+                "更新检查状态已失效，请重新检查更新后再试。".to_string(),
+            ));
         }
-        if let Some(ref cid) = checked_id {
-            if !cid.matches(&current_identity) {
+        if let Some(ref snap) = checked_snap {
+            if let Some(exp_cid) = expected_check_id {
+                if exp_cid == 0 || snap.check_id != exp_cid {
+                    invalidate_check();
+                    return Err(UpdateRevalidateError::CheckInvalidated(
+                        "当前更新检查结果已被新的检查覆盖或失效，请重新检查更新。".to_string(),
+                    ));
+                }
+            }
+            if !snap.identity.matches(&current_identity) {
                 invalidate_check();
-                return Err(format!(
-                    "目标 mgy 可执行文件在检查更新后已被替换或重定向（当前 {}，此前检查 {}），已中止更新，请重新检查更新。",
+                return Err(UpdateRevalidateError::CheckInvalidated(format!(
+                    "目标 mgy 可执行文件在检查更新后已被替换或修改（当前 {}，此前检查 {}），已中止更新，请重新检查更新。",
                     current_identity.canonical_path.display(),
-                    cid.canonical_path.display()
-                ));
+                    snap.identity.canonical_path.display()
+                )));
             }
         }
         if let Some(exp_id) = expected_identity {
             if !exp_id.matches(&current_identity) {
                 invalidate_check();
-                return Err(format!(
+                return Err(UpdateRevalidateError::CheckInvalidated(format!(
                     "停机期间目标 mgy 可执行文件已被替换（当前 {}，停机前为 {}），已中止更新并作废本次检查，请重新检查更新。",
                     current_identity.canonical_path.display(),
                     exp_id.canonical_path.display()
-                ));
+                )));
             }
         }
 
-        if bypass_cache {
-            *self.binary_meta_cache.lock().unwrap() = None;
-        }
-        let (cur_ver, fallback_source) = match self.probe_binary_meta(&concrete_bin, data_dir) {
-            BinaryProbeOutcome::V1 {
-                version,
-                install_source,
-                capabilities,
-            } if has_cap(&capabilities, "update.v1") => (version, install_source),
-            BinaryProbeOutcome::Failed(reason) => {
-                return Err(format!("探测 mgy 能力失败：{reason}"));
-            }
-            _ => {
-                invalidate_check();
-                return Err(
-                    "当前 mgy 版本不支持 `--json` 一键更新，请先手动升级一次 mgy。".to_string(),
-                );
-            }
-        };
+        // 更新前始终绕开共享缓存直查 `version --json`，防止原地改写同长度/同时间戳二进制命中旧缓存导致意外降级
+        let (cur_ver, fallback_source) =
+            match self.probe_binary_meta_uncached(&concrete_bin, data_dir) {
+                BinaryProbeOutcome::V1 {
+                    version,
+                    install_source,
+                    capabilities,
+                } if has_cap(&capabilities, "update.v1") => (version, install_source),
+                BinaryProbeOutcome::Failed(reason) => {
+                    return Err(UpdateRevalidateError::Transient(format!(
+                        "探测 mgy 能力失败：{reason}"
+                    )));
+                }
+                _ => {
+                    invalidate_check();
+                    return Err(UpdateRevalidateError::CheckInvalidated(
+                        "当前 mgy 版本不支持 `--json` 一键更新，请先手动升级一次 mgy。".to_string(),
+                    ));
+                }
+            };
 
         if let Some(exp_ver) = expected_version.map(str::trim).filter(|s| !s.is_empty()) {
             if cur_ver.is_empty() || cur_ver != exp_ver {
                 invalidate_check();
-                return Err(format!(
+                return Err(UpdateRevalidateError::CheckInvalidated(format!(
                     "目标 mgy 版本已变更（当前 v{}，此前检查为 v{exp_ver}），已中止更新，请重新检查更新。",
                     if cur_ver.is_empty() { "unknown" } else { cur_ver.as_str() }
-                ));
+                )));
             }
         }
 
         Ok((concrete_bin, current_identity, cur_ver, fallback_source))
     }
 
-    /// 统一更新入口：在生命周期锁内按规范路径、文件身份与版本前后双次校验目标，锁定已检查版本标签，并仅在受管实例启动时固化的真实路径匹配时才停机恢复
+    /// 统一更新入口：在生命周期锁内按规范路径、原生文件身份、检查序号与实时版本校验目标，锁定已检查版本标签，并仅在受管实例启动时固化的真实路径匹配时才停机恢复
     pub fn apply_mgy_update_verified(
         &self,
         app: &AppHandle,
         expected_path: Option<&str>,
         expected_version: Option<&str>,
         target_tag: Option<&str>,
+        expected_check_id: Option<u64>,
     ) -> Result<UpdateApplyView, String> {
         self.ensure_not_shutting_down()?;
         let _life = self.lifecycle.lock().unwrap();
         self.ensure_not_shutting_down()?;
 
+        let make_check_invalidated_view = |msg: String| UpdateApplyView {
+            updated: false,
+            up_to_date: false,
+            current_version: expected_version.unwrap_or("").to_string(),
+            latest_version: String::new(),
+            checksum_verified: false,
+            install_source: "standalone".to_string(),
+            upgrade_command: String::new(),
+            gateway_running: false,
+            running_version: String::new(),
+            service_installed: false,
+            restart_required: false,
+            error_code: Some("check_invalidated".to_string()),
+            message: msg,
+        };
+
         let clean_target_tag = match target_tag.map(str::trim).filter(|s| !s.is_empty()) {
             Some(tag) => {
                 if !is_safe_cli_token(tag) {
-                    return Err("目标更新版本标签格式无效，请重新检查更新。".to_string());
+                    *self.checked_update.lock().unwrap() = None;
+                    return Ok(make_check_invalidated_view(
+                        "目标更新版本标签格式无效，请重新检查更新。".to_string(),
+                    ));
                 }
                 Some(tag)
             }
@@ -3404,16 +3560,25 @@ impl GatewayManager {
         let data_dir = self.active_data_dir_strict()?;
         let require_checked = expected_path.is_some()
             || expected_version.is_some()
-            || clean_target_tag.is_some();
-        let (concrete_bin, current_identity, cur_ver, fallback_source) = self
+            || clean_target_tag.is_some()
+            || expected_check_id.is_some();
+        let (concrete_bin, current_identity, cur_ver, fallback_source) = match self
             .revalidate_update_target(
                 expected_path,
                 expected_version,
+                expected_check_id,
                 require_checked,
                 None,
                 &data_dir,
-                false,
-            )?;
+            ) {
+            Ok(v) => v,
+            Err(UpdateRevalidateError::CheckInvalidated(msg)) => {
+                return Ok(make_check_invalidated_view(msg));
+            }
+            Err(UpdateRevalidateError::Transient(msg)) => {
+                return Err(msg);
+            }
+        };
 
         // 仅当当前受管进程启动时固化的真实路径与文件身份均与更新目标一致时才停机恢复，绝不误停运行中的其他实例
         let _ = self.poll_managed_pid();
@@ -3445,14 +3610,14 @@ impl GatewayManager {
                 self.stop_managed_locked(Some(app))?;
                 thread::sleep(Duration::from_millis(300));
                 self.ensure_not_shutting_down()?;
-                // 停机等待结束后、启动更新器前必须再次核验规范路径、文件身份与当前版本，防止停机窗口内被替换为新版后遭降级覆盖
+                // 停机等待结束后、启动更新器前再次绕开缓存核验规范路径、原生文件身份、检查序号与实时版本
                 match self.revalidate_update_target(
                     expected_path,
                     expected_version,
+                    expected_check_id,
                     require_checked,
                     Some(&current_identity),
                     &data_dir,
-                    true,
                 ) {
                     Ok((post_bin, post_identity, post_ver, post_source)) => self
                         .apply_mgy_update_locked(
@@ -3464,9 +3629,13 @@ impl GatewayManager {
                             &post_source,
                             clean_target_tag,
                         ),
-                    Err(err) => {
+                    Err(UpdateRevalidateError::CheckInvalidated(msg)) => {
                         aborted_due_to_target_change = true;
-                        Err(err)
+                        Ok(make_check_invalidated_view(msg))
+                    }
+                    Err(UpdateRevalidateError::Transient(msg)) => {
+                        aborted_due_to_target_change = true;
+                        Err(msg)
                     }
                 }
             } else {
@@ -3482,12 +3651,12 @@ impl GatewayManager {
             }
         };
 
-        // 退出替换保护后清空状态与二进制元数据缓存；仅在更新已生效或确认最新时清掉 checked_update_identity，
-        // 失败重试时保留此前检查身份快照，防止重试跳过替换校验
+        // 退出替换保护后清空状态与二进制元数据缓存；仅在更新已生效或确认最新时清掉 checked_update，
+        // 普通网络失败重试时保留此前检查身份快照，防止重试跳过替换校验
         *self.last_overview.lock().unwrap() = None;
         *self.binary_meta_cache.lock().unwrap() = None;
         if matches!(&update_outcome, Ok(res) if res.updated || res.up_to_date) {
-            *self.checked_update_identity.lock().unwrap() = None;
+            *self.checked_update.lock().unwrap() = None;
         }
 
         // 若退出流程已经启动，不再重启受管网关，确保关闭过程立刻收敛
@@ -3497,46 +3666,55 @@ impl GatewayManager {
 
         match update_outcome {
             Ok(mut res) => {
-                if let Some((orig_bin, orig_data_dir)) = managed_target_to_restart {
-                    match self.start_managed_with_target_locked(
-                        app,
-                        Some((&orig_bin, &orig_data_dir)),
-                    ) {
-                        Ok(live) => {
-                            let online = live.gateway_online || live.control_endpoint_unavailable;
-                            res.gateway_running = online;
-                            if !live.running_version.is_empty() {
-                                res.running_version = live.running_version.clone();
+                let skip_restart = aborted_due_to_target_change
+                    || matches!(
+                        res.error_code.as_deref(),
+                        Some("check_invalidated") | Some("windows_recovery_failed")
+                    );
+                if !skip_restart {
+                    if let Some((orig_bin, orig_data_dir)) = managed_target_to_restart {
+                        match self.start_managed_with_target_locked(
+                            app,
+                            Some((&orig_bin, &orig_data_dir)),
+                        ) {
+                            Ok(live) => {
+                                let online =
+                                    live.gateway_online || live.control_endpoint_unavailable;
+                                res.gateway_running = online;
+                                if !live.running_version.is_empty() {
+                                    res.running_version = live.running_version.clone();
+                                }
+                                if res.updated && online {
+                                    res.restart_required = false;
+                                    let ver_label = if !res.running_version.is_empty() {
+                                        res.running_version.as_str()
+                                    } else {
+                                        res.latest_version.as_str()
+                                    };
+                                    res.message =
+                                        format!("已更新至 v{ver_label} 并自动重启网关生效。");
+                                } else if res.updated {
+                                    res.restart_required = true;
+                                    res.message = format!(
+                                        "已更新至 v{}，但网关状态尚未就绪，请手动检查并重启。",
+                                        res.latest_version
+                                    );
+                                }
                             }
-                            if res.updated && online {
-                                res.restart_required = false;
-                                let ver_label = if !res.running_version.is_empty() {
-                                    res.running_version.as_str()
+                            Err(restart_err) => {
+                                res.gateway_running = false;
+                                if res.updated {
+                                    res.restart_required = true;
+                                    res.message = format!(
+                                        "程序已更新至 v{}，但自动重启网关失败：{restart_err}",
+                                        res.latest_version
+                                    );
                                 } else {
-                                    res.latest_version.as_str()
-                                };
-                                res.message = format!("已更新至 v{ver_label} 并自动重启网关生效。");
-                            } else if res.updated {
-                                res.restart_required = true;
-                                res.message = format!(
-                                    "已更新至 v{}，但网关状态尚未就绪，请手动检查并重启。",
-                                    res.latest_version
-                                );
-                            }
-                        }
-                        Err(restart_err) => {
-                            res.gateway_running = false;
-                            if res.updated {
-                                res.restart_required = true;
-                                res.message = format!(
-                                    "程序已更新至 v{}，但自动重启网关失败：{restart_err}",
-                                    res.latest_version
-                                );
-                            } else {
-                                res.message = format!(
-                                    "{}（恢复启动受管网关失败：{restart_err}）",
-                                    res.message
-                                );
+                                    res.message = format!(
+                                        "{}（恢复启动受管网关失败：{restart_err}）",
+                                        res.message
+                                    );
+                                }
                             }
                         }
                     }
@@ -3612,8 +3790,13 @@ impl GatewayManager {
         #[cfg(windows)]
         let mut windows_recovery_note: Option<String> = None;
         #[cfg(windows)]
+        let mut windows_recovery_failed = false;
+        #[cfg(windows)]
         if run_res.is_err() {
             if let Some(orig) = orig_identity {
+                let mut old_os = bin.as_os_str().to_os_string();
+                old_os.push(".old");
+                let old_path = PathBuf::from(old_os);
                 match recover_interrupted_windows_binary(bin, orig) {
                     WindowsBinaryRecovery::TargetPresent => {}
                     WindowsBinaryRecovery::Recovered => {
@@ -3626,13 +3809,14 @@ impl GatewayManager {
                             Some("已自动从 .old 备份恢复原 mgy 程序。".to_string());
                     }
                     WindowsBinaryRecovery::Failed(reason) => {
-                        self.push_log(
-                            Some(app),
-                            "desktop",
-                            &format!("更新器异常退出且主程序缺失，自动恢复 .old 失败：{reason}"),
+                        windows_recovery_failed = true;
+                        let detail = format!(
+                            "原程序 {} 缺失且从备份 {} 自动恢复失败：{reason}",
+                            bin.display(),
+                            old_path.display()
                         );
-                        windows_recovery_note =
-                            Some(format!("原 mgy 程序缺失且自动恢复失败：{reason}"));
+                        self.push_log(Some(app), "desktop", &detail);
+                        windows_recovery_note = Some(detail);
                     }
                 }
             }
@@ -3751,9 +3935,14 @@ impl GatewayManager {
                     .unwrap_or(false);
                 #[allow(unused_mut)]
                 let mut message = format_cli_error_message("更新 mgy", &err);
+                #[allow(unused_mut)]
+                let mut error_code = err.code;
                 #[cfg(windows)]
                 if let Some(note) = windows_recovery_note {
                     message = format!("{message}（{note}）");
+                    if windows_recovery_failed {
+                        error_code = "windows_recovery_failed".to_string();
+                    }
                 }
                 Ok(UpdateApplyView {
                     updated: false,
@@ -3767,12 +3956,17 @@ impl GatewayManager {
                     running_version,
                     service_installed,
                     restart_required: false,
-                    error_code: Some(err.code),
+                    error_code: Some(error_code),
                     message,
                 })
             }
         }
     }
+}
+
+enum UpdateRevalidateError {
+    CheckInvalidated(String),
+    Transient(String),
 }
 
 fn has_cap(caps: &[String], target: &str) -> bool {
@@ -3889,52 +4083,108 @@ enum WindowsBinaryRecovery {
     Failed(String),
 }
 
-/// Windows 下更新器异常退出/强停时的校验式回滚：若目标可执行文件已缺失而同名 `.old` 备份与更新前原文件身份一致，立即原子恢复并显式报告失败原因
+#[cfg(windows)]
+fn move_file_without_overwrite(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    let src_w: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe { MoveFileW(src_w.as_ptr(), dst_w.as_ptr()) };
+    if ok != 0 {
+        return Ok(());
+    }
+    let code = unsafe { GetLastError() };
+    if code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "目标可执行文件已重新存在",
+        ));
+    }
+    Err(std::io::Error::from_raw_os_error(code as i32))
+}
+
+#[cfg(all(not(windows), test))]
+fn move_file_without_overwrite(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    // 原子硬链接到目标路径（若目标已存在则原子返回 AlreadyExists），成功后移除 .old 链接
+    fs::hard_link(src, dst)?;
+    let _ = fs::remove_file(src);
+    Ok(())
+}
+
+/// Windows 下更新器异常退出/强停时的原子非覆盖校验回滚：
+/// 每次重试均重新检查目标是否存在、`.old` 是否为普通文件且原生文件身份与更新前一致，并使用 MoveFileW 保证绝不覆盖重新出现的目标程序。
 #[cfg(any(windows, test))]
 fn recover_interrupted_windows_binary(
     target_bin: &Path,
     orig_identity: &FileIdentity,
 ) -> WindowsBinaryRecovery {
-    if target_bin.exists() {
-        return WindowsBinaryRecovery::TargetPresent;
-    }
     let mut old_os = target_bin.as_os_str().to_os_string();
     old_os.push(".old");
     let old_path = PathBuf::from(old_os);
-    let meta = match fs::symlink_metadata(&old_path) {
-        Ok(m) => m,
-        Err(err) => {
+    let mut last_err = String::new();
+
+    for attempt in 0..6 {
+        if target_bin.exists() {
+            return WindowsBinaryRecovery::TargetPresent;
+        }
+        let meta = match fs::symlink_metadata(&old_path) {
+            Ok(m) => m,
+            Err(err) => {
+                return WindowsBinaryRecovery::Failed(format!(
+                    "未找到备份文件 {}：{err}",
+                    old_path.display()
+                ));
+            }
+        };
+        if !meta.file_type().is_file() {
             return WindowsBinaryRecovery::Failed(format!(
-                "未找到备份文件 {}：{err}",
+                "备份路径 {} 不是普通文件，已跳过恢复",
                 old_path.display()
             ));
         }
-    };
-    if !meta.file_type().is_file() {
-        return WindowsBinaryRecovery::Failed(format!(
-            "备份路径 {} 不是普通文件，已跳过恢复",
-            old_path.display()
-        ));
-    }
-    if meta.len() != orig_identity.file_len || meta.modified().ok() != orig_identity.modified {
-        return WindowsBinaryRecovery::Failed(format!(
-            "备份文件 {} 与更新前原程序元数据不一致，已拒绝覆盖恢复",
-            old_path.display()
-        ));
-    }
-    let mut last_err = String::new();
-    for _ in 0..6 {
-        match fs::rename(&old_path, target_bin) {
+        let Some(old_id) = FileIdentity::of_concrete(&old_path) else {
+            return WindowsBinaryRecovery::Failed(format!(
+                "无法读取备份文件 {} 的原生文件身份，已跳过恢复",
+                old_path.display()
+            ));
+        };
+        if !orig_identity.matches_same_file_contents(&old_id) {
+            return WindowsBinaryRecovery::Failed(format!(
+                "备份文件 {} 与更新前原程序文件身份不一致，已拒绝覆盖恢复",
+                old_path.display()
+            ));
+        }
+
+        match move_file_without_overwrite(&old_path, target_bin) {
             Ok(()) => return WindowsBinaryRecovery::Recovered,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                return WindowsBinaryRecovery::TargetPresent;
+            }
             Err(err) => {
                 last_err = err.to_string();
-                thread::sleep(Duration::from_millis(50));
+                if attempt < 5 {
+                    thread::sleep(Duration::from_millis(50));
+                }
             }
         }
     }
+    if target_bin.exists() {
+        return WindowsBinaryRecovery::TargetPresent;
+    }
     WindowsBinaryRecovery::Failed(format!(
-        "重命名 {} 恢复主程序失败：{last_err}",
-        old_path.display()
+        "原子恢复 {} -> {} 失败：{last_err}",
+        old_path.display(),
+        target_bin.display()
     ))
 }
 
@@ -5863,6 +6113,16 @@ mod tests {
         );
         assert!(bin_path.exists());
         assert!(!old_path.exists());
+
+        // 目标重新出现时绝不覆盖新目标，返回 TargetPresent
+        fs::rename(&bin_path, &old_path).unwrap();
+        fs::write(&bin_path, b"fresh-reappeared-binary").unwrap();
+        assert_eq!(
+            recover_interrupted_windows_binary(&bin_path, &orig_id),
+            WindowsBinaryRecovery::TargetPresent
+        );
+        assert_eq!(fs::read(&bin_path).unwrap(), b"fresh-reappeared-binary");
+        let _ = fs::remove_file(&old_path);
 
         // 备份缺失时必须返回显式失败，不再静默忽略
         fs::remove_file(&bin_path).unwrap();

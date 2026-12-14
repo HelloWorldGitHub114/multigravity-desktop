@@ -91,6 +91,7 @@ export function App() {
   const [updateCheckedAt, setUpdateCheckedAt] = useState<number>(0);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateCheckError, setUpdateCheckError] = useState<string | null>(null);
+  const [updateRecoveryError, setUpdateRecoveryError] = useState<string | null>(null);
   const [settingsCheckNonce, setSettingsCheckNonce] = useState(0);
 
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
@@ -195,7 +196,7 @@ export function App() {
         .onPrepareQuit((reqId) => {
           if (disposed) return;
           void (async () => {
-            settingsQueue.freezeForQuit();
+            settingsQueue.beginQuitPrepare(reqId);
             let handedOff = false;
             try {
               await settingsQueue.ensureHydrated();
@@ -203,10 +204,11 @@ export function App() {
             } catch {
               handedOff = false;
             }
-            if (handedOff) {
+            if (handedOff && settingsQueue.canAckQuitPrepare(reqId)) {
+              settingsQueue.markQuitHandedOff(reqId);
               await desktopApi.ackQuitPrepare(reqId).catch(() => {});
             } else {
-              settingsQueue.unfreezeAfterQuitCancelled();
+              settingsQueue.cancelQuitPrepareLocally(reqId);
             }
           })();
         })
@@ -217,9 +219,9 @@ export function App() {
         .catch(() => {});
 
       void desktopApi
-        .onQuitBlocked(() => {
+        .onQuitBlocked((payload) => {
           if (disposed) return;
-          void settingsQueue.reconcileAfterQuitBlocked();
+          void settingsQueue.reconcileAfterQuitBlocked(payload);
           setTab("settings");
         })
         .then((fn) => {
@@ -428,6 +430,7 @@ export function App() {
       updateCacheKeyRef.current = expectedKey;
       setUpdateCheck(res);
       setUpdateCheckedAt(Date.now());
+      setUpdateRecoveryError(null);
     } catch (e) {
       if (
         updateCheckSeqRef.current !== mySeq ||
@@ -581,13 +584,27 @@ export function App() {
       updateCheckRef.current?.current_version || overviewRef.current?.mgy_version || "";
     const targetTag =
       updateCheckRef.current?.tag || updateCheckRef.current?.release_tag || "";
+    const expectedCheckId =
+      updateCheckRef.current && updateCheckRef.current.check_id > 0
+        ? updateCheckRef.current.check_id
+        : undefined;
     try {
-      // 传入规范目标路径、已检查当前版本与精确目标标签，确保更新按钮只安装界面所展示的版本
+      // 传入规范目标路径、已检查当前版本、目标标签与检查请求 ID，确保更新按钮只安装界面所展示的版本
       const res = await desktopApi.applyMgyUpdate(
         expectedTargetPath || undefined,
         targetVersion || undefined,
         targetTag || undefined,
+        expectedCheckId,
       );
+      if (res.error_code === "check_invalidated") {
+        clearUpdateCache();
+        updateCheckRef.current = null;
+      }
+      if (res.error_code === "windows_recovery_failed") {
+        setUpdateRecoveryError(res.message);
+      } else if (res.updated || res.up_to_date) {
+        setUpdateRecoveryError(null);
+      }
       const refreshed = await refreshOverview(false, false);
       const stillSameTarget =
         updateCheckSeqRef.current === myUpdateSeq &&
@@ -603,6 +620,7 @@ export function App() {
           updateCacheKeyRef.current = refreshedKey;
         }
         setUpdateCheck({
+          check_id: 0,
           current_version: res.latest_version || res.current_version,
           latest_version: res.latest_version || res.current_version,
           tag: "",
@@ -853,6 +871,23 @@ export function App() {
         </header>
 
         <div className="content-scroll">
+          {updateRecoveryError && (
+            <div className="banner banner-danger">
+              <div className="banner-body">
+                <div>
+                  <div className="banner-title">更新中断且原 mgy 程序自动恢复失败</div>
+                  <div className="banner-desc">{updateRecoveryError}</div>
+                </div>
+              </div>
+              <button
+                className="btn btn-sm btn-ghost"
+                onClick={() => setUpdateRecoveryError(null)}
+              >
+                关闭
+              </button>
+            </div>
+          )}
+
           {actionError && (
             <div className="banner banner-danger">
               <div className="banner-body">

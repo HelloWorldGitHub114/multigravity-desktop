@@ -89,6 +89,9 @@ export function SettingsPage({
 }: Props) {
   const [env, setEnv] = useState<EnvSettings | null>(null);
   const [envLoadError, setEnvLoadError] = useState<string | null>(null);
+  const [stagedHydrated, setStagedHydrated] = useState(false);
+  const [hydrateError, setHydrateError] = useState<string | null>(null);
+  const [discardingDrafts, setDiscardingDrafts] = useState(false);
   const [portInput, setPortInput] = useState<string>("58900");
   const [prefs, setPrefs] = useState<AppPreferences | null>(null);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
@@ -109,6 +112,8 @@ export function SettingsPage({
   const lastSavedPortRef = useRef<number>(58900);
   const portEditingRef = useRef<boolean>(false);
   const portRollbackTargetRef = useRef<number | null>(null);
+  const stagedHydratedRef = useRef<boolean>(false);
+  const discardingDraftsRef = useRef<boolean>(false);
   const prefsLatestRef = useRef<AppPreferences | null>(null);
   const prevCustomPathRef = useRef<string | null>(null);
   const overviewPathRef = useRef<string>("");
@@ -178,6 +183,47 @@ export function SettingsPage({
     }
   }, [settingsQueue]);
 
+  const loadAllSettings = useCallback(async () => {
+    const [envRes, prefsRes, autoRes, hydrateRes] = await Promise.allSettled([
+      desktopApi.getEnvSettings(),
+      desktopApi.getAppPreferences(),
+      desktopApi.getAutostartEnabled(),
+      settingsQueue.ensureHydrated(),
+    ]);
+    const hydratedOk = hydrateRes.status === "fulfilled";
+    stagedHydratedRef.current = hydratedOk;
+    setStagedHydrated(hydratedOk);
+    setHydrateError(
+      hydratedOk ? null : String(hydrateRes.reason ?? "无法读取未保存草稿状态"),
+    );
+
+    if (envRes.status === "fulfilled") {
+      const effectiveEnv = applyEnvOverlay(
+        envRes.value,
+        settingsQueue.getUnsavedEnvPatch(),
+      );
+      setEnv(effectiveEnv);
+      envLatestRef.current = effectiveEnv;
+      lastSavedPortRef.current = envRes.value.port;
+      setPortInput(String(effectiveEnv.port));
+      setEnvLoadError(null);
+    } else {
+      setEnvLoadError(String(envRes.reason));
+    }
+    if (prefsRes.status === "fulfilled") {
+      const effectivePrefs = settingsQueue.getUnsavedPrefs() ?? prefsRes.value;
+      setPrefs(effectivePrefs);
+      prefsLatestRef.current = effectivePrefs;
+    } else {
+      setError(String(prefsRes.reason));
+    }
+    if (autoRes.status === "fulfilled") {
+      setAutostart(autoRes.value);
+    }
+    setQueueState(settingsQueue.getSnapshot());
+    setPrefsLoaded(true);
+  }, [settingsQueue]);
+
   useEffect(() => {
     let active = true;
     void Promise.allSettled([
@@ -185,8 +231,14 @@ export function SettingsPage({
       desktopApi.getAppPreferences(),
       desktopApi.getAutostartEnabled(),
       settingsQueue.ensureHydrated(),
-    ]).then(([envRes, prefsRes, autoRes]) => {
+    ]).then(([envRes, prefsRes, autoRes, hydrateRes]) => {
       if (!active) return;
+      const hydratedOk = hydrateRes.status === "fulfilled";
+      stagedHydratedRef.current = hydratedOk;
+      setStagedHydrated(hydratedOk);
+      setHydrateError(
+        hydratedOk ? null : String(hydrateRes.reason ?? "无法读取未保存草稿状态"),
+      );
       if (envRes.status === "fulfilled") {
         const effectiveEnv = applyEnvOverlay(
           envRes.value,
@@ -268,7 +320,14 @@ export function SettingsPage({
 
   const commitEnvPatch = useCallback(
     (patch: EnvSettingsPatch, debounceMs = 0) => {
-      if (!envLatestRef.current) return;
+      if (
+        !envLatestRef.current ||
+        !stagedHydratedRef.current ||
+        discardingDraftsRef.current ||
+        settingsQueue.isFrozenForQuit()
+      ) {
+        return;
+      }
       const next: EnvSettings = { ...envLatestRef.current, ...patch };
       setEnv(next);
       envLatestRef.current = next;
@@ -279,6 +338,13 @@ export function SettingsPage({
 
   const commitPrefs = useCallback(
     (next: AppPreferences, debounceMs = 0) => {
+      if (
+        !stagedHydratedRef.current ||
+        discardingDraftsRef.current ||
+        settingsQueue.isFrozenForQuit()
+      ) {
+        return;
+      }
       setPrefs(next);
       prefsLatestRef.current = next;
       settingsQueue.schedulePrefs(next, debounceMs);
@@ -297,9 +363,16 @@ export function SettingsPage({
   };
 
   const handlePortChange = (raw: string) => {
+    if (
+      !env ||
+      !stagedHydratedRef.current ||
+      discardingDraftsRef.current ||
+      settingsQueue.isFrozenForQuit()
+    ) {
+      return;
+    }
     portEditingRef.current = true;
     setPortInput(raw);
-    if (!env) return;
     const trimmed = raw.trim();
     const parsed = Number(trimmed);
     if (trimmed !== "" && Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) {
@@ -323,7 +396,14 @@ export function SettingsPage({
 
   const handlePortBlur = () => {
     portEditingRef.current = false;
-    if (!env) return;
+    if (
+      !env ||
+      !stagedHydratedRef.current ||
+      discardingDraftsRef.current ||
+      settingsQueue.isFrozenForQuit()
+    ) {
+      return;
+    }
     const hadPortTimer = settingsQueue.hasDebouncedPort();
     const trimmed = portInput.trim();
     const parsed = Number(trimmed);
@@ -379,31 +459,38 @@ export function SettingsPage({
 
   const handleDiscardFailedDrafts = async () => {
     setError(null);
+    discardingDraftsRef.current = true;
+    setDiscardingDrafts(true);
     try {
-      await settingsQueue.discardFailedDrafts();
-    } catch (e) {
-      setError(`放弃未保存更改失败：${String(e)}`);
-      return;
-    }
-    const [envRes, prefsRes] = await Promise.allSettled([
-      desktopApi.getEnvSettings(),
-      desktopApi.getAppPreferences(),
-    ]);
-    if (envRes.status === "fulfilled") {
-      const effectiveEnv = applyEnvOverlay(
-        envRes.value,
-        settingsQueue.getUnsavedEnvPatch(),
-      );
-      setEnv(effectiveEnv);
-      envLatestRef.current = effectiveEnv;
-      lastSavedPortRef.current = envRes.value.port;
-      portRollbackTargetRef.current = null;
-      setPortInput(String(effectiveEnv.port));
-    }
-    if (prefsRes.status === "fulfilled") {
-      const effectivePrefs = settingsQueue.getUnsavedPrefs() ?? prefsRes.value;
-      setPrefs(effectivePrefs);
-      prefsLatestRef.current = effectivePrefs;
+      try {
+        await settingsQueue.discardFailedDrafts();
+      } catch (e) {
+        setError(`放弃未保存更改失败：${String(e)}`);
+        return;
+      }
+      const [envRes, prefsRes] = await Promise.allSettled([
+        desktopApi.getEnvSettings(),
+        desktopApi.getAppPreferences(),
+      ]);
+      if (envRes.status === "fulfilled") {
+        const effectiveEnv = applyEnvOverlay(
+          envRes.value,
+          settingsQueue.getUnsavedEnvPatch(),
+        );
+        setEnv(effectiveEnv);
+        envLatestRef.current = effectiveEnv;
+        lastSavedPortRef.current = envRes.value.port;
+        portRollbackTargetRef.current = null;
+        setPortInput(String(effectiveEnv.port));
+      }
+      if (prefsRes.status === "fulfilled") {
+        const effectivePrefs = settingsQueue.getUnsavedPrefs() ?? prefsRes.value;
+        setPrefs(effectivePrefs);
+        prefsLatestRef.current = effectivePrefs;
+      }
+    } finally {
+      discardingDraftsRef.current = false;
+      setDiscardingDrafts(false);
     }
   };
 
@@ -531,6 +618,21 @@ export function SettingsPage({
             <Check size={14} style={{ color: "var(--ok)", flexShrink: 0 }} />
             <span>{applyResult.message}</span>
           </div>
+        </div>
+      );
+    }
+
+    if (applyResult?.error_code === "check_invalidated") {
+      return (
+        <div className="form-row" style={{ background: "var(--warn-soft)", flexWrap: "wrap" }}>
+          <span style={{ fontSize: 12.5, flex: 1 }}>{applyResult.message}</span>
+          <button
+            className="btn btn-sm btn-primary"
+            disabled={checkingUpdate || busy}
+            onClick={() => triggerCheckUpdate(true)}
+          >
+            重新检查更新
+          </button>
         </div>
       );
     }
@@ -685,9 +787,24 @@ export function SettingsPage({
   };
 
   const combinedError = error || queueState.prefsError || queueState.envError;
+  const editLocked = !stagedHydrated || discardingDrafts || queueState.frozenForQuit;
 
   return (
     <div>
+      {!stagedHydrated && hydrateError && (
+        <div className="banner banner-warn">
+          <div className="banner-body">
+            <div>
+              <div className="banner-title">尚未读取未保存草稿状态，已暂时锁定设置编辑</div>
+              <div className="banner-desc">{hydrateError}</div>
+            </div>
+          </div>
+          <button className="btn btn-sm" onClick={() => void loadAllSettings()}>
+            重试读取
+          </button>
+        </div>
+      )}
+
       {combinedError && (
         <div className="banner banner-danger">
           <div className="banner-body">
@@ -700,12 +817,14 @@ export function SettingsPage({
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <button
                 className="btn btn-sm btn-ghost"
+                disabled={discardingDrafts || queueState.frozenForQuit}
                 onClick={() => void handleDiscardFailedDrafts()}
               >
-                放弃未保存更改
+                {discardingDrafts ? "正在放弃…" : "放弃未保存更改"}
               </button>
               <button
                 className="btn btn-sm"
+                disabled={discardingDrafts || queueState.frozenForQuit}
                 onClick={() => {
                   if (queueState.hasFailedPrefs) {
                     void settingsQueue.retryPrefsSave().catch(() => {});
@@ -795,6 +914,7 @@ export function SettingsPage({
                 <label className="toggle">
                   <input
                     type="checkbox"
+                    disabled={editLocked}
                     checked={prefs.auto_start_gateway_on_launch}
                     onChange={(e) =>
                       commitPrefs({
@@ -815,7 +935,7 @@ export function SettingsPage({
                 <input
                   className="input mono"
                   style={{ width: 270 }}
-                  disabled={busy || applyingUpdate}
+                  disabled={busy || applyingUpdate || editLocked}
                   placeholder={overview?.mgy_path || "留空自动探测"}
                   value={prefs.mgy_path ?? ""}
                   onChange={(e) =>
@@ -884,6 +1004,7 @@ export function SettingsPage({
                   type="number"
                   min={1}
                   max={65535}
+                  disabled={editLocked}
                   className="input mono"
                   style={{ width: 116, textAlign: "right" }}
                   value={portInput}
@@ -903,6 +1024,7 @@ export function SettingsPage({
                 <input
                   className="input mono"
                   style={{ width: 200 }}
+                  disabled={editLocked}
                   placeholder="留空为全网卡"
                   value={env.host}
                   onChange={(e) => commitEnvPatch({ host: e.target.value }, 450)}
@@ -922,6 +1044,7 @@ export function SettingsPage({
                 <label className="toggle">
                   <input
                     type="checkbox"
+                    disabled={editLocked}
                     checked={env.enable_ipv6}
                     onChange={(e) => commitEnvPatch({ enable_ipv6: e.target.checked })}
                   />
@@ -937,6 +1060,7 @@ export function SettingsPage({
                 <label className="toggle">
                   <input
                     type="checkbox"
+                    disabled={editLocked}
                     checked={env.trust_lan}
                     onChange={(e) => commitEnvPatch({ trust_lan: e.target.checked })}
                   />
@@ -954,6 +1078,7 @@ export function SettingsPage({
                     <button
                       key={lv}
                       type="button"
+                      disabled={editLocked}
                       className={`seg-opt ${env.log_level === lv ? "active" : ""}`}
                       onClick={() => commitEnvPatch({ log_level: lv })}
                     >
@@ -971,6 +1096,7 @@ export function SettingsPage({
                 <label className="toggle">
                   <input
                     type="checkbox"
+                    disabled={editLocked}
                     checked={env.quota_alert_enabled}
                     onChange={(e) =>
                       commitEnvPatch({ quota_alert_enabled: e.target.checked })
@@ -990,6 +1116,7 @@ export function SettingsPage({
                     <span className="toggle">
                       <input
                         type="checkbox"
+                        disabled={editLocked}
                         checked={env.apns_enabled}
                         onChange={(e) =>
                           commitEnvPatch({ apns_enabled: e.target.checked })
@@ -1011,7 +1138,7 @@ export function SettingsPage({
                     <span className="toggle">
                       <input
                         type="checkbox"
-                        disabled={!env.apns_enabled}
+                        disabled={!env.apns_enabled || editLocked}
                         checked={env.apns_enabled && env.live_activity_push_enabled}
                         onChange={(e) =>
                           commitEnvPatch({

@@ -153,7 +153,14 @@ export interface StagedSettingsView {
   quit_blocked: boolean;
 }
 
+export interface QuitBlockedPayload {
+  req_id: number | null;
+  phase: "prepare_timeout" | "native_flush_failed";
+  reason: string;
+}
+
 export interface UpdateCheckView {
+  check_id: number;
   current_version: string;
   latest_version: string;
   tag: string;
