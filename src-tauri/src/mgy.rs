@@ -45,12 +45,39 @@ const REQUIRED_V1_CAPS: &[&str] = &[
     "update.v1",
 ];
 
-/// 应用持久化配置（便携目录或数据目录，避免向 C 盘散落杂项）
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+fn default_proxy_mode() -> String {
+    "system".to_string()
+}
+
+/// 应用持久化配置（统一存放在当前用户 `~/.multigravity/multigravity-desktop.json`，与官方 mgy 保持一致的用户隔离体系）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppPreferences {
     pub mgy_path: Option<String>,
     pub custom_data_dir: Option<String>,
     pub auto_start_gateway_on_launch: bool,
+    #[serde(default)]
+    pub theme_mode: Option<String>,
+    /// 网络代理模式："system"（系统代理，默认）| "direct"（直连）| "custom"（自定义代理）
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String,
+    #[serde(default)]
+    pub custom_proxy_url: Option<String>,
+    #[serde(default)]
+    pub github_mirror_url: Option<String>,
+}
+
+impl Default for AppPreferences {
+    fn default() -> Self {
+        Self {
+            mgy_path: None,
+            custom_data_dir: None,
+            auto_start_gateway_on_launch: false,
+            theme_mode: None,
+            proxy_mode: default_proxy_mode(),
+            custom_proxy_url: None,
+            github_mirror_url: None,
+        }
+    }
 }
 
 /// Rust 侧持有的未落盘草稿与失败原因（跨窗口重开与页签切换恢复）
@@ -738,6 +765,14 @@ fn spawn_with_linux_pdeathsig(cmd: Command) -> std::io::Result<Child> {
     })?
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdoptedPrefsSnapshot {
+    pub prefs: AppPreferences,
+    pub window_session: u64,
+    pub write_gen: u64,
+    pub stage_gen: u64,
+}
+
 pub struct GatewayManager {
     prefs: Mutex<AppPreferences>,
     /// 串行化启停、重启、接管、服务卸载与应用更新，避免并发竞态拉起双实例或覆盖句柄
@@ -746,11 +781,16 @@ pub struct GatewayManager {
     settings_io_lock: Mutex<()>,
     shutting_down: AtomicBool,
     updating_binary: AtomicBool,
+    installing_mgy: AtomicBool,
+    updating_mgy: AtomicBool,
+    desktop_upgrade_reserved: AtomicBool,
+    theme_save_seq: AtomicU64,
     env_config_rev: AtomicU64,
     managed: Mutex<ManagedSlot>,
     active_update: Mutex<Option<ActiveUpdateOp>>,
     update_check_seq: AtomicU64,
     checked_update: Mutex<Option<CheckedUpdateSnapshot>>,
+    last_adopted_prefs: Mutex<Option<AdoptedPrefsSnapshot>>,
     window_session_counter: AtomicU64,
     quit_prepare_counter: AtomicU64,
     quit_prepare_waiter: Mutex<Option<QuitPrepareWaiter>>,
@@ -772,11 +812,16 @@ impl GatewayManager {
             settings_io_lock: Mutex::new(()),
             shutting_down: AtomicBool::new(false),
             updating_binary: AtomicBool::new(false),
+            installing_mgy: AtomicBool::new(false),
+            updating_mgy: AtomicBool::new(false),
+            desktop_upgrade_reserved: AtomicBool::new(false),
+            theme_save_seq: AtomicU64::new(0),
             env_config_rev: AtomicU64::new(0),
             managed: Mutex::new(ManagedSlot::Idle),
             active_update: Mutex::new(None),
             update_check_seq: AtomicU64::new(0),
             checked_update: Mutex::new(None),
+            last_adopted_prefs: Mutex::new(None),
             window_session_counter: AtomicU64::new(0),
             quit_prepare_counter: AtomicU64::new(0),
             quit_prepare_waiter: Mutex::new(None),
@@ -1079,6 +1124,7 @@ impl GatewayManager {
         env_gen: u64,
         prefs_gen: u64,
     ) -> Result<(), String> {
+        let _io = self.settings_io_lock.lock().unwrap();
         let mut st = self.staged.lock().unwrap();
         if st.frozen_for_quit {
             return Err("应用正在退出，暂时无法放弃草稿。".to_string());
@@ -1143,6 +1189,12 @@ impl GatewayManager {
         res
     }
 
+    /// 桌面端自更新在落盘后若发生可回滚错误（例如拉起新版失败），解冻暂存设置区以便用户继续正常使用
+    pub fn unfreeze_staged_settings_after_rollback(&self) {
+        let _io = self.settings_io_lock.lock().unwrap();
+        self.staged.lock().unwrap().frozen_for_quit = false;
+    }
+
     /// 退出兜底落盘（不可撤销的 RunEvent::Exit 路径调用）
     pub fn flush_staged_settings(&self, app: Option<&AppHandle>) -> Result<(), String> {
         let _io = self.settings_io_lock.lock().unwrap();
@@ -1197,6 +1249,275 @@ impl GatewayManager {
         self.cancel_pair_wait();
     }
 
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn shutting_down_flag(&self) -> &AtomicBool {
+        &self.shutting_down
+    }
+
+    pub fn is_installing_mgy(&self) -> bool {
+        self.installing_mgy.load(Ordering::SeqCst)
+    }
+
+    pub fn is_updating_mgy(&self) -> bool {
+        self.updating_mgy.load(Ordering::SeqCst)
+    }
+
+    pub fn last_adopted_prefs(&self) -> Option<AdoptedPrefsSnapshot> {
+        self.last_adopted_prefs.lock().unwrap().clone()
+    }
+
+    fn ensure_not_desktop_upgrading(&self) -> Result<(), String> {
+        if self.desktop_upgrade_reserved.load(Ordering::SeqCst) {
+            return Err("桌面端正在执行自更新，已暂停网关生命周期操作。".to_string());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserve_desktop_upgrade_lifecycle(&self) -> Result<(), String> {
+        if self
+            .desktop_upgrade_reserved
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("当前已有桌面端更新任务正在占用网关生命周期。".to_string());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_desktop_upgrade_lifecycle(&self) {
+        self.desktop_upgrade_reserved.store(false, Ordering::SeqCst);
+    }
+
+    /// 串行化官方 mgy 首次下载安装，先原子占位拒绝并发重入，再获取生命周期锁与启停/原地更新互斥；
+    /// 同时维护权威 `installing_mgy` 状态并通过事件通知重开后的主窗口同步锁定
+    pub(crate) fn with_mgy_install_guard<T>(
+        &self,
+        app: &AppHandle,
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self
+            .updating_binary
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("当前已有 mgy 更新或下载任务在进行，请稍候。".to_string());
+        }
+        self.installing_mgy.store(true, Ordering::SeqCst);
+        let _ = app.emit("mgy-ops-changed", ());
+        struct ResetFlags<'a> {
+            updating: &'a AtomicBool,
+            installing: &'a AtomicBool,
+            app: AppHandle,
+        }
+        impl Drop for ResetFlags<'_> {
+            fn drop(&mut self) {
+                self.installing.store(false, Ordering::SeqCst);
+                self.updating.store(false, Ordering::SeqCst);
+                let _ = self.app.emit("mgy-ops-changed", ());
+            }
+        }
+        let _reset = ResetFlags {
+            updating: &self.updating_binary,
+            installing: &self.installing_mgy,
+            app: app.clone(),
+        };
+
+        let _life = self.lifecycle.lock().unwrap();
+        self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
+        if self.poll_managed_pid().is_some() {
+            return Err("当前受管 mgy 网关正在运行，请先停止网关后再重新下载。".to_string());
+        }
+        f()
+    }
+
+    /// 桌面端自更新前在生命周期锁内捕获当前真实运行中的受管网关可执行文件与数据目录，并优雅停止，供失败回滚原样恢复
+    pub(crate) fn stop_managed_for_desktop_upgrade(
+        &self,
+        app: &AppHandle,
+    ) -> Result<Option<(PathBuf, PathBuf)>, String> {
+        let _life = self.lifecycle.lock().unwrap();
+        let running_target = {
+            let mut guard = self.managed.lock().unwrap();
+            let mut exited = false;
+            let res = match &mut *guard {
+                ManagedSlot::Running(proc) => match proc.child.try_wait() {
+                    Ok(Some(_)) | Err(_) => {
+                        exited = true;
+                        None
+                    }
+                    Ok(None) => Some((proc.mgy_bin.clone(), proc.data_dir.clone())),
+                },
+                ManagedSlot::Idle | ManagedSlot::Stopping { .. } => None,
+            };
+            if exited {
+                *guard = ManagedSlot::Idle;
+            }
+            res
+        };
+        self.stop_managed_locked(Some(app))?;
+        Ok(running_target)
+    }
+
+    /// 桌面端自更新回滚时按原先精确的 `(mgy_bin, data_dir)` 恢复受管网关，并核验确实运行了目标可执行文件
+    pub(crate) fn restore_managed_after_desktop_upgrade_rollback(
+        &self,
+        app: &AppHandle,
+        target: (&Path, &Path),
+    ) -> Result<(), String> {
+        let _life = self.lifecycle.lock().unwrap();
+        let expected_bin = canonicalize_binary_path(target.0);
+        let expected_dir = absolutize_path(target.1.to_path_buf());
+        if self.poll_managed_pid().is_some() {
+            let matches_expected = {
+                let guard = self.managed.lock().unwrap();
+                matches!(
+                    &*guard,
+                    ManagedSlot::Running(proc)
+                        if same_canonical_path(&proc.mgy_bin, &expected_bin)
+                            && same_canonical_path(&proc.data_dir, &expected_dir)
+                )
+            };
+            if matches_expected {
+                return Ok(());
+            }
+            return Err("受管网关已被其他实例占用，无法按原目标恢复。".to_string());
+        }
+        self.start_managed_with_target_locked(app, Some(target))
+            .map(|_| ())
+    }
+
+    /// 验证新下载的 mgy 可执行文件可用并读取其版本号
+    pub(crate) fn verify_downloaded_mgy(&self, bin: &Path) -> Result<String, String> {
+        let data_dir = self.active_data_dir();
+        match self.probe_binary_meta_uncached(bin, &data_dir) {
+            BinaryProbeOutcome::V1 { version, .. } if !version.trim().is_empty() => Ok(version),
+            BinaryProbeOutcome::Legacy { version, .. } if !version.trim().is_empty() => Ok(version),
+            BinaryProbeOutcome::Failed(err) => {
+                Err(format!("已下载的 mgy 无法正常执行校验：{err}"))
+            }
+            _ => Err("已下载的 mgy 未返回有效版本号。".to_string()),
+        }
+    }
+
+    /// 在开始下载官方 mgy 前预检即将合并的暂存非路径偏好字段，避免耗尽下载后再在接管配置阶段因非法字段触发回滚
+    pub(crate) fn preflight_adopt_downloaded_mgy_path(
+        &self,
+        installed_path: &Path,
+    ) -> Result<(), String> {
+        let _io = self.settings_io_lock.lock().unwrap();
+        let live_prefs = self.prefs.lock().unwrap().clone();
+        let staged_prefs = self.staged.lock().unwrap().prefs.clone();
+        let mut next = live_prefs.clone();
+        if let Some(staged_p) = staged_prefs {
+            next.auto_start_gateway_on_launch = staged_p.auto_start_gateway_on_launch;
+            next.custom_data_dir = staged_p.custom_data_dir;
+            next.proxy_mode = staged_p.proxy_mode;
+            next.custom_proxy_url = staged_p.custom_proxy_url;
+            next.github_mirror_url = staged_p.github_mirror_url;
+        }
+        next.theme_mode = live_prefs.theme_mode;
+        // 仅预检非路径字段合法性；mgy_path 即将被新下载的官方程序替换
+        let _ = installed_path;
+        next.mgy_path = None;
+        normalize_preferences(next)?;
+        Ok(())
+    }
+
+    /// 将下载完成的官方 mgy 接入当前配置：保留用户尚未落盘的非路径偏好变更与当前实时主题，
+    /// 清空旧暂存并推进代际，记录权威接管快照并广播事件供重开后的主窗口同步代际。
+    pub(crate) fn adopt_downloaded_mgy_path(
+        &self,
+        app: &AppHandle,
+        installed_path: &Path,
+    ) -> Result<AdoptedPrefsSnapshot, String> {
+        let _io = self.settings_io_lock.lock().unwrap();
+        let canonical_installed = canonicalize_binary_path(installed_path);
+        let auto_hit = discover_mgy_binary()
+            .map(|p| canonicalize_binary_path(&p))
+            .map(|p| same_canonical_path(&p, &canonical_installed))
+            .unwrap_or(false);
+
+        let live_prefs = self.prefs.lock().unwrap().clone();
+        let staged_prefs = self.staged.lock().unwrap().prefs.clone();
+        let mut next = live_prefs.clone();
+        if let Some(staged_p) = staged_prefs {
+            next.auto_start_gateway_on_launch = staged_p.auto_start_gateway_on_launch;
+            next.custom_data_dir = staged_p.custom_data_dir;
+            next.proxy_mode = staged_p.proxy_mode;
+            next.custom_proxy_url = staged_p.custom_proxy_url;
+            next.github_mirror_url = staged_p.github_mirror_url;
+        }
+        next.theme_mode = live_prefs.theme_mode;
+        next.mgy_path = if auto_hit {
+            None
+        } else {
+            Some(installed_path.to_string_lossy().to_string())
+        };
+        let normalized = normalize_preferences(next)?;
+        save_app_preferences(&normalized)?;
+        *self.prefs.lock().unwrap() = normalized.clone();
+        let active_ws = self.current_window_session();
+        let (write_gen, stage_gen) = {
+            let mut st = self.staged.lock().unwrap();
+            st.prefs = None;
+            st.prefs_error = None;
+            st.last_prefs_window_session = active_ws;
+            st.last_prefs_write_session = active_ws;
+            st.last_prefs_stage_gen = st.last_prefs_stage_gen.saturating_add(1);
+            st.last_prefs_write_gen = st.last_prefs_write_gen.saturating_add(1);
+            (st.last_prefs_write_gen, st.last_prefs_stage_gen)
+        };
+        let snapshot = AdoptedPrefsSnapshot {
+            prefs: normalized,
+            window_session: active_ws,
+            write_gen,
+            stage_gen,
+        };
+        *self.last_adopted_prefs.lock().unwrap() = Some(snapshot.clone());
+        *self.binary_meta_cache.lock().unwrap() = None;
+        *self.checked_update.lock().unwrap() = None;
+        let _ = app.emit("mgy-prefs-adopted", &snapshot);
+        Ok(snapshot)
+    }
+
+    /// 分配单调主题写入序号（在进入阻塞池前调用，确保连续切换主题时最终落盘严格按用户操作顺序收敛）
+    pub fn next_theme_save_seq(&self) -> u64 {
+        self.theme_save_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 独立持久化外观主题到偏好文件，供异步命令在后台线程执行，避免阻塞主 UI 事件循环
+    pub fn set_theme_mode_sequenced(&self, mode: &str, seq: u64) -> Result<String, String> {
+        let normalized_mode = match mode.trim() {
+            "system" => "system",
+            "light" => "light",
+            "dark" => "dark",
+            other => return Err(format!("不支持的主题模式：{other}")),
+        };
+        let _io = self.settings_io_lock.lock().unwrap();
+        if seq < self.theme_save_seq.load(Ordering::SeqCst) {
+            return Ok(self
+                .prefs
+                .lock()
+                .unwrap()
+                .theme_mode
+                .clone()
+                .unwrap_or_else(|| normalized_mode.to_string()));
+        }
+        let mut next = self.prefs.lock().unwrap().clone();
+        next.theme_mode = Some(normalized_mode.to_string());
+        let normalized = normalize_preferences(next)?;
+        save_app_preferences(&normalized)?;
+        *self.prefs.lock().unwrap() = normalized;
+        if let Some(staged_prefs) = self.staged.lock().unwrap().prefs.as_mut() {
+            staged_prefs.theme_mode = Some(normalized_mode.to_string());
+        }
+        Ok(normalized_mode.to_string())
+    }
+
     fn ensure_not_shutting_down(&self) -> Result<(), String> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err("应用正在退出，已取消当前网关操作。".to_string());
@@ -1208,7 +1529,18 @@ impl GatewayManager {
         self.prefs.lock().unwrap().clone()
     }
 
-    pub fn update_preferences(&self, next: AppPreferences) -> Result<AppPreferences, String> {
+    pub fn network_config(&self) -> crate::updater::NetworkConfig {
+        let p = self.prefs.lock().unwrap();
+        crate::updater::NetworkConfig {
+            proxy_mode: p.proxy_mode.clone(),
+            custom_proxy_url: p.custom_proxy_url.clone(),
+            github_mirror_url: p.github_mirror_url.clone(),
+        }
+    }
+
+    pub fn update_preferences(&self, mut next: AppPreferences) -> Result<AppPreferences, String> {
+        // 主题模式统一由 `set_theme_mode` 权威写入，普通设置保存与退出落盘一律保留当前实时主题
+        next.theme_mode = self.prefs.lock().unwrap().theme_mode.clone();
         let normalized = normalize_preferences(next)?;
         save_app_preferences(&normalized)?;
         let mgy_path_changed = {
@@ -1331,7 +1663,7 @@ impl GatewayManager {
     }
 
     /// 清理已退出但尚未回收的受管子进程句柄
-    fn poll_managed_pid(&self) -> Option<u32> {
+    pub(crate) fn poll_managed_pid(&self) -> Option<u32> {
         let mut guard = self.managed.lock().unwrap();
         let mut exited = false;
         let pid = match &mut *guard {
@@ -1517,43 +1849,62 @@ impl GatewayManager {
     }
 
     pub fn get_overview(&self, check_service: bool) -> GatewayOverview {
+        self.get_overview_with_target(check_service, None)
+    }
+
+    fn get_overview_with_target(
+        &self,
+        check_service: bool,
+        target_override: Option<(&Path, &Path)>,
+    ) -> GatewayOverview {
         // 正在执行 mgy.exe 替换更新时暂停拉起 status/version 子进程，避免在 Windows 下触发 binary_locked
-        if self.updating_binary.load(Ordering::SeqCst) {
+        if target_override.is_none() && self.updating_binary.load(Ordering::SeqCst) {
             if let Some(cached) = self.last_overview.lock().unwrap().clone() {
                 return cached;
             }
         }
 
         let mut warnings: Vec<String> = Vec::new();
-        let data_dir_res = self.active_data_dir_strict();
-        let data_dir_invalid = data_dir_res.is_err();
-        let data_dir = match data_dir_res {
-            Ok(dir) => dir,
-            Err(err) => {
-                warnings.push(err);
-                self.active_data_dir()
-            }
-        };
+        let (data_dir, data_dir_invalid, mgy_bin, configured_mgy_path) =
+            if let Some((ov_bin, ov_dir)) = target_override {
+                (
+                    absolutize_path(ov_dir.to_path_buf()),
+                    false,
+                    Some(canonicalize_binary_path(ov_bin)),
+                    ov_bin.to_string_lossy().to_string(),
+                )
+            } else {
+                let data_dir_res = self.active_data_dir_strict();
+                let invalid = data_dir_res.is_err();
+                let dir = match data_dir_res {
+                    Ok(dir) => dir,
+                    Err(err) => {
+                        warnings.push(err);
+                        self.active_data_dir()
+                    }
+                };
+                let configured_path = self
+                    .prefs
+                    .lock()
+                    .unwrap()
+                    .mgy_path
+                    .clone()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let bin = match self.resolve_mgy_binary_strict() {
+                    Ok(bin) => Some(bin),
+                    Err(err) => {
+                        if !configured_path.is_empty() {
+                            warnings.push(err);
+                        }
+                        None
+                    }
+                };
+                (dir, invalid, bin, configured_path)
+            };
         let effective_cfg = load_effective_launch_config(&data_dir);
         let env_path = resolve_env_path(&data_dir).to_string_lossy().to_string();
-        let configured_mgy_path = self
-            .prefs
-            .lock()
-            .unwrap()
-            .mgy_path
-            .clone()
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        let mgy_bin = match self.resolve_mgy_binary_strict() {
-            Ok(bin) => Some(bin),
-            Err(err) => {
-                if !configured_mgy_path.is_empty() {
-                    warnings.push(err);
-                }
-                None
-            }
-        };
         let managed_pid = self.poll_managed_pid();
         let managed_snapshot: Option<(String, bool, u64)> = {
             let guard = self.managed.lock().unwrap();
@@ -1855,8 +2206,10 @@ impl GatewayManager {
     /// 以无黑框受管子进程拉起官方 `mgy run -qr=false`
     pub fn start_managed(&self, app: &AppHandle) -> Result<GatewayOverview, String> {
         self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
         let _life = self.lifecycle.lock().unwrap();
         self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
         self.start_managed_locked(app)
     }
 
@@ -2009,7 +2362,7 @@ impl GatewayManager {
                         .to_string(),
                 );
             }
-            let st = self.get_overview(false);
+            let st = self.get_overview_with_target(false, target_override);
             if st.gateway_online || st.control_endpoint_unavailable {
                 return Ok(st);
             }
@@ -2020,7 +2373,9 @@ impl GatewayManager {
 
     /// 优雅停止当前受管子进程：保留共享停机槽位直至子进程真正回收，绝不误停外部用户自己启动的网关
     pub fn stop_managed(&self, app: Option<&AppHandle>) -> Result<(), String> {
+        self.ensure_not_desktop_upgrading()?;
         let _life = self.lifecycle.lock().unwrap();
+        self.ensure_not_desktop_upgrading()?;
         self.stop_managed_locked(app)
     }
 
@@ -2447,8 +2802,10 @@ impl GatewayManager {
 
     pub fn restart_managed(&self, app: &AppHandle) -> Result<GatewayOverview, String> {
         self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
         let _life = self.lifecycle.lock().unwrap();
         self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
         self.stop_managed_locked(Some(app))?;
         thread::sleep(Duration::from_millis(300));
         self.start_managed_locked(app)
@@ -2457,8 +2814,10 @@ impl GatewayManager {
     /// 经用户确认后，使用官方 `mgy stop --json` 优雅停止外部实例（含防后台服务自动拉活），再切回桌面端托管
     pub fn takeover_external_instance(&self, app: &AppHandle) -> Result<GatewayOverview, String> {
         self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
         let _life = self.lifecycle.lock().unwrap();
         self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
         self.cancel_pair_wait();
         let data_dir = self.active_data_dir_strict()?;
         let bin = self.resolve_mgy_binary_strict()?;
@@ -2508,7 +2867,11 @@ impl GatewayManager {
 
     /// 通过官方 `mgy service uninstall --json` 停止并移除系统后台服务
     pub fn uninstall_os_service(&self, app: &AppHandle) -> Result<ServiceUninstallView, String> {
+        self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
         let _life = self.lifecycle.lock().unwrap();
+        self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
         let bin = self.resolve_mgy_binary_strict()?;
         let data_dir = self.active_data_dir_strict()?;
         match self.probe_binary_meta(&bin, &data_dir) {
@@ -3158,6 +3521,11 @@ impl GatewayManager {
 
     /// 吊销单台设备授权（支持 devices.v1 在线与离线安全持锁吊销，严格校验设备 ID 防参数注入）
     pub fn revoke_device(&self, device_id: &str) -> Result<(), String> {
+        self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
+        let _life = self.lifecycle.lock().unwrap();
+        self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
         let clean = device_id.trim();
         if !is_safe_cli_token(clean) {
             return Err("设备 ID 格式非法".to_string());
@@ -3187,6 +3555,11 @@ impl GatewayManager {
 
     /// 按用户确认的精确设备 ID 列表逐台吊销授权（绝不调用 `clear --all`，防止并发新配对设备被误删），并返回部分失败明细
     pub fn revoke_devices(&self, device_ids: &[String]) -> Result<RevokeDevicesResult, String> {
+        self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
+        let _life = self.lifecycle.lock().unwrap();
+        self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
         let mut clean_ids: Vec<String> = Vec::new();
         for raw in device_ids {
             let trimmed = raw.trim();
@@ -3261,7 +3634,11 @@ impl GatewayManager {
 
     /// 检查官方 mgy 更新（通过 lifecycle 锁与更新执行串行化，并在检查前后比对同一文件身份、绑定请求序号）
     pub fn check_mgy_update(&self) -> Result<UpdateCheckView, String> {
+        self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
         let _life = self.lifecycle.lock().unwrap();
+        self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
         let bin = self.resolve_mgy_binary_strict()?;
         let data_dir = self.active_data_dir_strict()?;
         let canonical_bin = canonicalize_binary_path(&bin);
@@ -3279,12 +3656,15 @@ impl GatewayManager {
                 install_source: fallback_source,
                 capabilities,
             } if has_cap(&capabilities, "update.v1") => {
-                let d = run_mgy_json(
+                let net_cfg = self.network_config();
+                let d = run_mgy_json_with_network(
                     &canonical_bin,
                     &["update", "--check"],
                     Some(&data_dir),
                     TIMEOUT_UPDATE_CHECK,
                     Some("update"),
+                    None,
+                    Some(&net_cfg),
                 )
                 .map_err(|e| format_cli_error_message("检查更新", &e))?;
 
@@ -3631,8 +4011,14 @@ impl GatewayManager {
         expected_check_id: Option<u64>,
     ) -> Result<UpdateApplyView, String> {
         self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
         let _life = self.lifecycle.lock().unwrap();
         self.ensure_not_shutting_down()?;
+        self.ensure_not_desktop_upgrading()?;
+
+        // 停机前先快照并校验本次更新使用的网络配置，防止空自定义代理等配置错误触发无意义的网关停机
+        let net_cfg = self.network_config();
+        crate::updater::validate_network_config_for_request(&net_cfg)?;
 
         // 在最终校验之前先完成可能阻塞的配对等待取消，缩小校验到拉起更新器之间的窗口
         self.cancel_pair_wait();
@@ -3716,6 +4102,23 @@ impl GatewayManager {
             }
         };
 
+        struct ResetUpdatingMgy<'a> {
+            flag: &'a AtomicBool,
+            app: AppHandle,
+        }
+        impl Drop for ResetUpdatingMgy<'_> {
+            fn drop(&mut self) {
+                self.flag.store(false, Ordering::SeqCst);
+                let _ = self.app.emit("mgy-ops-changed", ());
+            }
+        }
+        self.updating_mgy.store(true, Ordering::SeqCst);
+        let _ = app.emit("mgy-ops-changed", ());
+        let _reset_updating_mgy = ResetUpdatingMgy {
+            flag: &self.updating_mgy,
+            app: app.clone(),
+        };
+
         let mut aborted_due_to_target_change = false;
         let update_outcome = {
             self.updating_binary.store(true, Ordering::SeqCst);
@@ -3760,6 +4163,7 @@ impl GatewayManager {
                             &post_ver,
                             &post_source,
                             clean_target_tag,
+                            &net_cfg,
                         ),
                     Err(UpdateRevalidateError::TargetChanged(msg)) => {
                         aborted_due_to_target_change = true;
@@ -3796,6 +4200,7 @@ impl GatewayManager {
                     &cur_ver,
                     &fallback_source,
                     clean_target_tag,
+                    &net_cfg,
                 )
             }
         };
@@ -3902,6 +4307,7 @@ impl GatewayManager {
         cur_ver: &str,
         fallback_source: &str,
         target_tag: Option<&str>,
+        net_cfg: &crate::updater::NetworkConfig,
     ) -> Result<UpdateApplyView, String> {
         self.ensure_not_shutting_down()?;
         let target_path_str = bin.to_string_lossy().to_string();
@@ -3998,13 +4404,14 @@ impl GatewayManager {
             args.push(tag);
         }
 
-        let run_res = run_mgy_json_cancellable(
+        let run_res = run_mgy_json_with_network(
             bin,
             &args,
             Some(data_dir),
             TIMEOUT_UPDATE_APPLY,
             Some("update"),
             Some(cancel.as_ref()),
+            Some(net_cfg),
         );
         #[cfg(windows)]
         let mut windows_recovery_note: Option<String> = None;
@@ -4620,6 +5027,18 @@ fn run_mgy_json_cancellable(
     expected_cmd: Option<&str>,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<Value, CliJsonError> {
+    run_mgy_json_with_network(bin, args, data_dir, timeout, expected_cmd, cancel_flag, None)
+}
+
+fn run_mgy_json_with_network(
+    bin: &Path,
+    args: &[&str],
+    data_dir: Option<&Path>,
+    timeout: Duration,
+    expected_cmd: Option<&str>,
+    cancel_flag: Option<&AtomicBool>,
+    net_cfg: Option<&crate::updater::NetworkConfig>,
+) -> Result<Value, CliJsonError> {
     let mut cmd = Command::new(bin);
     cmd.args(args);
     if let Some(dir) = data_dir {
@@ -4629,6 +5048,14 @@ fn run_mgy_json_cancellable(
     }
     if let Some(explicit_env) = resolve_explicit_env_override() {
         cmd.env("MULTIGRAVITY_ENV", explicit_env);
+    }
+    if let Some(cfg) = net_cfg {
+        crate::updater::apply_proxy_env_to_command(&mut cmd, cfg).map_err(|msg| CliJsonError {
+            code: "invalid_argument".to_string(),
+            message: msg,
+            retry_after_seconds: None,
+            details: None,
+        })?;
     }
     cmd.arg("--json");
 
@@ -5348,6 +5775,45 @@ fn normalize_preferences(mut prefs: AppPreferences) -> Result<AppPreferences, St
         }
         None => None,
     };
+    prefs.theme_mode = match prefs.theme_mode {
+        Some(raw) => match raw.trim() {
+            "" => None,
+            "system" => Some("system".to_string()),
+            "light" => Some("light".to_string()),
+            "dark" => Some("dark".to_string()),
+            _ => None,
+        },
+        None => None,
+    };
+    let mode_norm = prefs.proxy_mode.trim().to_ascii_lowercase();
+    prefs.proxy_mode = match mode_norm.as_str() {
+        "" | "system" => "system".to_string(),
+        "direct" => "direct".to_string(),
+        "custom" => "custom".to_string(),
+        other => return Err(format!("不支持的代理模式：{other}")),
+    };
+    prefs.custom_proxy_url = match prefs.custom_proxy_url {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(crate::updater::validate_custom_proxy_url(trimmed)?)
+            }
+        }
+        None => None,
+    };
+    prefs.github_mirror_url = match prefs.github_mirror_url {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(crate::updater::validate_github_mirror_url(trimmed)?)
+            }
+        }
+        None => None,
+    };
     Ok(prefs)
 }
 
@@ -5381,7 +5847,7 @@ pub fn discover_mgy_binary() -> Option<PathBuf> {
     {
         if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
             fallbacks.push(
-                PathBuf::from(local_app)
+                PathBuf::from(&local_app)
                     .join("Microsoft")
                     .join("WindowsApps")
                     .join(bin_name),
@@ -5393,24 +5859,100 @@ pub fn discover_mgy_binary() -> Option<PathBuf> {
         fallbacks.push(PathBuf::from("/opt/homebrew/bin").join(bin_name));
         fallbacks.push(PathBuf::from("/usr/local/bin").join(bin_name));
     }
+    let managed = managed_mgy_bin_path();
+    if !fallbacks.iter().any(|p| p == &managed) {
+        fallbacks.push(managed);
+    }
+    let managed_fallback = managed_mgy_fallback_bin_path();
+    if !fallbacks.iter().any(|p| p == &managed_fallback) {
+        fallbacks.push(managed_fallback);
+    }
     fallbacks.into_iter().find(|p| p.is_file())
 }
 
-/// 判断目录是否属于 Cargo 构建产物目录（末尾路径组件为 `target/debug` 或 `target/release`），不误伤普通含 target 字样的目录
-#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
-fn is_cargo_target_dir(dir: &Path) -> bool {
+/// 跨平台托管 mgy 的用户级兜底路径：统一落盘于当前用户 `~/.multigravity/bin/mgy(.exe)`，与官方 mgy 用户体系对齐
+pub fn managed_mgy_fallback_bin_path() -> PathBuf {
+    let bin_name = if cfg!(windows) { "mgy.exe" } else { "mgy" };
+    resolve_default_unprofiled_data_dir().join("bin").join(bin_name)
+}
+
+/// 计算本桌面端托管下载官方 mgy 的默认落盘路径：
+/// Windows 可写安装/便携目录优先与 exe 同目录；只读目录（例如所有用户安装到 Program Files）、macOS 与 Linux 统一落至 `~/.multigravity/bin`
+pub fn managed_mgy_bin_path() -> PathBuf {
+    #[cfg(windows)]
+    if !cfg!(debug_assertions) {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if !is_cargo_target_dir(dir) {
+                    let local = dir.join("mgy.exe");
+                    // 拒绝同名目录或非普通文件，仅当不存在且目录可写或已是普通文件时使用程序同目录
+                    if local.is_file() || (!local.exists() && dir_is_writable(dir)) {
+                        return local;
+                    }
+                }
+            }
+        }
+    }
+    managed_mgy_fallback_bin_path()
+}
+
+/// Windows WebView2 缓存目录：优先收拢在可写程序目录同级 `webview-data`；
+/// 若程序位于只读目录（如所有用户安装到 Program Files），则收拢到当前用户 `~/.multigravity/desktop-webview`，不向 AppData 散落隐藏缓存
+#[cfg(windows)]
+pub fn resolve_portable_webview_data_dir() -> Option<PathBuf> {
+    if !cfg!(debug_assertions) {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if !is_cargo_target_dir(dir) {
+                    let webview_dir = dir.join("webview-data");
+                    if (!webview_dir.exists() || webview_dir.is_dir())
+                        && fs::create_dir_all(&webview_dir).is_ok()
+                        && webview_dir.is_dir()
+                        && dir_is_writable(&webview_dir)
+                    {
+                        return Some(webview_dir);
+                    }
+                }
+            }
+        }
+        let user_webview = resolve_default_unprofiled_data_dir().join("desktop-webview");
+        if (!user_webview.exists() || user_webview.is_dir())
+            && fs::create_dir_all(&user_webview).is_ok()
+            && user_webview.is_dir()
+            && dir_is_writable(&user_webview)
+        {
+            return Some(user_webview);
+        }
+    }
+    None
+}
+
+/// 判断目录是否属于 Cargo 构建产物目录（兼容 `target/{debug,release}` 与带 target triple 的 `target/<triple>/{debug,release}`）
+#[cfg(any(windows, test))]
+pub(crate) fn is_cargo_target_dir(dir: &Path) -> bool {
     let profile = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let parent = dir
-        .parent()
-        .and_then(|p| p.file_name())
+    if !(profile.eq_ignore_ascii_case("debug") || profile.eq_ignore_ascii_case("release")) {
+        return false;
+    }
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    let parent_name = parent.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if parent_name.eq_ignore_ascii_case("target") {
+        return true;
+    }
+    let Some(grandparent) = parent.parent() else {
+        return false;
+    };
+    let grandparent_name = grandparent
+        .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("");
-    parent.eq_ignore_ascii_case("target")
-        && (profile.eq_ignore_ascii_case("debug") || profile.eq_ignore_ascii_case("release"))
+    grandparent_name.eq_ignore_ascii_case("target") && parent_name.contains('-')
 }
 
 #[cfg(windows)]
-fn dir_is_writable(dir: &Path) -> bool {
+pub(crate) fn dir_is_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".mgy-desktop-probe-{}", std::process::id()));
     match fs::OpenOptions::new()
         .write(true)
@@ -5425,81 +5967,24 @@ fn dir_is_writable(dir: &Path) -> bool {
     }
 }
 
+const APP_PREFS_FILENAME: &str = "multigravity-desktop.json";
+
+/// 全平台统一将桌面端偏好存放在当前用户的 `~/.multigravity/multigravity-desktop.json`，
+/// 与官方 `mgy` 保持同一套用户隔离体系，无论单用户还是所有用户安装都清晰可控、易于彻底清理
 fn app_prefs_path() -> PathBuf {
-    // Windows 便携版允许与 exe 同目录存放配置；macOS 严禁写入 .app 包内（避免破坏签名及升级丢配置）
-    #[cfg(windows)]
-    if !cfg!(debug_assertions) {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                if !is_cargo_target_dir(dir) {
-                    let portable = dir.join("multigravity-desktop.json");
-                    if portable.exists() || dir_is_writable(dir) {
-                        return portable;
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("io.github.helloworldgithub114.multigravity-desktop")
-                .join("desktop-companion.json");
-        }
-    }
-    resolve_data_dir(None).join("desktop-companion.json")
+    resolve_default_unprofiled_data_dir().join(APP_PREFS_FILENAME)
 }
 
 fn load_app_preferences() -> AppPreferences {
     let path = app_prefs_path();
     if let Ok(s) = fs::read_to_string(&path) {
         if let Ok(parsed) = serde_json::from_str::<AppPreferences>(&s) {
-            let normalized = normalize_preferences(parsed.clone()).unwrap_or_else(|_| parsed.clone());
+            let normalized =
+                normalize_preferences(parsed.clone()).unwrap_or_else(|_| parsed.clone());
             if normalized != parsed {
                 let _ = save_app_preferences(&normalized);
             }
             return normalized;
-        }
-    }
-    // 兼容迁移早期版本的历史偏好文件（含非 profile 默认数据目录，仅在新目标尚未存在时只读迁移首条有效记录）
-    if !path.exists() {
-        let mut legacy_candidates: Vec<PathBuf> = Vec::new();
-        #[cfg(target_os = "linux")]
-        if let Some(appimage) = std::env::var_os("APPIMAGE") {
-            let appimage_path = PathBuf::from(appimage);
-            if let Some(dir) = appimage_path.parent() {
-                legacy_candidates.push(dir.join("multigravity-desktop.json"));
-            }
-        }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                if !is_cargo_target_dir(dir) {
-                    legacy_candidates.push(dir.join("multigravity-desktop.json"));
-                }
-            }
-        }
-        #[cfg(target_os = "macos")]
-        {
-            legacy_candidates.push(resolve_data_dir(None).join("desktop-companion.json"));
-        }
-        // 兼容开启 MGY_PROFILE 升级前保存在 ~/.multigravity/desktop-companion.json 的偏好
-        legacy_candidates.push(resolve_default_unprofiled_data_dir().join("desktop-companion.json"));
-
-        for candidate in legacy_candidates {
-            if candidate == path {
-                continue;
-            }
-            if let Ok(s) = fs::read_to_string(&candidate) {
-                if let Ok(parsed) = serde_json::from_str::<AppPreferences>(&s) {
-                    let normalized = normalize_preferences(parsed.clone()).unwrap_or(parsed);
-                    let _ = save_app_preferences(&normalized);
-                    return normalized;
-                }
-            }
         }
     }
     AppPreferences::default()
@@ -6165,10 +6650,20 @@ mod tests {
     fn detects_only_cargo_target_dirs() {
         let rel: PathBuf = ["proj", "src-tauri", "target", "release"].iter().collect();
         let dbg: PathBuf = ["proj", "src-tauri", "target", "debug"].iter().collect();
+        let triple_rel: PathBuf = [
+            "proj",
+            "src-tauri",
+            "target",
+            "x86_64-pc-windows-msvc",
+            "release",
+        ]
+        .iter()
+        .collect();
         let tools: PathBuf = ["target-tools", "mgy"].iter().collect();
         let desktop: PathBuf = ["Users", "target", "Desktop"].iter().collect();
         assert!(is_cargo_target_dir(&rel));
         assert!(is_cargo_target_dir(&dbg));
+        assert!(is_cargo_target_dir(&triple_rel));
         assert!(!is_cargo_target_dir(&tools));
         assert!(!is_cargo_target_dir(&desktop));
     }
@@ -6324,11 +6819,25 @@ mod tests {
             mgy_path: Some("./tools/mgy".to_string()),
             custom_data_dir: Some("  ".to_string()),
             auto_start_gateway_on_launch: true,
+            theme_mode: Some("dark".to_string()),
+            proxy_mode: "custom".to_string(),
+            custom_proxy_url: Some("127.0.0.1:7890".to_string()),
+            github_mirror_url: Some("https://gh-proxy.com".to_string()),
         })
         .expect("normalize relative preferences");
         let mgy_p = PathBuf::from(normalized.mgy_path.expect("normalized mgy_path"));
         assert!(mgy_p.is_absolute());
         assert!(normalized.custom_data_dir.is_none());
+        assert_eq!(normalized.theme_mode.as_deref(), Some("dark"));
+        assert_eq!(normalized.proxy_mode, "custom");
+        assert_eq!(
+            normalized.custom_proxy_url.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            normalized.github_mirror_url.as_deref(),
+            Some("https://gh-proxy.com/")
+        );
 
         // 完整覆盖 IPv4 127.0.0.0/8 与 IPv6 ::1 回环段判断
         assert!(is_loopback_listen_host("127.0.0.1"));

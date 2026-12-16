@@ -21,8 +21,15 @@ import multigravityLogo from "./assets/multigravity.svg";
 import { desktopApi } from "./lib/api";
 import { SettingsSaveQueue } from "./lib/settingsQueue";
 import type {
+  ActiveOpsView,
+  AdoptedPrefsSnapshot,
+  DesktopUpdateApplyView,
+  DesktopUpdateCheckView,
+  DownloadProgressPayload,
   GatewayOverview,
   LogEntry,
+  MgyInstallView,
+  QuitBlockedPayload,
   UpdateApplyView,
   UpdateCheckView,
 } from "./lib/types";
@@ -34,7 +41,16 @@ import { SettingsPage } from "./pages/SettingsPage";
 
 type TabId = "overview" | "pair" | "devices" | "logs" | "settings";
 type ThemeMode = "system" | "light" | "dark";
-type ActiveOp = "start" | "stop" | "restart" | "takeover" | "uninstall" | "update" | null;
+type ActiveOp =
+  | "start"
+  | "stop"
+  | "restart"
+  | "takeover"
+  | "uninstall"
+  | "update"
+  | "install_mgy"
+  | "update_desktop"
+  | null;
 
 const TAB_TITLES: Record<TabId, string> = {
   overview: "运行总览",
@@ -121,6 +137,30 @@ export function App() {
   } | null>(null);
   const [settingsCheckNonce, setSettingsCheckNonce] = useState(0);
 
+  // 桌面端自身更新与官方 mgy 首次一键下载状态
+  const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateCheckView | null>(null);
+  const [checkingDesktopUpdate, setCheckingDesktopUpdate] = useState(false);
+  const [desktopUpdateError, setDesktopUpdateError] = useState<string | null>(null);
+  const [desktopUpdateApply, setDesktopUpdateApply] = useState<DesktopUpdateApplyView | null>(null);
+  const [dismissedDesktopTag, setDismissedDesktopTag] = useState<string | null>(null);
+  const [mgyInstallNotice, setMgyInstallNotice] = useState<{
+    targetPath: string;
+    installedVersion: string;
+    message: string;
+  } | null>(null);
+  // 镜像 Rust 侧权威安装/更新状态，确保窗口关闭重开期间仍保持编辑锁定与状态同步
+  const [remoteOps, setRemoteOps] = useState<ActiveOpsView>({
+    installing_mgy: false,
+    updating_mgy: false,
+    updating_desktop: false,
+    last_adopted_prefs: null,
+    last_cancelled_desktop_quit: null,
+  });
+  const [mgyDownloadProgress, setMgyDownloadProgress] =
+    useState<DownloadProgressPayload | null>(null);
+  const [desktopDownloadProgress, setDesktopDownloadProgress] =
+    useState<DownloadProgressPayload | null>(null);
+
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem("mgy-desktop-theme");
     if (saved === "light" || saved === "dark" || saved === "system") return saved;
@@ -192,15 +232,63 @@ export function App() {
   const prevUpdateKeyRef = useRef<string | null>(null);
   const updateCheckRef = useRef<UpdateCheckView | null>(null);
   const updateCheckedAtRef = useRef<number>(0);
-  const busy = activeOp !== null;
+  const desktopUpdateRef = useRef<DesktopUpdateCheckView | null>(null);
+  const checkingDesktopUpdateRef = useRef(false);
+  const desktopCheckSeqRef = useRef(0);
+  const userChangedThemeRef = useRef(false);
+  const hasPersistedThemeSuccessRef = useRef(false);
+  const themeSaveSeqRef = useRef(0);
+  const confirmedThemeRef = useRef<ThemeMode>(themeMode);
+  const opsSyncSeqRef = useRef(0);
+  const lastAppliedAdoptKeyRef = useRef<string>("");
+  const lastHandledCancelledQuitRef = useRef<number>(0);
+  const prevRemoteInstallingRef = useRef(false);
+  const prevRemoteUpdatingMgyRef = useRef(false);
+  const effectiveInstallingMgy = activeOp === "install_mgy" || remoteOps.installing_mgy;
+  const effectiveUpdatingMgy = activeOp === "update" || remoteOps.updating_mgy;
+  const effectiveUpdatingDesktop = activeOp === "update_desktop" || remoteOps.updating_desktop;
+  const busy =
+    activeOp !== null ||
+    remoteOps.installing_mgy ||
+    remoteOps.updating_mgy ||
+    remoteOps.updating_desktop;
 
   overviewRef.current = overview;
   updateCheckRef.current = updateCheck;
   updateCheckedAtRef.current = updateCheckedAt;
+  desktopUpdateRef.current = desktopUpdate;
   const currentUpdateKey = overview?.mgy_found
     ? `${overview.mgy_path}|${overview.mgy_version}`
     : "";
   currentUpdateKeyRef.current = currentUpdateKey;
+
+  // 统一幂等入口：invoke 返回、事件推送与轮询兜底共用同一 key 去重，防止延迟事件二次清空后续新草稿
+  const applyAdoptedSnapshotIdempotent = useCallback(
+    (snap: AdoptedPrefsSnapshot | null | undefined) => {
+      if (!snap) return;
+      const key = `${snap.window_session}:${snap.write_gen}:${snap.stage_gen}`;
+      if (lastAppliedAdoptKeyRef.current === key) return;
+      void getWindowSessionId()
+        .then((ws) => {
+          if (snap.window_session === ws && lastAppliedAdoptKeyRef.current !== key) {
+            lastAppliedAdoptKeyRef.current = key;
+            settingsQueue.reconcileExternalPrefs(snap.prefs, snap.write_gen, snap.stage_gen);
+          }
+        })
+        .catch(() => {});
+    },
+    [getWindowSessionId, settingsQueue],
+  );
+
+  const reconcileCancelledDesktopQuitIfNeeded = useCallback(
+    (payload: QuitBlockedPayload | null | undefined) => {
+      if (!payload || payload.req_id <= 0) return;
+      if (lastHandledCancelledQuitRef.current === payload.req_id) return;
+      lastHandledCancelledQuitRef.current = payload.req_id;
+      void settingsQueue.reconcileAfterQuitBlocked(payload);
+    },
+    [settingsQueue],
+  );
 
   useEffect(() => {
     void desktopApi.getAppVersion().then(setAppVersion);
@@ -218,7 +306,62 @@ export function App() {
 
     let unlistenPrepareQuit: (() => void) | null = null;
     let unlistenQuitBlocked: (() => void) | null = null;
+    let unlistenOpsChanged: (() => void) | null = null;
+    let unlistenPrefsAdopted: (() => void) | null = null;
+    let unlistenDownloadProgress: (() => void) | null = null;
+
+    const syncRemoteOps = () => {
+      const seq = ++opsSyncSeqRef.current;
+      void desktopApi
+        .getActiveOps()
+        .then((ops) => {
+          if (disposed || opsSyncSeqRef.current !== seq) return;
+          const finishedInstall = prevRemoteInstallingRef.current && !ops.installing_mgy;
+          const finishedMgyUpdate = prevRemoteUpdatingMgyRef.current && !ops.updating_mgy;
+          prevRemoteInstallingRef.current = ops.installing_mgy;
+          prevRemoteUpdatingMgyRef.current = ops.updating_mgy;
+          setRemoteOps(ops);
+          applyAdoptedSnapshotIdempotent(ops.last_adopted_prefs);
+          reconcileCancelledDesktopQuitIfNeeded(ops.last_cancelled_desktop_quit);
+          if ((finishedInstall || finishedMgyUpdate) && !actionBusyRef.current) {
+            void refreshOverviewRef.current?.(false, false);
+          }
+        })
+        .catch(() => {});
+    };
     if (isTauriRuntime()) {
+      // 独立注册事件监听（单路失败不丢弃其他句柄），完成后再拉取初始权威状态快照
+      void Promise.allSettled([
+        desktopApi.onOpsChanged(() => {
+          if (!disposed) syncRemoteOps();
+        }),
+        desktopApi.onPrefsAdopted((snap) => {
+          if (!disposed) applyAdoptedSnapshotIdempotent(snap);
+        }),
+        desktopApi.onDownloadProgress((payload) => {
+          if (disposed) return;
+          if (payload.kind === "mgy") {
+            setMgyDownloadProgress(payload);
+          } else if (payload.kind === "desktop") {
+            setDesktopDownloadProgress(payload);
+          }
+        }),
+      ]).then(([opsRes, adoptedRes, progressRes]) => {
+        if (opsRes.status === "fulfilled") {
+          if (disposed) opsRes.value();
+          else unlistenOpsChanged = opsRes.value;
+        }
+        if (adoptedRes.status === "fulfilled") {
+          if (disposed) adoptedRes.value();
+          else unlistenPrefsAdopted = adoptedRes.value;
+        }
+        if (progressRes.status === "fulfilled") {
+          if (disposed) progressRes.value();
+          else unlistenDownloadProgress = progressRes.value;
+        }
+        if (!disposed) syncRemoteOps();
+      });
+
       void desktopApi
         .onPrepareQuit((reqId) => {
           if (disposed) return;
@@ -248,6 +391,9 @@ export function App() {
       void desktopApi
         .onQuitBlocked((payload) => {
           if (disposed) return;
+          if (payload.req_id > 0) {
+            lastHandledCancelledQuitRef.current = payload.req_id;
+          }
           void settingsQueue.reconcileAfterQuitBlocked(payload);
           setTab("settings");
         })
@@ -262,8 +408,16 @@ export function App() {
       disposed = true;
       if (unlistenPrepareQuit) unlistenPrepareQuit();
       if (unlistenQuitBlocked) unlistenQuitBlocked();
+      if (unlistenOpsChanged) unlistenOpsChanged();
+      if (unlistenPrefsAdopted) unlistenPrefsAdopted();
+      if (unlistenDownloadProgress) unlistenDownloadProgress();
     };
-  }, [getWindowSessionId, settingsQueue]);
+  }, [
+    getWindowSessionId,
+    settingsQueue,
+    applyAdoptedSnapshotIdempotent,
+    reconcileCancelledDesktopQuitIfNeeded,
+  ]);
 
   // 同步无框窗口最大化状态，切换最大化/还原图标
   useEffect(() => {
@@ -354,10 +508,65 @@ export function App() {
     return undefined;
   }, [themeMode]);
 
+  // 仅当后端存在在途远程安装/更新任务时开启低频兜底对账，防止事件监听注册失败时重开窗口长期卡在忙碌态
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    if (!remoteOps.installing_mgy && !remoteOps.updating_mgy && !remoteOps.updating_desktop) return;
+    let disposed = false;
+    const timer = window.setInterval(() => {
+      const seq = ++opsSyncSeqRef.current;
+      void desktopApi
+        .getActiveOps()
+        .then((ops) => {
+          if (disposed || opsSyncSeqRef.current !== seq) return;
+          const finishedInstall = prevRemoteInstallingRef.current && !ops.installing_mgy;
+          const finishedMgyUpdate = prevRemoteUpdatingMgyRef.current && !ops.updating_mgy;
+          prevRemoteInstallingRef.current = ops.installing_mgy;
+          prevRemoteUpdatingMgyRef.current = ops.updating_mgy;
+          setRemoteOps(ops);
+          applyAdoptedSnapshotIdempotent(ops.last_adopted_prefs);
+          reconcileCancelledDesktopQuitIfNeeded(ops.last_cancelled_desktop_quit);
+          if ((finishedInstall || finishedMgyUpdate) && !actionBusyRef.current) {
+            void refreshOverviewRef.current?.(false, false);
+          }
+        })
+        .catch(() => {});
+    }, 2500);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [
+    remoteOps.installing_mgy,
+    remoteOps.updating_mgy,
+    remoteOps.updating_desktop,
+    applyAdoptedSnapshotIdempotent,
+    reconcileCancelledDesktopQuitIfNeeded,
+  ]);
+
   const cycleTheme = () => {
-    setThemeMode((prev) =>
-      prev === "system" ? "light" : prev === "light" ? "dark" : "system",
-    );
+    userChangedThemeRef.current = true;
+    const next: ThemeMode =
+      themeMode === "system" ? "light" : themeMode === "light" ? "dark" : "system";
+    const reqSeq = ++themeSaveSeqRef.current;
+    setThemeMode(next);
+    if (isTauriRuntime()) {
+      void desktopApi
+        .setThemePreference(next)
+        .then(() => {
+          hasPersistedThemeSuccessRef.current = true;
+          confirmedThemeRef.current = next;
+        })
+        .catch((err) => {
+          if (themeSaveSeqRef.current !== reqSeq) return;
+          // 连续失败时始终回滚到最后一次真正落盘确认的主题，而非前一次未保存的乐观值
+          setThemeMode(confirmedThemeRef.current);
+          setActionError(`保存外观主题失败：${String(err)}`);
+        });
+    } else {
+      hasPersistedThemeSuccessRef.current = true;
+      confirmedThemeRef.current = next;
+    }
   };
 
   const themeTitle =
@@ -688,6 +897,206 @@ export function App() {
     }
   };
 
+  const checkForDesktopUpdate = useCallback(async (force: boolean) => {
+    if (checkingDesktopUpdateRef.current) return;
+    checkingDesktopUpdateRef.current = true;
+    const reqSeq = ++desktopCheckSeqRef.current;
+    setCheckingDesktopUpdate(true);
+    if (force) {
+      setDesktopUpdateError(null);
+      setDesktopUpdateApply(null);
+    }
+    try {
+      const res = await desktopApi.checkDesktopUpdate(force);
+      if (desktopCheckSeqRef.current !== reqSeq) return;
+      setDesktopUpdate(res);
+      setDesktopUpdateError(null);
+    } catch (err) {
+      if (desktopCheckSeqRef.current !== reqSeq) return;
+      if (force) {
+        setDesktopUpdateError(String(err));
+      }
+    } finally {
+      checkingDesktopUpdateRef.current = false;
+      if (desktopCheckSeqRef.current === reqSeq) {
+        setCheckingDesktopUpdate(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    void desktopApi
+      .getAppPreferences()
+      .then((prefs) => {
+        if (disposed) return;
+        const saved = prefs.theme_mode;
+        if (saved === "system" || saved === "light" || saved === "dark") {
+          // 独立更新已确认回滚基线，即使水合前用户已提前点过切换按钮，写失败时也能回滚到真实磁盘主题
+          if (!hasPersistedThemeSuccessRef.current) {
+            confirmedThemeRef.current = saved;
+          }
+          if (!userChangedThemeRef.current) {
+            setThemeMode(saved);
+          }
+        } else if (!userChangedThemeRef.current) {
+          const localSaved = localStorage.getItem("mgy-desktop-theme");
+          if (localSaved === "light" || localSaved === "dark") {
+            void desktopApi
+              .setThemePreference(localSaved)
+              .then(() => {
+                hasPersistedThemeSuccessRef.current = true;
+                confirmedThemeRef.current = localSaved;
+              })
+              .catch(() => {});
+          }
+        }
+      })
+      .catch(() => {});
+    void desktopApi
+      .getCachedDesktopUpdate()
+      .then((cached) => {
+        if (!disposed && cached) {
+          setDesktopUpdate(cached);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!disposed) {
+          void checkForDesktopUpdate(false);
+        }
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [checkForDesktopUpdate]);
+
+  // 当探测到的 mgy 丢失、路径变化或版本探针不再匹配时，立即清除安装就绪提示
+  useEffect(() => {
+    if (!mgyInstallNotice) return;
+    if (
+      !overview?.mgy_found ||
+      !overview.mgy_version ||
+      overview.mgy_version !== mgyInstallNotice.installedVersion ||
+      !sameBinaryPath(overview.mgy_path, mgyInstallNotice.targetPath)
+    ) {
+      setMgyInstallNotice(null);
+    }
+  }, [mgyInstallNotice, overview?.mgy_found, overview?.mgy_path, overview?.mgy_version]);
+
+  const runInstallOfficialMgy = async (): Promise<MgyInstallView> => {
+    if (
+      actionBusyRef.current ||
+      remoteOps.installing_mgy ||
+      remoteOps.updating_mgy ||
+      remoteOps.updating_desktop
+    ) {
+      throw new Error("当前已有操作正在执行，请稍候");
+    }
+    actionBusyRef.current = true;
+    setActiveOp("install_mgy");
+    setActionError(null);
+    setMgyInstallNotice(null);
+    setMgyDownloadProgress(null);
+    try {
+      const synced = await settingsQueue.drainPrefsForAdopt();
+      if (!synced) {
+        const msg = "未完成桌面端偏好草稿同步，为防覆盖已有设置已取消下载，请重试。";
+        setActionError(msg);
+        throw new Error(msg);
+      }
+      const res = await desktopApi.installOfficialMgy();
+      clearUpdateCache();
+      applyAdoptedSnapshotIdempotent({
+        prefs: res.adopted_prefs,
+        window_session: res.adopted_window_session,
+        write_gen: res.adopted_prefs_write_gen,
+        stage_gen: res.adopted_prefs_stage_gen,
+      });
+      const refreshed = await refreshOverview(false, false);
+      if (
+        refreshed?.mgy_found &&
+        refreshed.mgy_version &&
+        refreshed.mgy_version === res.installed_version &&
+        sameBinaryPath(refreshed.mgy_path, res.target_path)
+      ) {
+        setMgyInstallNotice({
+          targetPath: res.target_path,
+          installedVersion: res.installed_version,
+          message: res.message,
+        });
+      }
+      return res;
+    } catch (err) {
+      setActionError(String(err));
+      throw err;
+    } finally {
+      actionBusyRef.current = false;
+      setActiveOp(null);
+      setMgyDownloadProgress(null);
+    }
+  };
+
+  const runDesktopUpdateFlow = async (): Promise<DesktopUpdateApplyView> => {
+    const snap = desktopUpdateRef.current;
+    if (!snap || !snap.update_available || snap.check_id <= 0) {
+      throw new Error("尚未发现可用的桌面端更新，请先检查更新");
+    }
+    if (
+      actionBusyRef.current ||
+      remoteOps.installing_mgy ||
+      remoteOps.updating_mgy ||
+      remoteOps.updating_desktop
+    ) {
+      throw new Error("当前已有操作正在执行，请稍候");
+    }
+    actionBusyRef.current = true;
+    setActiveOp("update_desktop");
+    setActionError(null);
+    setDesktopUpdateApply(null);
+    setDesktopDownloadProgress(null);
+    let keepLockedForExit = false;
+    let invokedBackendApply = false;
+    try {
+      const readyForUpgrade = await settingsQueue.drainAllForUpgrade();
+      if (!readyForUpgrade) {
+        const msg =
+          "当前存在保存失败或尚未落盘的设置草稿，为防配置丢失已取消本次更新，请先修复或放弃失败设置后再试。";
+        setActionError(msg);
+        throw new Error(msg);
+      }
+      invokedBackendApply = true;
+      const res = await desktopApi.applyDesktopUpdate(snap.check_id, snap.release_tag);
+      setDesktopUpdateApply(res);
+      if (res.started) {
+        keepLockedForExit = true;
+      } else {
+        if (res.error_code === "check_invalidated") {
+          setDesktopUpdate(null);
+        }
+        const ops = await desktopApi.getActiveOps().catch(() => null);
+        reconcileCancelledDesktopQuitIfNeeded(ops?.last_cancelled_desktop_quit);
+        await settingsQueue.reconcileAfterExternalFlush().catch(() => {});
+      }
+      return res;
+    } catch (err) {
+      if (invokedBackendApply) {
+        const ops = await desktopApi.getActiveOps().catch(() => null);
+        reconcileCancelledDesktopQuitIfNeeded(ops?.last_cancelled_desktop_quit);
+        await settingsQueue.reconcileAfterExternalFlush().catch(() => {});
+      }
+      setActionError(String(err));
+      throw err;
+    } finally {
+      if (!keepLockedForExit) {
+        actionBusyRef.current = false;
+        setActiveOp(null);
+        setDesktopDownloadProgress(null);
+      }
+    }
+  };
+
   const switchTab = useCallback((next: TabId) => {
     setTab(next);
   }, []);
@@ -721,7 +1130,15 @@ export function App() {
     (overview?.gateway_online || overview?.control_endpoint_unavailable) &&
       overview.ownership === "running_external",
   );
-  const hasUpdateDot = Boolean(updateCheck?.update_available);
+  const hasUpdateDot = Boolean(
+    updateCheck?.update_available || desktopUpdate?.update_available,
+  );
+  const updateDotTitle =
+    updateCheck?.update_available && desktopUpdate?.update_available
+      ? "发现桌面端与 mgy 新版本"
+      : desktopUpdate?.update_available
+        ? "发现桌面端新版本"
+        : "发现 mgy 新版本";
   const effectivePendingRestart = Boolean(
     overview?.config_pending_restart || externalPendingRestart,
   );
@@ -789,7 +1206,7 @@ export function App() {
           >
             <Settings size={16} />
             <span>设置</span>
-            {hasUpdateDot && <span className="rail-update-dot" title="发现 mgy 新版本" />}
+            {hasUpdateDot && <span className="rail-update-dot" title={updateDotTitle} />}
           </button>
         </nav>
 
@@ -928,6 +1345,23 @@ export function App() {
             </div>
           )}
 
+          {mgyInstallNotice && (
+            <div className="banner banner-ok">
+              <div className="banner-body">
+                <div>
+                  <div className="banner-title">官方 mgy 已就绪</div>
+                  <div className="banner-desc">{mgyInstallNotice.message}</div>
+                </div>
+              </div>
+              <button
+                className="btn btn-sm btn-ghost"
+                onClick={() => setMgyInstallNotice(null)}
+              >
+                关闭
+              </button>
+            </div>
+          )}
+
           {actionError && (
             <div className="banner banner-danger">
               <div className="banner-body">
@@ -953,6 +1387,16 @@ export function App() {
               <OverviewPage
                 overview={overview}
                 busy={busy}
+                installingMgy={effectiveInstallingMgy}
+                mgyDownloadProgress={effectiveInstallingMgy ? mgyDownloadProgress : null}
+                desktopUpdate={
+                  desktopUpdate?.update_available &&
+                  dismissedDesktopTag !== desktopUpdate.release_tag
+                    ? desktopUpdate
+                    : null
+                }
+                onDismissDesktopUpdate={(tag) => setDismissedDesktopTag(tag)}
+                onInstallMgy={() => void runInstallOfficialMgy().catch(() => {})}
                 onTakeover={() => void runAction("takeover", desktopApi.takeoverExternalGateway)}
                 onUninstallService={() => void handleUninstallService()}
                 onGoToSettings={handleGoToSettings}
@@ -997,13 +1441,28 @@ export function App() {
               <SettingsPage
                 overview={overview}
                 busy={busy}
+                installingMgy={effectiveInstallingMgy}
+                updatingMgy={effectiveUpdatingMgy}
+                applyingDesktopUpdate={effectiveUpdatingDesktop}
+                mgyDownloadProgress={effectiveInstallingMgy ? mgyDownloadProgress : null}
+                desktopDownloadProgress={
+                  effectiveUpdatingDesktop ? desktopDownloadProgress : null
+                }
                 settingsQueue={settingsQueue}
+                appVersion={appVersion}
+                desktopUpdate={desktopUpdate}
+                checkingDesktopUpdate={checkingDesktopUpdate}
+                desktopUpdateError={desktopUpdateError}
+                desktopUpdateApply={desktopUpdateApply}
                 updateCheck={updateCheck}
                 updateCheckedAt={updateCheckedAt}
                 checkingUpdate={checkingUpdate}
                 updateCheckError={updateCheckError}
                 autoCheckNonce={settingsCheckNonce}
                 pendingRestart={effectivePendingRestart}
+                onCheckDesktopUpdate={(force) => void checkForDesktopUpdate(force)}
+                onApplyDesktopUpdate={() => runDesktopUpdateFlow()}
+                onInstallMgy={() => runInstallOfficialMgy()}
                 onCheckUpdate={(force) => void checkForMgyUpdate(force)}
                 onApplyUpdate={() => runUpdateFlow()}
                 onClearUpdateCache={clearUpdateCache}

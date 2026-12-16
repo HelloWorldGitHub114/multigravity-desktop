@@ -493,12 +493,17 @@ export class SettingsSaveQueue {
       return Promise.resolve(this.lastHydratedView);
     }
     if (!this.hydratePromise) {
+      const preHydratePrefsRev = this.prefsPersistRev;
       const req = desktopApi.getStagedSettings().then(
         (staged) => {
-          this.mergeStagedFromNative(staged, false);
+          const effectiveStaged =
+            this.prefsPersistRev !== preHydratePrefsRev
+              ? { ...staged, prefs: null, prefs_error: null }
+              : staged;
+          this.mergeStagedFromNative(effectiveStaged, false);
           this.hydrated = true;
-          this.lastHydratedView = staged;
-          return staged;
+          this.lastHydratedView = effectiveStaged;
+          return effectiveStaged;
         },
         (err) => {
           if (this.hydratePromise === req) {
@@ -1433,6 +1438,10 @@ export class SettingsSaveQueue {
             const keepPending =
               this.pendingPrefs !== null &&
               this.pendingPrefsGen > this.prefsRetiredUpToGen;
+            // 若旧请求失败前用户已提交更新代际的完整偏好快照，直接跳过旧错误继续尝试提交最新快照
+            if (keepPending && this.pendingPrefsGen > currentGen) {
+              continue;
+            }
             const pendingSnap = keepPending
               ? { prefs: this.pendingPrefs, gen: this.pendingPrefsGen }
               : { prefs: null, gen: 0 };
@@ -1563,5 +1572,103 @@ export class SettingsSaveQueue {
     }
 
     return this.syncStagedNow();
+  }
+
+  /** 桌面端自更新前要求全部草稿真实落盘成功（区别于普通关窗允许后端暂存失败草稿），避免带错误配置下载整个更新包 */
+  async drainAllForUpgrade(): Promise<boolean> {
+    const handedOff = await this.drainAll();
+    if (!handedOff) return false;
+    return (
+      this.failedEnvPatch === null &&
+      this.failedPrefs === null &&
+      this.pendingEnvPatch === null &&
+      this.pendingPrefs === null &&
+      !this.envSaving &&
+      !this.prefsSaving &&
+      !this.hasDebouncedEnv() &&
+      !this.hasDebouncedPort() &&
+      !this.hasDebouncedPrefs()
+    );
+  }
+
+  /** 官方 mgy 安装前排空在途偏好写入，并确保未落盘的非路径偏好变更已同步给后端以便合并保留 */
+  async drainPrefsForAdopt(): Promise<boolean> {
+    if (this.discardInProgress) {
+      await this.discardInProgress.catch(() => {});
+    }
+    if (this.prefsTimer !== null) {
+      window.clearTimeout(this.prefsTimer);
+      this.prefsTimer = null;
+    }
+    if (this.debouncedPrefs) {
+      const p = this.debouncedPrefs;
+      const g = this.debouncedPrefsGen;
+      this.debouncedPrefs = null;
+      this.debouncedPrefsGen = 0;
+      void this.enqueuePrefs(p, g).catch(() => {});
+    }
+    if (this.prefsSaving || this.pendingPrefs) {
+      await this.prefsLoopPromise.catch(() => {});
+    }
+    try {
+      await this.ensureHydrated();
+    } catch {
+      return false;
+    }
+    for (let round = 0; round < 6; round += 1) {
+      const outcome = await this.syncStagedPrefs();
+      if (outcome === "error") return false;
+      if (outcome === "synced" && this.ackedPrefsStageGen === this.prefsStageGen) {
+        return true;
+      }
+    }
+    return this.ackedPrefsStageGen === this.prefsStageGen;
+  }
+
+  /** 桌面端自更新回滚后从后端重新对账已落盘与剩余暂存草稿；若当前处于编号退出冻结则不越权劫持他方 req_id（由对应 mgy-quit-blocked 事件精准解冻） */
+  async reconcileAfterExternalFlush(): Promise<void> {
+    if (this.frozenForQuit) {
+      return;
+    }
+    await this.reconcileAfterQuitBlocked({
+      req_id: 0,
+      phase: "native_flush_failed",
+      reason: "",
+    });
+  }
+
+  /** 后端完成官方 mgy 路径接管后，清理残留旧偏好草稿与失败态，并将 `prefsSaveSeq` 与后端代际精确对齐 */
+  reconcileExternalPrefs(
+    saved: AppPreferences,
+    adoptedWriteGen: number,
+    adoptedStageGen: number,
+  ) {
+    if (this.prefsTimer !== null) {
+      window.clearTimeout(this.prefsTimer);
+      this.prefsTimer = null;
+    }
+    this.debouncedPrefs = null;
+    this.debouncedPrefsGen = 0;
+    this.pendingPrefs = null;
+    this.pendingPrefsGen = 0;
+    this.failedPrefs = null;
+    this.failedPrefsGen = 0;
+    this.prefsError = null;
+    this.prefsSaveState = "idle";
+    // 对齐实际发往 IPC 的 prefsSaveSeq 与 prefsStageGen，确保接管后的第一次偏好保存不会被误判为过期请求
+    this.prefsSaveSeq = Math.max(this.prefsSaveSeq, adoptedWriteGen);
+    this.prefsWriteGen = Math.max(this.prefsWriteGen, adoptedWriteGen);
+    this.prefsStageGen = Math.max(this.prefsStageGen, adoptedStageGen);
+    this.prefsRetiredUpToGen = Math.max(this.prefsRetiredUpToGen, this.prefsWriteGen);
+    this.prefsPersistRev += 1;
+    this.prefsFailedEpoch += 1;
+    this.ackedPrefsStageGen = this.prefsStageGen;
+    this.lastHydratedView = {
+      ...this.lastHydratedView,
+      prefs: null,
+      prefs_error: null,
+    };
+    this.emit();
+    this.callbacks.onPrefsSaved(saved, true);
   }
 }

@@ -4,9 +4,14 @@ import { desktopApi } from "../lib/api";
 import type { SettingsQueueSnapshot, SettingsSaveQueue } from "../lib/settingsQueue";
 import type {
   AppPreferences,
+  DesktopUpdateApplyView,
+  DesktopUpdateCheckView,
+  DownloadProgressPayload,
   EnvSettings,
   EnvSettingsPatch,
   GatewayOverview,
+  MgyInstallView,
+  ProxyMode,
   UpdateApplyView,
   UpdateCheckView,
 } from "../lib/types";
@@ -14,13 +19,26 @@ import type {
 interface Props {
   overview: GatewayOverview | null;
   busy: boolean;
+  installingMgy: boolean;
+  updatingMgy: boolean;
+  applyingDesktopUpdate: boolean;
+  mgyDownloadProgress: DownloadProgressPayload | null;
+  desktopDownloadProgress: DownloadProgressPayload | null;
   settingsQueue: SettingsSaveQueue;
+  appVersion: string;
+  desktopUpdate: DesktopUpdateCheckView | null;
+  checkingDesktopUpdate: boolean;
+  desktopUpdateError: string | null;
+  desktopUpdateApply: DesktopUpdateApplyView | null;
   updateCheck: UpdateCheckView | null;
   updateCheckedAt: number;
   checkingUpdate: boolean;
   updateCheckError: string | null;
   autoCheckNonce: number;
   pendingRestart: boolean;
+  onCheckDesktopUpdate: (force: boolean) => void;
+  onApplyDesktopUpdate: () => Promise<DesktopUpdateApplyView>;
+  onInstallMgy: () => Promise<MgyInstallView>;
   onCheckUpdate: (force: boolean) => void;
   onApplyUpdate: () => Promise<UpdateApplyView>;
   onClearUpdateCache: () => void;
@@ -30,6 +48,11 @@ interface Props {
 }
 
 const LOG_LEVELS = ["debug", "info", "warn", "error"] as const;
+const PROXY_MODES: ReadonlyArray<{ value: ProxyMode; label: string }> = [
+  { value: "direct", label: "直连" },
+  { value: "system", label: "系统代理" },
+  { value: "custom", label: "自定义代理" },
+];
 
 function applyEnvOverlay(
   base: EnvSettings,
@@ -70,16 +93,63 @@ function formatInstallSourceLabel(src: string): string {
   }
 }
 
+function formatDesktopInstallModeLabel(mode: string): string {
+  switch (mode) {
+    case "windows_installer":
+      return "Windows 安装版";
+    case "windows_portable":
+      return "Windows 便携版";
+    case "macos_bundle":
+      return "macOS";
+    case "linux_source":
+      return "Linux";
+    case "dev":
+      return "开发构建";
+    default:
+      return mode || "未知";
+  }
+}
+
+function formatDownloadStatusLine(
+  progress: DownloadProgressPayload | null,
+  subject: string,
+): string {
+  if (!progress) return `正在下载并校验${subject}…`;
+  if (progress.phase === "fetching_meta") return `正在查询${subject}最新版本信息…`;
+  if (progress.phase === "verifying") return `正在校验${subject} SHA-256…`;
+  if (progress.phase === "extracting") return `正在解压并验证${subject}…`;
+  const mb = (progress.downloaded_bytes / (1024 * 1024)).toFixed(1);
+  if (progress.total_bytes && progress.total_bytes > 0) {
+    const totalMb = (progress.total_bytes / (1024 * 1024)).toFixed(1);
+    const pct = Math.min(100, Math.round((progress.downloaded_bytes / progress.total_bytes) * 100));
+    return `正在下载${subject}（${mb} / ${totalMb} MB · ${pct}%）…`;
+  }
+  return `正在下载${subject}（${mb} MB）…`;
+}
+
 export function SettingsPage({
   overview,
   busy,
+  installingMgy,
+  updatingMgy,
+  applyingDesktopUpdate,
+  mgyDownloadProgress,
+  desktopDownloadProgress,
   settingsQueue,
+  appVersion,
+  desktopUpdate,
+  checkingDesktopUpdate,
+  desktopUpdateError,
+  desktopUpdateApply,
   updateCheck,
   updateCheckedAt,
   checkingUpdate,
   updateCheckError,
   autoCheckNonce,
   pendingRestart,
+  onCheckDesktopUpdate,
+  onApplyDesktopUpdate,
+  onInstallMgy,
   onCheckUpdate,
   onApplyUpdate,
   onClearUpdateCache,
@@ -119,6 +189,7 @@ export function SettingsPage({
   const lastDiscardSeqRef = useRef<number>(settingsQueue.getSnapshot().discardCompletedSeq);
   const loadSeqRef = useRef<number>(0);
   const prefsLatestRef = useRef<AppPreferences | null>(null);
+  const lastSavedCustomProxyRef = useRef<string | null>(null);
   const prevCustomPathRef = useRef<string | null>(null);
   const overviewPathRef = useRef<string>("");
   const overviewVersionRef = useRef<string>("");
@@ -158,6 +229,7 @@ export function SettingsPage({
       }
     });
     onRegisterPrefsSync((saved, isLatest) => {
+      lastSavedCustomProxyRef.current = saved.custom_proxy_url ?? null;
       if (isLatest) {
         setPrefs(saved);
         prefsLatestRef.current = saved;
@@ -249,6 +321,7 @@ export function SettingsPage({
     let needRetryPrefs = false;
     if (prefsRes.status === "fulfilled") {
       if (settingsQueue.getPrefsPersistRev() === startPrefsRev) {
+        lastSavedCustomProxyRef.current = prefsRes.value.custom_proxy_url ?? null;
         const effectivePrefs = settingsQueue.getUnsavedPrefs() ?? prefsRes.value;
         setPrefs(effectivePrefs);
         prefsLatestRef.current = effectivePrefs;
@@ -544,6 +617,9 @@ export function SettingsPage({
       ? applyOutcome.view
       : null;
   const prefsBusy = queueState.prefsSaveState === "saving";
+  const effectiveApplyingUpdate = applyingUpdate || updatingMgy;
+  const customProxyMissing =
+    (prefs?.proxy_mode || "system") === "custom" && !(prefs?.custom_proxy_url ?? "").trim();
 
   const renderUpdateRow = () => {
     const releaseUrl =
@@ -559,19 +635,57 @@ export function SettingsPage({
     const pkgCommand =
       applyResult?.upgrade_command || updateCheck?.upgrade_command || "";
 
-    if (!overview?.mgy_found) {
+    if (!overview) {
       return (
         <div className="form-row">
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              fontSize: 12.5,
+              color: "var(--text-secondary)",
+            }}
+          >
+            <Loader2 size={13} className="spin" />
+            <span>正在检测本机官方 mgy 状态…</span>
+          </div>
+        </div>
+      );
+    }
+
+    if (!overview.mgy_found) {
+      return (
+        <div className="form-row" style={{ flexWrap: "wrap" }}>
           <div className="form-row-copy">
             <div className="form-label">官方 mgy 版本</div>
-            <div className="form-desc">请先指定有效的 mgy 程序路径</div>
+            <div className="form-desc">
+              {installingMgy
+                ? formatDownloadStatusLine(mgyDownloadProgress, "官方 mgy")
+                : "未检测到本机 mgy，可直接一键下载或手动指定路径"}
+            </div>
           </div>
-          <button
-            className="btn-link"
-            onClick={() => desktopApi.openExternalUrl(releaseUrl)}
-          >
-            下载最新版
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <button
+              className="btn-link"
+              disabled={installingMgy}
+              onClick={() => desktopApi.openExternalUrl(releaseUrl)}
+            >
+              手动下载
+            </button>
+            <button
+              className="btn btn-sm btn-primary"
+              disabled={busy || prefsBusy || editLocked}
+              onClick={() => void onInstallMgy().catch(() => {})}
+            >
+              {installingMgy ? (
+                <Loader2 size={13} className="spin" />
+              ) : (
+                <Download size={13} />
+              )}
+              {installingMgy ? "下载中…" : "一键下载官方 mgy"}
+            </button>
+          </div>
         </div>
       );
     }
@@ -593,7 +707,7 @@ export function SettingsPage({
       );
     }
 
-    if (applyingUpdate) {
+    if (effectiveApplyingUpdate) {
       return (
         <div className="form-row">
           <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
@@ -807,7 +921,213 @@ export function SettingsPage({
 
   const combinedError = error || queueState.prefsError || queueState.envError;
   const discardingBusy = queueState.discarding || reloadingAfterDiscard;
-  const editLocked = !stagedHydrated || discardingBusy || queueState.frozenForQuit;
+  const editLocked =
+    !stagedHydrated ||
+    discardingBusy ||
+    queueState.frozenForQuit ||
+    installingMgy ||
+    updatingMgy ||
+    applyingDesktopUpdate;
+
+  const renderDesktopUpdateRow = () => {
+    const releaseUrl =
+      desktopUpdate?.release_url ||
+      "https://github.com/HelloWorldGitHub114/multigravity-desktop/releases/latest";
+
+    if (applyingDesktopUpdate) {
+      return (
+        <div className="form-row">
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
+            <Loader2 size={14} className="spin" style={{ color: "var(--accent)" }} />
+            <span>{formatDownloadStatusLine(desktopDownloadProgress, "桌面端更新包")}</span>
+          </div>
+        </div>
+      );
+    }
+
+    if (desktopUpdateApply?.started) {
+      return (
+        <div className="form-row" style={{ background: "var(--ok-soft)" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12.5 }}>
+            <Check size={14} style={{ color: "var(--ok)", flexShrink: 0 }} />
+            <span>{desktopUpdateApply.message}</span>
+          </div>
+        </div>
+      );
+    }
+
+    if (desktopUpdateApply && !desktopUpdateApply.started) {
+      const isInvalidated = desktopUpdateApply.error_code === "check_invalidated";
+      return (
+        <div
+          className="form-row"
+          style={{
+            background: isInvalidated ? "var(--warn-soft)" : "var(--danger-soft)",
+            flexWrap: "wrap",
+          }}
+        >
+          <span style={{ fontSize: 12.5, flex: 1 }}>{desktopUpdateApply.message}</span>
+          <button
+            className="btn btn-sm"
+            disabled={checkingDesktopUpdate || busy}
+            onClick={() => onCheckDesktopUpdate(true)}
+          >
+            重新检查
+          </button>
+        </div>
+      );
+    }
+
+    if (checkingDesktopUpdate) {
+      return (
+        <div className="form-row">
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              fontSize: 12.5,
+              color: "var(--text-secondary)",
+            }}
+          >
+            <Loader2 size={13} className="spin" />
+            <span>正在检查桌面端更新…</span>
+          </div>
+        </div>
+      );
+    }
+
+    if (desktopUpdateError) {
+      return (
+        <div className="form-row" style={{ background: "var(--danger-soft)", flexWrap: "wrap" }}>
+          <span style={{ fontSize: 12.5, flex: 1 }}>
+            检查桌面端更新失败：{desktopUpdateError}
+          </span>
+          <button
+            className="btn btn-sm"
+            onClick={() => onCheckDesktopUpdate(true)}
+          >
+            重试
+          </button>
+        </div>
+      );
+    }
+
+    if (desktopUpdate?.update_available) {
+      const modeLabel = formatDesktopInstallModeLabel(desktopUpdate.install_mode);
+      const applyBtnText =
+        desktopUpdate.install_mode === "windows_installer"
+          ? `下载并安装 v${desktopUpdate.latest_version}`
+          : `一键更新到 v${desktopUpdate.latest_version}`;
+      return (
+        <div className="kv-row" style={{ display: "block" }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+            }}
+          >
+            <div className="form-row-copy">
+              <div className="form-label">
+                发现桌面端新版本 v{desktopUpdate.latest_version}
+              </div>
+              <div className="form-desc">
+                当前版本 v{desktopUpdate.current_version} · {modeLabel}
+              </div>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <button
+                className="btn-link"
+                onClick={() => desktopApi.openExternalUrl(releaseUrl)}
+              >
+                更新说明
+              </button>
+              {desktopUpdate.can_self_update ? (
+                <button
+                  className="btn btn-sm btn-primary"
+                  disabled={busy || prefsBusy || editLocked}
+                  onClick={() => void onApplyDesktopUpdate().catch(() => {})}
+                >
+                  <Download size={13} />
+                  {applyBtnText}
+                </button>
+              ) : (
+                <button
+                  className="btn btn-sm btn-primary"
+                  onClick={() => desktopApi.openExternalUrl(releaseUrl)}
+                >
+                  <Download size={13} />
+                  前往下载
+                </button>
+              )}
+            </div>
+          </div>
+          {desktopUpdate.release_notes && (
+            <div
+              className="form-desc"
+              style={{
+                marginTop: 8,
+                whiteSpace: "pre-wrap",
+                lineHeight: 1.5,
+                maxHeight: 96,
+                overflowY: "auto",
+              }}
+            >
+              {desktopUpdate.release_notes}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (desktopUpdate?.up_to_date) {
+      const timeLabel = desktopUpdate.checked_at_ms
+        ? new Date(desktopUpdate.checked_at_ms).toLocaleTimeString("zh-CN", {
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: false,
+          })
+        : "";
+      return (
+        <div className="form-row">
+          <div className="form-row-copy">
+            <div className="form-label">桌面端版本</div>
+            <div className="form-desc">
+              已是最新版本 v{desktopUpdate.current_version} ·{" "}
+              {formatDesktopInstallModeLabel(desktopUpdate.install_mode)}
+              {timeLabel ? ` · ${timeLabel} 检查` : ""}
+            </div>
+          </div>
+          <button
+            className="btn btn-sm"
+            disabled={checkingDesktopUpdate}
+            onClick={() => onCheckDesktopUpdate(true)}
+          >
+            重新检查
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <div className="form-row">
+        <div className="form-row-copy">
+          <div className="form-label">桌面端版本</div>
+          <div className="form-desc">当前版本 v{appVersion}</div>
+        </div>
+        <button
+          className="btn btn-sm"
+          disabled={checkingDesktopUpdate}
+          onClick={() => onCheckDesktopUpdate(true)}
+        >
+          检查更新
+        </button>
+      </div>
+    );
+  };
 
   return (
     <div>
@@ -837,14 +1157,24 @@ export function SettingsPage({
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <button
                 className="btn btn-sm btn-ghost"
-                disabled={discardingBusy || queueState.frozenForQuit}
+                disabled={
+                  discardingBusy ||
+                  queueState.frozenForQuit ||
+                  installingMgy ||
+                  applyingDesktopUpdate
+                }
                 onClick={() => void handleDiscardFailedDrafts()}
               >
                 {discardingBusy ? "正在放弃…" : "放弃未保存更改"}
               </button>
               <button
                 className="btn btn-sm"
-                disabled={discardingBusy || queueState.frozenForQuit}
+                disabled={
+                  discardingBusy ||
+                  queueState.frozenForQuit ||
+                  installingMgy ||
+                  applyingDesktopUpdate
+                }
                 onClick={() => {
                   if (queueState.hasFailedPrefs) {
                     void settingsQueue.retryPrefsSave().catch(() => {});
@@ -968,11 +1298,121 @@ export function SettingsPage({
                 <input
                   className="input mono"
                   style={{ width: 270 }}
-                  disabled={busy || applyingUpdate || editLocked}
+                  disabled={busy || effectiveApplyingUpdate || installingMgy || editLocked}
                   placeholder={overview?.mgy_path || "留空自动探测"}
                   value={prefs.mgy_path ?? ""}
                   onChange={(e) =>
-                    commitPrefs({ ...prefs, mgy_path: e.target.value || null }, 500)
+                    commitPrefs(
+                      { ...(prefsLatestRef.current ?? prefs), mgy_path: e.target.value || null },
+                      500,
+                    )
+                  }
+                  onBlur={() => {
+                    if (settingsQueue.hasDebouncedPrefs() && prefsLatestRef.current) {
+                      commitPrefs(prefsLatestRef.current, 0);
+                    }
+                  }}
+                />
+              </div>
+
+              <div className="form-row">
+                <div className="form-row-copy">
+                  <div className="form-label">网络代理</div>
+                  <div className="form-desc">
+                    用于桌面端更新与一键下载官方 mgy（自定义与系统代理同步透传给 mgy 更新）
+                  </div>
+                </div>
+                <div className="seg-ctrl" role="group" aria-label="网络代理">
+                  {PROXY_MODES.map((opt) => {
+                    const activeMode = prefs.proxy_mode || "system";
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        disabled={busy || effectiveApplyingUpdate || installingMgy || editLocked}
+                        className={`seg-opt ${activeMode === opt.value ? "active" : ""}`}
+                        onClick={() => {
+                          const cur = prefsLatestRef.current ?? prefs;
+                          const nextPrefs: AppPreferences = {
+                            ...cur,
+                            proxy_mode: opt.value,
+                          };
+                          // 切离自定义代理模式时，若代理地址尚未保存成功或处于失败态，自动还原为上次已保存的有效地址，防止隐藏的非法输入阻断后续保存
+                          if (
+                            opt.value !== "custom" &&
+                            (queueState.hasFailedPrefs ||
+                              (cur.custom_proxy_url ?? null) !== lastSavedCustomProxyRef.current)
+                          ) {
+                            nextPrefs.custom_proxy_url = lastSavedCustomProxyRef.current;
+                          }
+                          commitPrefs(nextPrefs);
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {(prefs.proxy_mode || "system") === "custom" && (
+                <div className="form-row">
+                  <div className="form-row-copy">
+                    <div className="form-label">自定义代理地址</div>
+                    <div
+                      className="form-desc"
+                      style={customProxyMissing ? { color: "var(--warn)" } : undefined}
+                    >
+                      {customProxyMissing
+                        ? "请填写 HTTP 代理地址（例如 http://127.0.0.1:7890），留空时无法检查或下载更新"
+                        : "支持 HTTP 代理（自动转发 HTTPS 流量），例如 http://127.0.0.1:7890"}
+                    </div>
+                  </div>
+                  <input
+                    className="input mono"
+                    style={{ width: 270 }}
+                    disabled={busy || effectiveApplyingUpdate || installingMgy || editLocked}
+                    placeholder="http://127.0.0.1:7890"
+                    value={prefs.custom_proxy_url ?? ""}
+                    onChange={(e) =>
+                      commitPrefs(
+                        {
+                          ...(prefsLatestRef.current ?? prefs),
+                          custom_proxy_url: e.target.value || null,
+                        },
+                        500,
+                      )
+                    }
+                    onBlur={() => {
+                      if (settingsQueue.hasDebouncedPrefs() && prefsLatestRef.current) {
+                        commitPrefs(prefsLatestRef.current, 0);
+                      }
+                    }}
+                  />
+                </div>
+              )}
+
+              <div className="form-row">
+                <div className="form-row-copy">
+                  <div className="form-label">GitHub 镜像加速源</div>
+                  <div className="form-desc">
+                    可选，加速下载官方 mgy 与桌面端更新（仍强制校验 SHA-256）
+                  </div>
+                </div>
+                <input
+                  className="input mono"
+                  style={{ width: 270 }}
+                  disabled={busy || effectiveApplyingUpdate || installingMgy || editLocked}
+                  placeholder="留空直连，如 https://gh-proxy.com/"
+                  value={prefs.github_mirror_url ?? ""}
+                  onChange={(e) =>
+                    commitPrefs(
+                      {
+                        ...(prefsLatestRef.current ?? prefs),
+                        github_mirror_url: e.target.value || null,
+                      },
+                      500,
+                    )
                   }
                   onBlur={() => {
                     if (settingsQueue.hasDebouncedPrefs() && prefsLatestRef.current) {
@@ -984,6 +1424,7 @@ export function SettingsPage({
             </>
           )}
 
+          {renderDesktopUpdateRow()}
           {renderUpdateRow()}
         </div>
       </div>

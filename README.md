@@ -20,18 +20,19 @@
 - **运行总览与多端点直达**：实时查看本地网关、上游 Antigravity 连接、E2EE 加密与已配对设备数，提供本机 / 中继 / 局域网地址一键复制与打开，以及 `mgy` 程序、数据目录、`.env` 配置文件的一键定位。
 - **高清扫码配对与实时回执**：通过 `mgy pair --json` 在内存中生成一次性高清二维码，并后台等待手机端扫码回执（`mgy pair --wait-session`），刷新或切页自动取消旧等待。
 - **在线 / 离线设备管理**：无论网关处于运行还是停止状态，都可直接查看已授权设备列表、吊销单台设备或一键清空全部设备。
-- **官方 `mgy` 一键检查与更新**：支持直接检测官方 Releases 新版本；独立安装版可在应用内自动执行「停止网关 → SHA-256 校验替换 → 重新拉起」，Winget / Homebrew 安装版直接给出精确升级命令。
-- **实时脱敏日志与白名单 `.env` 编辑**：实时流式查看受管网关日志（支持级别筛选、搜索、向上滚自动暂停、一键复制脱敏日志）；设置页采用白名单原子写回 `.env`，完整保留原文件注释与自定义环境变量，并支持跟随系统 / 浅色 / 深色三档外观切换。
+- **官方 `mgy` 一键下载与更新管理**：尚未安装 `mgy` 时可在界面内直接从官方 Releases 下载并校验 SHA-256 落盘（Windows 正式发行版在可写目录优先放在程序同目录，只读安装目录、开发构建及 macOS / Linux 统一存放在 `~/.multigravity/bin`）；已安装独立版支持应用内自动执行「停止网关 → SHA-256 校验替换 → 重新拉起」，Winget / Homebrew 安装版直接给出精确升级命令。
+- **桌面端自身检查与双形态更新**：支持自动与手动检测本仓库 GitHub Releases 新版本（获取到 Release Notes 时同步展示更新说明）；Windows 安装版可校验 SHA-256 后拉起覆盖安装，Windows 便携版支持单文件原地热替换并自动重启，macOS / Linux 提供新版提醒与一键跳转下载。
+- **网络代理与 GitHub 镜像加速**：内置「直连 / 系统代理 / 自定义代理」三档网络模式（默认自动读取环境变量与 Windows 系统代理）以及可选的 GitHub 镜像加速源前缀，覆盖桌面端更新检查/下载与官方 `mgy` 一键下载，全程保持强制 SHA-256 校验；自定义代理与系统代理环境变量也会透传给已有 `mgy` 原地更新（已有 `mgy` 在无环境变量时的代理探测行为由官方 CLI 决定）。
+- **实时脱敏日志与白名单 `.env` 编辑**：实时流式查看受管网关日志（支持级别筛选、搜索、向上滚自动暂停、一键复制脱敏日志）；设置页采用白名单原子写回 `.env`，完整保留原文件注释与自定义环境变量，并支持跟随系统 / 浅色 / 深色三档外观持久化切换。
 
 ## 快速开始
 
-1. 先安装官方 [`mgy`](https://github.com/GHSaiMo/antigravity-mobile/releases/latest)（支持独立可执行文件、Winget 或 Homebrew；建议 `v1.3.3` 及以上以体验全部 CLI v1 能力）。
-2. 前往本仓库 [Releases](https://github.com/HelloWorldGitHub114/multigravity-desktop/releases) 下载对应平台的压缩包或安装包并运行。
-3. 程序会自动探测同目录、`PATH` 及常见安装路径下的 `mgy`；若放在自定义目录，在「设置 → `mgy` 程序路径」填入即可。
+1. 前往本仓库 [Releases](https://github.com/HelloWorldGitHub114/multigravity-desktop/releases) 下载对应平台的压缩包或安装包并运行。
+2. 若本机已安装官方 [`mgy`](https://github.com/GHSaiMo/antigravity-mobile/releases/latest)（支持独立可执行文件、Winget 或 Homebrew；建议 `v1.3.3` 及以上），程序会自动探测同目录、`PATH` 与常见安装路径；若尚未安装，直接点击界面里的 **「一键下载官方 mgy」** 即可自动拉取并完成校验，也可在「设置 → `mgy` 程序路径」手动指定。
 
 ### 平台支持说明
 
-- **Windows (x64)**：完整支持，提供便携 `.zip` 与 NSIS 安装包（支持无黑框托管、Job Object 防孤儿进程、单实例唤醒、多 DPI 图标与注册表开机自启）。
+- **Windows (x64)**：完整支持，提供便携 `.zip` 与 NSIS 安装包（支持无黑框托管、Job Object 防孤儿进程、单实例唤醒、多 DPI 图标、注册表开机自启、同目录 `webview-data` 缓存收拢并在只读目录回退至 `~/.multigravity/desktop-webview`，以及安装版/便携版应用内一键自更新）。桌面端偏好统一存放在当前用户 `~/.multigravity/multigravity-desktop.json`，与官方 `mgy` 数据目录保持一致。
 - **macOS (Apple Silicon)**：提供 `.dmg` 安装包（支持原生红绿灯融合标题栏、单实例唤醒与 `LaunchAgents` 开机自启）。因开源项目未使用付费 Apple Developer 证书公证，首次拖入「应用程序」后若系统提示无法验证开发者，在终端执行一次以下命令即可放行：
   ```bash
   xattr -cr /Applications/"Multigravity Desktop.app"

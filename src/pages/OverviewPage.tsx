@@ -1,17 +1,20 @@
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   Copy,
+  Download,
   ExternalLink,
   FileCode2,
   Folder,
   FolderOpen,
   Globe,
   Laptop,
+  Loader2,
   Lock,
   Network,
   Package,
@@ -22,15 +25,42 @@ import {
   WifiOff,
 } from "lucide-react";
 import { desktopApi } from "../lib/api";
-import type { GatewayOverview, LanAddressInfo } from "../lib/types";
+import type {
+  DesktopUpdateCheckView,
+  DownloadProgressPayload,
+  GatewayOverview,
+  LanAddressInfo,
+} from "../lib/types";
 
 interface Props {
   overview: GatewayOverview | null;
   busy: boolean;
+  installingMgy: boolean;
+  mgyDownloadProgress: DownloadProgressPayload | null;
+  desktopUpdate: DesktopUpdateCheckView | null;
+  onDismissDesktopUpdate: (tag: string) => void;
+  onInstallMgy: () => void;
   onTakeover: () => void;
   onUninstallService: () => void;
   onGoToSettings: (autoCheck?: boolean) => void;
   onGoToDevices: () => void;
+}
+
+function formatDownloadProgressText(
+  progress: DownloadProgressPayload | null,
+  fallback: string,
+): string {
+  if (!progress) return fallback;
+  if (progress.phase === "fetching_meta") return "正在获取版本信息…";
+  if (progress.phase === "verifying") return "正在校验 SHA-256…";
+  if (progress.phase === "extracting") return "正在解压并验证…";
+  const mb = (progress.downloaded_bytes / (1024 * 1024)).toFixed(1);
+  if (progress.total_bytes && progress.total_bytes > 0) {
+    const totalMb = (progress.total_bytes / (1024 * 1024)).toFixed(1);
+    const pct = Math.min(100, Math.round((progress.downloaded_bytes / progress.total_bytes) * 100));
+    return `下载中 ${mb}/${totalMb} MB (${pct}%)`;
+  }
+  return `下载中 ${mb} MB…`;
 }
 
 function formatInstallSourceLabel(src: string): string {
@@ -76,6 +106,11 @@ function formatInterfaceLabel(name: string): string {
 export function OverviewPage({
   overview,
   busy,
+  installingMgy,
+  mgyDownloadProgress,
+  desktopUpdate,
+  onDismissDesktopUpdate,
+  onInstallMgy,
   onTakeover,
   onUninstallService,
   onGoToSettings,
@@ -167,6 +202,39 @@ export function OverviewPage({
 
   return (
     <div>
+      {desktopUpdate?.update_available && (
+        <div className="banner">
+          <div className="banner-body">
+            <ArrowUpCircle
+              size={16}
+              style={{ color: "var(--accent)", flexShrink: 0, marginTop: 1 }}
+            />
+            <div>
+              <div className="banner-title">
+                发现桌面端新版本 v{desktopUpdate.latest_version}
+              </div>
+              <div className="banner-desc">
+                当前版本 v{desktopUpdate.current_version}，可前往「设置」查看更新说明并升级。
+              </div>
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
+            <button
+              className="btn btn-sm btn-primary"
+              onClick={() => onGoToSettings(false)}
+            >
+              前往更新
+            </button>
+            <button
+              className="btn btn-sm btn-ghost"
+              onClick={() => onDismissDesktopUpdate(desktopUpdate.release_tag)}
+            >
+              稍后
+            </button>
+          </div>
+        </div>
+      )}
+
       {!overview.mgy_found && (
         <div className="banner banner-danger">
           <div className="banner-body">
@@ -177,13 +245,33 @@ export function OverviewPage({
             <div>
               <div className="banner-title">未找到官方 mgy 可执行文件</div>
               <div className="banner-desc">
-                请先在「设置」中指定本机 mgy 路径，或从官方 Releases 下载后放入程序同目录。
+                可直接一键从官方 GitHub Releases 下载并校验 SHA-256，或前往「设置」手动指定本机路径。
               </div>
             </div>
           </div>
-          <button className="btn btn-sm" onClick={() => onGoToSettings(false)}>
-            前往设置
-          </button>
+          <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
+            <button
+              className="btn btn-sm btn-primary"
+              disabled={busy}
+              onClick={onInstallMgy}
+            >
+              {installingMgy ? (
+                <Loader2 size={13} className="spin" />
+              ) : (
+                <Download size={13} />
+              )}
+              {installingMgy
+                ? formatDownloadProgressText(mgyDownloadProgress, "正在下载校验…")
+                : "一键下载官方 mgy"}
+            </button>
+            <button
+              className="btn btn-sm"
+              disabled={installingMgy}
+              onClick={() => onGoToSettings(false)}
+            >
+              前往设置
+            </button>
+          </div>
         </div>
       )}
 

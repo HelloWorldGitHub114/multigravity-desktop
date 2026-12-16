@@ -3,12 +3,18 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
+  ActiveOpsView,
+  AdoptedPrefsSnapshot,
   AppPreferences,
+  DesktopUpdateApplyView,
+  DesktopUpdateCheckView,
   DevicesListView,
+  DownloadProgressPayload,
   EnvSettings,
   EnvSettingsPatch,
   GatewayOverview,
   LogEntry,
+  MgyInstallView,
   PairingSessionInfo,
   PairWaitResult,
   QuitBlockedPayload,
@@ -105,6 +111,8 @@ export const desktopApi = {
     stageGen: number,
     prefs: AppPreferences | null,
   ) => invoke<void>("stage_pending_prefs", { windowSession, stageGen, prefs }),
+  setThemePreference: (themeMode: "system" | "light" | "dark") =>
+    invoke<string>("set_theme_preference", { themeMode }),
   getAutostartEnabled: () => invoke<boolean>("get_autostart_enabled"),
   setAutostartEnabled: (enabled: boolean) =>
     invoke<boolean>("set_autostart_enabled", { enabled }),
@@ -133,6 +141,17 @@ export const desktopApi = {
       targetTag: targetTag ?? null,
       expectedCheckId: expectedCheckId ?? null,
     }),
+  getActiveOps: () => invoke<ActiveOpsView>("get_active_ops"),
+  installOfficialMgy: () => invoke<MgyInstallView>("install_official_mgy"),
+  getCachedDesktopUpdate: () =>
+    invoke<DesktopUpdateCheckView | null>("get_cached_desktop_update"),
+  checkDesktopUpdate: (force = false) =>
+    invoke<DesktopUpdateCheckView>("check_desktop_update", { force }),
+  applyDesktopUpdate: (expectedCheckId: number, targetTag: string) =>
+    invoke<DesktopUpdateApplyView>("apply_desktop_update", {
+      expectedCheckId,
+      targetTag,
+    }),
   revealKnownPath: (kind: "mgy" | "data_dir" | "env") =>
     invoke<void>("reveal_known_path", { kind }),
   openExternalUrl: (url: string) => openUrl(url),
@@ -142,4 +161,10 @@ export const desktopApi = {
     listen<number>("mgy-prepare-quit", (ev) => cb(ev.payload)),
   onQuitBlocked: (cb: (payload: QuitBlockedPayload) => void): Promise<UnlistenFn> =>
     listen<QuitBlockedPayload>("mgy-quit-blocked", (ev) => cb(ev.payload)),
+  onOpsChanged: (cb: () => void): Promise<UnlistenFn> =>
+    listen<void>("mgy-ops-changed", () => cb()),
+  onPrefsAdopted: (cb: (snap: AdoptedPrefsSnapshot) => void): Promise<UnlistenFn> =>
+    listen<AdoptedPrefsSnapshot>("mgy-prefs-adopted", (ev) => cb(ev.payload)),
+  onDownloadProgress: (cb: (payload: DownloadProgressPayload) => void): Promise<UnlistenFn> =>
+    listen<DownloadProgressPayload>("mgy-download-progress", (ev) => cb(ev.payload)),
 };

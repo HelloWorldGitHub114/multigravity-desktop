@@ -1,12 +1,14 @@
 mod env_config;
 mod mgy;
+mod updater;
 
 use env_config::{load_env_settings_strict, EnvSettings, EnvSettingsPatch};
 use mgy::{
-    AppPreferences, DevicesListView, GatewayManager, GatewayOverview, LogEntry, PairWaitResult,
-    PairingSessionInfo, RevokeDevicesResult, ServiceUninstallView, StagedSettingsView,
-    UpdateApplyView, UpdateCheckView,
+    AdoptedPrefsSnapshot, AppPreferences, DevicesListView, GatewayManager, GatewayOverview,
+    LogEntry, PairWaitResult, PairingSessionInfo, RevokeDevicesResult, ServiceUninstallView,
+    StagedSettingsView, UpdateApplyView, UpdateCheckView,
 };
+use updater::{DesktopUpdateApplyView, DesktopUpdateCheckView, DesktopUpdater, MgyInstallView};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,6 +19,10 @@ use tauri_plugin_opener::OpenerExt;
 
 struct AppState {
     manager: Arc<GatewayManager>,
+    updater: Arc<DesktopUpdater>,
+    allow_exit: Arc<AtomicBool>,
+    quit_in_progress: Arc<AtomicBool>,
+    last_cancelled_desktop_quit: Arc<std::sync::Mutex<Option<QuitBlockedPayload>>>,
 }
 
 #[tauri::command]
@@ -282,6 +288,18 @@ fn stage_pending_prefs(
 }
 
 #[tauri::command]
+async fn set_theme_preference(
+    state: State<'_, AppState>,
+    theme_mode: String,
+) -> Result<String, String> {
+    let mgr = Arc::clone(&state.manager);
+    let seq = mgr.next_theme_save_seq();
+    tauri::async_runtime::spawn_blocking(move || mgr.set_theme_mode_sequenced(&theme_mode, seq))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
 fn get_autostart_enabled(app: AppHandle) -> bool {
     let exe = tauri::process::current_binary(&app.env())
         .or_else(|_| std::env::current_exe())
@@ -349,6 +367,209 @@ async fn stop_and_apply_mgy_update(
     })
     .await
     .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct ActiveOpsView {
+    installing_mgy: bool,
+    updating_mgy: bool,
+    updating_desktop: bool,
+    last_adopted_prefs: Option<AdoptedPrefsSnapshot>,
+    last_cancelled_desktop_quit: Option<QuitBlockedPayload>,
+}
+
+#[tauri::command]
+fn get_active_ops(state: State<'_, AppState>) -> ActiveOpsView {
+    ActiveOpsView {
+        installing_mgy: state.manager.is_installing_mgy(),
+        updating_mgy: state.manager.is_updating_mgy(),
+        updating_desktop: state.updater.is_applying(),
+        last_adopted_prefs: state.manager.last_adopted_prefs(),
+        last_cancelled_desktop_quit: state.last_cancelled_desktop_quit.lock().unwrap().clone(),
+    }
+}
+
+#[tauri::command]
+async fn install_official_mgy(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<MgyInstallView, String> {
+    let mgr = Arc::clone(&state.manager);
+    tauri::async_runtime::spawn_blocking(move || updater::install_official_mgy(&app, &mgr))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+fn get_cached_desktop_update(state: State<'_, AppState>) -> Option<DesktopUpdateCheckView> {
+    state.updater.get_cached_check()
+}
+
+#[tauri::command]
+async fn check_desktop_update(
+    state: State<'_, AppState>,
+    force: bool,
+) -> Result<DesktopUpdateCheckView, String> {
+    let up = Arc::clone(&state.updater);
+    let net_cfg = state.manager.network_config();
+    tauri::async_runtime::spawn_blocking(move || up.check_desktop_update(force, &net_cfg))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
+}
+
+#[tauri::command]
+async fn apply_desktop_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    expected_check_id: u64,
+    target_tag: String,
+) -> Result<DesktopUpdateApplyView, String> {
+    if state
+        .quit_in_progress
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("应用正在退出或更新，请稍候。".to_string());
+    }
+
+    let up = Arc::clone(&state.updater);
+    let mgr = Arc::clone(&state.manager);
+    let allow_exit = Arc::clone(&state.allow_exit);
+    let quit_in_progress = Arc::clone(&state.quit_in_progress);
+    let last_cancelled_quit = Arc::clone(&state.last_cancelled_desktop_quit);
+    let last_cancelled_quit_inner = Arc::clone(&last_cancelled_quit);
+    let app_for_up = app.clone();
+    let app_for_stop = app.clone();
+
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let mgr_ref = Arc::clone(&mgr);
+        let app_for_restart = app_for_stop.clone();
+        let stopped_target: Arc<std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let stopped_target_clone = Arc::clone(&stopped_target);
+        let handshake_req_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let handshake_req_id_clone = Arc::clone(&handshake_req_id);
+        let lifecycle_reserved = Arc::new(AtomicBool::new(false));
+        let lifecycle_reserved_clone = Arc::clone(&lifecycle_reserved);
+
+        let net_cfg = mgr.network_config();
+        let mut result = up.apply_desktop_update(
+            &app_for_up,
+            expected_check_id,
+            &target_tag,
+            &net_cfg,
+            move || {
+                // 若主窗口当前存活（含更新下载期间被重开的新窗口），先与当前文档完成退出交接并记住非零 req_id
+                if app_for_stop.get_webview_window("main").is_some() {
+                    let req_id = mgr_ref.next_quit_req_id();
+                    handshake_req_id_clone.store(req_id, Ordering::SeqCst);
+                    let done = mgr_ref.begin_quit_prepare_with_id(req_id);
+                    let _ = app_for_stop.emit("mgy-prepare-quit", req_id);
+                    let acked = {
+                        let (lock, cvar) = &*done;
+                        let g = lock.lock().unwrap();
+                        let (res_g, _) = cvar
+                            .wait_timeout_while(g, Duration::from_millis(1800), |ready| !*ready)
+                            .unwrap();
+                        *res_g
+                    };
+                    mgr_ref.clear_quit_prepare(req_id);
+                    if !acked && app_for_stop.get_webview_window("main").is_some() {
+                        let payload = QuitBlockedPayload {
+                            req_id,
+                            phase: "prepare_timeout",
+                            reason: "前台设置草稿尚未完成交接，已取消本次更新，请确认保存后再试。"
+                                .to_string(),
+                        };
+                        *last_cancelled_quit_inner.lock().unwrap() = Some(payload.clone());
+                        let _ = app_for_stop.emit("mgy-quit-blocked", payload);
+                        handshake_req_id_clone.store(0, Ordering::SeqCst);
+                        return Err(
+                            "前台设置草稿尚未完成交接，已取消本次更新，请确认保存后再试。"
+                                .to_string(),
+                        );
+                    }
+                }
+                mgr_ref.freeze_and_flush_staged_settings(Some(&app_for_stop))?;
+                mgr_ref.reserve_desktop_upgrade_lifecycle()?;
+                lifecycle_reserved_clone.store(true, Ordering::SeqCst);
+                match mgr_ref.stop_managed_for_desktop_upgrade(&app_for_stop) {
+                    Ok(running_target) => {
+                        *stopped_target_clone.lock().unwrap() = running_target;
+                        Ok(())
+                    }
+                    Err(err) => Err(format!("更新前停止受管网关失败：{err}")),
+                }
+            });
+
+        let started = matches!(&result, Ok(v) if v.started);
+        if !started {
+            mgr.unfreeze_staged_settings_after_rollback();
+            let target_to_restore = stopped_target.lock().unwrap().take();
+            if let Some((orig_bin, orig_data_dir)) = target_to_restore {
+                if let Err(restart_err) = mgr.restore_managed_after_desktop_upgrade_rollback(
+                    &app_for_restart,
+                    (&orig_bin, &orig_data_dir),
+                ) {
+                    match &mut result {
+                        Ok(view) => {
+                            view.message = format!(
+                                "{}（尝试按原路径自动恢复受管网关失败：{restart_err}）",
+                                view.message
+                            );
+                        }
+                        Err(err) => {
+                            *err = format!(
+                                "{err}（尝试按原路径自动恢复受管网关失败：{restart_err}）"
+                            );
+                        }
+                    }
+                }
+            }
+            if lifecycle_reserved.swap(false, Ordering::SeqCst) {
+                mgr.release_desktop_upgrade_lifecycle();
+            }
+            // 若已对当前活跃窗口发起过退出交接冻结，必须在任意回滚路径上记录并按原非零 req_id 发回解冻对账事件（兜底事件订阅失败）
+            let req_id = handshake_req_id.swap(0, Ordering::SeqCst);
+            if req_id > 0 {
+                let reason = match &result {
+                    Ok(v) => v.message.clone(),
+                    Err(e) => e.clone(),
+                };
+                let payload = QuitBlockedPayload {
+                    req_id,
+                    phase: "native_flush_failed",
+                    reason,
+                };
+                *last_cancelled_quit.lock().unwrap() = Some(payload.clone());
+                let _ = app_for_restart.emit("mgy-quit-blocked", payload);
+            }
+            // 回滚、网关恢复与取消记录全部收尾后再释放 applying 状态并广播空闲事件
+            up.finish_apply_after_rollback(&app_for_restart);
+        }
+        result
+    })
+    .await
+    .map_err(|e| {
+        quit_in_progress.store(false, Ordering::SeqCst);
+        format!("task join error: {e}")
+    })?;
+
+    match &res {
+        Ok(view) if view.started => {
+            allow_exit.store(true, Ordering::SeqCst);
+            let exit_app = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(180));
+                exit_app.exit(0);
+            });
+        }
+        _ => {
+            quit_in_progress.store(false, Ordering::SeqCst);
+        }
+    }
+
+    res
 }
 
 /// 仅允许定位三个已知受控路径（mgy 可执行文件 / 数据目录 / .env 文件），避免暴露任意文件系统路径
@@ -452,14 +673,22 @@ fn ensure_main_window(app: &AppHandle) {
         .center();
 
     #[cfg(not(target_os = "macos"))]
-    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("Multigravity Desktop")
-        .inner_size(940.0, 620.0)
-        .min_inner_size(780.0, 520.0)
-        .decorations(false)
-        .shadow(true)
-        .resizable(true)
-        .center();
+    let builder = {
+        #[allow(unused_mut)]
+        let mut b = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            .title("Multigravity Desktop")
+            .inner_size(940.0, 620.0)
+            .min_inner_size(780.0, 520.0)
+            .decorations(false)
+            .shadow(true)
+            .resizable(true)
+            .center();
+        #[cfg(windows)]
+        if let Some(wv_dir) = mgy::resolve_portable_webview_data_dir() {
+            b = b.data_directory(wv_dir);
+        }
+        b
+    };
 
     let mgr = Arc::clone(&app.state::<AppState>().manager);
     mgr.open_window_session();
@@ -745,7 +974,14 @@ mod macos_quit {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 必须在注册单实例插件之前仅等待旧版便携进程彻底退出（避免与正在运行中的另一实例抢删下载文件）
+    #[cfg(windows)]
+    if !updater::wait_for_old_pid_before_single_instance() {
+        return;
+    }
+
     let manager = Arc::new(GatewayManager::new());
+    let updater = Arc::new(DesktopUpdater::new());
     let tray_mgr = Arc::clone(&manager);
     let startup_mgr = Arc::clone(&manager);
     let exit_mgr = Arc::clone(&manager);
@@ -796,7 +1032,13 @@ pub fn run() {
                 }
             }
         })
-        .manage(AppState { manager })
+        .manage(AppState {
+            manager,
+            updater,
+            allow_exit: Arc::clone(&allow_exit),
+            quit_in_progress: Arc::clone(&quit_in_progress),
+            last_cancelled_desktop_quit: Arc::new(std::sync::Mutex::new(None)),
+        })
         .setup(move |app| {
             // 系统托盘右键菜单
             let item_open = MenuItem::with_id(app, "open", "打开主界面", true, None::<&str>)?;
@@ -908,6 +1150,12 @@ pub fn run() {
                 pending_ns_reply: Arc::clone(&pending_ns_reply),
             });
 
+            // 赢得单实例仲裁后，在后台安全回收本更新器先前登记且归属进程已退出的清理产物
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(400));
+                updater::reclaim_recorded_updater_artifacts();
+            });
+
             // 非静默启动时按需创建主窗口；开机 --minimized 启动则全程不拉起 WebView
             if !minimized_launch {
                 ensure_main_window(app.handle());
@@ -949,11 +1197,17 @@ pub fn run() {
             get_app_preferences,
             save_app_preferences_cmd,
             stage_pending_prefs,
+            set_theme_preference,
             get_autostart_enabled,
             set_autostart_enabled,
             check_mgy_update,
             apply_mgy_update,
             stop_and_apply_mgy_update,
+            get_active_ops,
+            install_official_mgy,
+            get_cached_desktop_update,
+            check_desktop_update,
+            apply_desktop_update,
             reveal_known_path,
         ])
         .build(tauri::generate_context!())

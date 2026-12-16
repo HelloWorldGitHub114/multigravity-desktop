@@ -21,7 +21,7 @@ src/
     PairPage.tsx           # 内存高清二维码与 pair --wait 实时回执
     DevicesPage.tsx        # 在线/离线已配对设备查看与吊销
     LogsPage.tsx           # 受管网关实时脱敏日志流（级别筛选、搜索、自动暂停）
-    SettingsPage.tsx       # 路径、数据目录、开机自启、主题与 .env 白名单即时保存
+    SettingsPage.tsx       # 路径、网络代理与镜像、开机自启、主题与 .env 白名单即时保存
   styles/app.css           # 浅色/深色主题变量与组件样式
 
 src-tauri/
@@ -31,6 +31,7 @@ src-tauri/
     main.rs                # 桌面端入口（Windows 下隐藏控制台窗口）
     lib.rs                 # Tauri 命令注册、托盘菜单、按需建窗/销毁、三端单实例唤醒与原生 DPI 图标
     mgy.rs                 # 官方 mgy 探测、受管子进程生命周期、CLI v1 --json 编排与日志管道
+    updater.rs             # 官方 mgy 零安装 SHA-256 下载托管、网络代理与 GitHub 镜像加速、桌面端自更新检查与 Windows 安装版/便携版双形态升级
     env_config.rs          # .env 白名单解析与原子写回（保留原注释与未知自定义键）
 ```
 
@@ -44,11 +45,12 @@ src-tauri/
 
 2. **低内存托盘常驻模式**
    - `src-tauri/tauri.conf.json` 保持 `app.windows: []`；首次打开或点击托盘图标时按需通过 `WebviewWindowBuilder` 在主 UI 线程创建窗口。
-   - 点击窗口关闭按钮时真正销毁 WebView 释放内存，在 `RunEvent::ExitRequested` 中拦截非显式退出以维持托盘常驻；仅当用户从托盘执行“退出”时干净停止受管网关并退出进程。
+   - 点击窗口关闭按钮时真正销毁 WebView 释放内存，在 `RunEvent::ExitRequested` 中拦截非显式退出以维持托盘常驻；托盘退出、macOS 原生退出及桌面端自更新交接时会先落盘草稿、干净停止受管网关后再退出进程。
 
-3. **配置持久化与 `.env` 原子写回**
-   - 应用自身偏好写入便携目录或独立数据目录；`.env` 编辑采用白名单字段原子写回，必须完整保留原文件注释、排版与未知自定义环境变量。
-   - 设置页保持即时自动保存交互，不叠加多余的手动保存按钮。
+3. **配置持久化、绿色缓存与 `.env` 原子写回**
+   - 应用自身偏好（含主题模式、代理模式与 GitHub 镜像源）统一写入当前用户 `~/.multigravity/multigravity-desktop.json`，与官方 `mgy` 的按用户隔离体系保持一致；托管下载的 `mgy` 可执行文件在 Windows 可写安装/便携目录优先落盘于同级 `mgy.exe`，在只读目录及 macOS / Linux 落盘于 `~/.multigravity/bin/`。
+   - Windows 正式发行版在可写安装/便携目录将 WebView2 数据目录收拢至同级 `webview-data`，只读安装目录回退至 `~/.multigravity/desktop-webview`；开发构建或上述候选目录均不可写时交由 WebView2 默认策略处理。
+   - `.env` 编辑采用白名单字段原子写回，完整保留原文件注释、排版与未知自定义环境变量；设置页保持即时自动保存交互。
 
 4. **多 DPI 原生图标（Windows）**
    - 窗口任务栏与系统托盘图标按系统 DPI 加载对应像素帧（`src-tauri/icons/icon.ico` 内含多档原生帧），修改图标时同步更新全部尺寸帧，避免低分辨率位图拉伸发糊。
@@ -70,8 +72,8 @@ pnpm install --frozen-lockfile
 # 前端类型检查与生产构建
 pnpm build
 
-# Rust 单元测试（需与 CI 一致通过）
-cd src-tauri && cargo test
+# Rust 严格检查与单元测试（与 CI 保持一致）
+cd src-tauri && RUSTFLAGS="-D warnings" cargo check --locked --all-targets && cargo test --locked
 
 # 本地开发模式
 pnpm tauri dev

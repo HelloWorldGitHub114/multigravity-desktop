@@ -139,10 +139,16 @@ export interface EnvSettings {
 
 export type EnvSettingsPatch = Partial<Omit<EnvSettings, "env_path">>;
 
+export type ProxyMode = "system" | "direct" | "custom";
+
 export interface AppPreferences {
   mgy_path: string | null;
   custom_data_dir: string | null;
   auto_start_gateway_on_launch: boolean;
+  theme_mode?: "system" | "light" | "dark" | null;
+  proxy_mode: ProxyMode;
+  custom_proxy_url: string | null;
+  github_mirror_url: string | null;
 }
 
 export interface StagedSettingsView {
@@ -188,6 +194,71 @@ export interface UpdateApplyView {
   service_installed: boolean;
   restart_required: boolean;
   target_path: string;
+  error_code: string | null;
+  message: string;
+}
+
+export interface AdoptedPrefsSnapshot {
+  prefs: AppPreferences;
+  window_session: number;
+  write_gen: number;
+  stage_gen: number;
+}
+
+export interface ActiveOpsView {
+  installing_mgy: boolean;
+  updating_mgy: boolean;
+  updating_desktop: boolean;
+  last_adopted_prefs: AdoptedPrefsSnapshot | null;
+  last_cancelled_desktop_quit: QuitBlockedPayload | null;
+}
+
+export interface MgyInstallView {
+  installed_version: string;
+  target_path: string;
+  release_tag: string;
+  checksum_verified: boolean;
+  adopted_prefs: AppPreferences;
+  adopted_window_session: number;
+  adopted_prefs_write_gen: number;
+  adopted_prefs_stage_gen: number;
+  message: string;
+}
+
+export type DesktopInstallMode =
+  | "windows_installer"
+  | "windows_portable"
+  | "macos_bundle"
+  | "linux_source"
+  | "dev";
+
+export interface DesktopUpdateCheckView {
+  check_id: number;
+  current_version: string;
+  latest_version: string;
+  release_tag: string;
+  up_to_date: boolean;
+  update_available: boolean;
+  install_mode: DesktopInstallMode | string;
+  can_self_update: boolean;
+  release_url: string;
+  release_notes: string;
+  checked_at_ms: number;
+  message: string;
+}
+
+export interface DownloadProgressPayload {
+  kind: "mgy" | "desktop" | string;
+  phase: "fetching_meta" | "downloading" | "verifying" | "extracting" | string;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+}
+
+export interface DesktopUpdateApplyView {
+  started: boolean;
+  install_mode: string;
+  target_version: string;
+  checksum_verified: boolean;
   error_code: string | null;
   message: string;
 }
