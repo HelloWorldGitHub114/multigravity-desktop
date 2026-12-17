@@ -39,7 +39,7 @@ Skip opening terminal windows and editing `.env` files by hand — launch once t
 | Windows x64 | `windows-x64-setup.exe` | Run the installer, then open the app from Start. For portable use, extract `windows-x64-portable.zip` and launch the executable. |
 | macOS Apple Silicon | `macos-arm64.dmg` | Open the disk image, drag the app to Applications, then launch it from there. |
 | Ubuntu / Debian x64 | `linux-amd64.deb` | Open with the software installer, install, then launch from the application menu. |
-| Other Linux x64 desktops | `linux-x86_64.AppImage` | Allow execution in file properties, then double-click. Requires FUSE support. |
+| Other Linux x64 desktops | `linux-x86_64.AppImage` | Allow execution in file properties, then double-click. Requires FUSE and the desktop’s EGL and OpenGL libraries. |
 
 The macOS app is ad-hoc signed and has yet to go through Apple notarization. If macOS blocks the first launch, verify the download source and choose **Open Anyway** for Multigravity Desktop under **System Settings → Privacy & Security**.
 

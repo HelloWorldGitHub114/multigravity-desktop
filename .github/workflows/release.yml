@@ -314,7 +314,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth xdotool dbus-x11 imagemagick fonts-noto-cjk
+          # 虚拟显示器只提供 X11。AppImage 由宿主桌面的 EGL、OpenGL 和 Mesa 驱动负责渲染。
+          sudo apt-get install -y xvfb xauth xdotool dbus-x11 imagemagick fonts-noto-cjk \
+            libegl1 libegl-mesa0 libgl1 libgl1-mesa-dri libglx-mesa0 libgles2 libgbm1 \
+            libwayland-egl1 libx11-xcb1 libgtk-3-0t64 libayatana-appindicator3-1
       - name: Launch installed app on a virtual Linux desktop
         if: runner.os == 'Linux'
         env:

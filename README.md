@@ -39,7 +39,7 @@
 | Windows x64 | `windows-x64-setup.exe` | 双击安装，之后从开始菜单打开。便携使用可选 `windows-x64-portable.zip`，解压后运行程序。 |
 | macOS Apple Silicon | `macos-arm64.dmg` | 打开磁盘映像，把应用拖到“应用程序”，再从该目录打开。 |
 | Ubuntu / Debian x64 | `linux-amd64.deb` | 用软件安装器打开并安装，从应用菜单启动。 |
-| 其他 Linux x64 桌面 | `linux-x86_64.AppImage` | 在文件属性中勾选“允许作为程序执行”，双击运行。系统需支持 FUSE。 |
+| 其他 Linux x64 桌面 | `linux-x86_64.AppImage` | 在文件属性中勾选“允许作为程序执行”，双击运行。需支持 FUSE 并装有 EGL 和 OpenGL 图形库。 |
 
 macOS 应用使用本地签名，尚未经过 Apple 公证。若首次打开受到拦截，确认下载来源后，进入“系统设置 → 隐私与安全性”，找到 Multigravity Desktop 并选择“仍要打开”。
 
