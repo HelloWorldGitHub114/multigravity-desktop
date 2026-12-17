@@ -186,7 +186,7 @@ jobs:
           fi
           APP_PATH="${apps[0]}"
           APP_NAME="$(basename "$APP_PATH")"
-          lipo -verify_arch arm64 "$APP_PATH/Contents/MacOS/multigravity-desktop"
+          lipo "$APP_PATH/Contents/MacOS/multigravity-desktop" -verify_arch arm64
           # 清理残留扩展属性并执行 Bundle 级深度 ad-hoc 签名，确保 Info.plist 与 Sealed Resources 正确绑定
           xattr -cr "$APP_PATH"
           codesign --force --deep --sign - "$APP_PATH"
