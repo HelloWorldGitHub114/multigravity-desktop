@@ -1,4 +1,5 @@
 mod env_config;
+mod ui_error;
 mod mgy;
 mod updater;
 
@@ -297,6 +298,231 @@ async fn set_theme_preference(
     tauri::async_runtime::spawn_blocking(move || mgr.set_theme_mode_sequenced(&theme_mode, seq))
         .await
         .map_err(|e| format!("task join error: {e}"))?
+}
+
+// Linux 托盘创建后需要在原菜单上更新文字，保留各菜单项的句柄。
+struct TrayItems([MenuItem<tauri::Wry>; 6]);
+
+fn tray_labels(locale: &str) -> [&'static str; 6] {
+    match locale {
+        "zh-CN" => [
+            "打开主界面",
+            "打开桌面工作台",
+            "启动网关",
+            "停止网关",
+            "重启网关",
+            "退出 Multigravity Desktop",
+        ],
+        "zh-Hant" => [
+            "開啟主視窗",
+            "開啟桌面工作台",
+            "啟動閘道",
+            "停止閘道",
+            "重新啟動閘道",
+            "結束 Multigravity Desktop",
+        ],
+        "ja" => [
+            "ウィンドウを開く",
+            "ウェブワークベンチを開く",
+            "ゲートウェイを起動",
+            "ゲートウェイを停止",
+            "ゲートウェイを再起動",
+            "終了",
+        ],
+        "tr" => [
+            "Pencereyi aç",
+            "Web çalışma alanını aç",
+            "Ağ geçidini başlat",
+            "Ağ geçidini durdur",
+            "Ağ geçidini yeniden başlat",
+            "Çıkış",
+        ],
+        "vi" => [
+            "Mở cửa sổ",
+            "Mở không gian làm việc web",
+            "Khởi động cổng",
+            "Dừng cổng",
+            "Khởi động lại cổng",
+            "Thoát",
+        ],
+        "ko" => [
+            "창 열기",
+            "웹 작업 공간 열기",
+            "게이트웨이 시작",
+            "게이트웨이 중지",
+            "게이트웨이 다시 시작",
+            "종료",
+        ],
+        "pt-BR" => [
+            "Abrir janela",
+            "Abrir área de trabalho web",
+            "Iniciar gateway",
+            "Parar gateway",
+            "Reiniciar gateway",
+            "Sair",
+        ],
+        "ru" => [
+            "Открыть окно",
+            "Открыть веб-интерфейс",
+            "Запустить шлюз",
+            "Остановить шлюз",
+            "Перезапустить шлюз",
+            "Выйти",
+        ],
+        "es" => [
+            "Abrir ventana",
+            "Abrir espacio de trabajo web",
+            "Iniciar puerta de enlace",
+            "Detener puerta de enlace",
+            "Reiniciar puerta de enlace",
+            "Salir",
+        ],
+        "de" => [
+            "Fenster öffnen",
+            "Weboberfläche öffnen",
+            "Gateway starten",
+            "Gateway stoppen",
+            "Gateway neu starten",
+            "Beenden",
+        ],
+        "fr" => [
+            "Ouvrir la fenêtre",
+            "Ouvrir l’espace de travail web",
+            "Démarrer la passerelle",
+            "Arrêter la passerelle",
+            "Redémarrer la passerelle",
+            "Quitter",
+        ],
+        "id" => [
+            "Buka jendela",
+            "Buka ruang kerja web",
+            "Mulai gateway",
+            "Hentikan gateway",
+            "Mulai ulang gateway",
+            "Keluar",
+        ],
+        "th" => [
+            "เปิดหน้าต่าง",
+            "เปิดพื้นที่ทำงานบนเว็บ",
+            "เริ่มเกตเวย์",
+            "หยุดเกตเวย์",
+            "เริ่มเกตเวย์ใหม่",
+            "ออก",
+        ],
+        "it" => [
+            "Apri finestra",
+            "Apri area di lavoro web",
+            "Avvia gateway",
+            "Arresta gateway",
+            "Riavvia gateway",
+            "Esci",
+        ],
+        "pl" => [
+            "Otwórz okno",
+            "Otwórz panel WWW",
+            "Uruchom bramę",
+            "Zatrzymaj bramę",
+            "Uruchom ponownie bramę",
+            "Zakończ",
+        ],
+        "ar" => [
+            "فتح النافذة",
+            "فتح مساحة العمل على الويب",
+            "تشغيل البوابة",
+            "إيقاف البوابة",
+            "إعادة تشغيل البوابة",
+            "خروج",
+        ],
+        "uk" => [
+            "Відкрити вікно",
+            "Відкрити вебінтерфейс",
+            "Запустити шлюз",
+            "Зупинити шлюз",
+            "Перезапустити шлюз",
+            "Вийти",
+        ],
+        "he" => [
+            "פתיחת חלון",
+            "פתיחת סביבת העבודה בדפדפן",
+            "הפעלת השער",
+            "עצירת השער",
+            "הפעלה מחדש של השער",
+            "יציאה",
+        ],
+        "ms" => [
+            "Buka tetingkap",
+            "Buka ruang kerja web",
+            "Mulakan get laluan",
+            "Hentikan get laluan",
+            "Mulakan semula get laluan",
+            "Keluar",
+        ],
+        _ => [
+            "Open Window",
+            "Open Web Workbench",
+            "Start Gateway",
+            "Stop Gateway",
+            "Restart Gateway",
+            "Quit Multigravity Desktop",
+        ],
+    }
+}
+
+fn build_tray_menu(app: &AppHandle, locale: &str) -> tauri::Result<Menu<tauri::Wry>> {
+    let [open_lbl, web_lbl, start_lbl, stop_lbl, restart_lbl, quit_lbl] = tray_labels(locale);
+    let item_open = MenuItem::with_id(app, "open", open_lbl, true, None::<&str>)?;
+    let item_web = MenuItem::with_id(app, "workbench", web_lbl, true, None::<&str>)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let item_start = MenuItem::with_id(app, "start", start_lbl, true, None::<&str>)?;
+    let item_stop = MenuItem::with_id(app, "stop", stop_lbl, true, None::<&str>)?;
+    let item_restart = MenuItem::with_id(app, "restart", restart_lbl, true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let item_quit = MenuItem::with_id(app, "quit", quit_lbl, true, None::<&str>)?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &item_open, &item_web, &sep1, &item_start, &item_stop, &item_restart, &sep2, &item_quit,
+        ],
+    )?;
+    app.manage(TrayItems([item_open, item_web, item_start, item_stop, item_restart, item_quit]));
+    Ok(menu)
+}
+
+#[derive(serde::Serialize)]
+struct LanguageSaveResult {
+    language: String,
+    tray_error: Option<String>,
+}
+
+#[tauri::command]
+async fn set_language_preference(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    language_mode: String,
+    resolved_lang: String,
+    interactive: bool,
+) -> Result<LanguageSaveResult, String> {
+    let mgr = Arc::clone(&state.manager);
+    let seq = mgr.next_language_save_seq();
+    tauri::async_runtime::spawn_blocking(move || {
+        let language = mgr.set_language_mode_sequenced(&language_mode, seq, interactive)?;
+        let locale = if language == "system" { &resolved_lang } else { &language };
+        let items = app.state::<TrayItems>();
+        let mut tray_error = None;
+        // Tauri 的 set_text 在主线程执行并等待结果，写盘锁已释放。
+        for (item, label) in items.0.iter().zip(tray_labels(locale)) {
+            if seq != mgr.current_language_save_seq() {
+                break;
+            }
+            if let Err(err) = item.set_text(label).or_else(|_| item.set_text(label)) {
+                tray_error = Some(err.to_string());
+            }
+        }
+        Ok(LanguageSaveResult { language, tray_error })
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
@@ -897,6 +1123,12 @@ mod macos_quit {
             imp: *const c_void,
             types: *const c_char,
         ) -> i8;
+        fn class_replaceMethod(
+            cls: *mut c_void,
+            name: Sel,
+            imp: *const c_void,
+            types: *const c_char,
+        ) -> *const c_void;
     }
 
     pub struct MacQuitContext {
@@ -949,12 +1181,13 @@ mod macos_quit {
             if delegate_cls.is_null() {
                 return;
             }
-            let _ = class_addMethod(
-                delegate_cls,
-                sel!(applicationShouldTerminate:),
-                handle_application_should_terminate as *const c_void,
-                c"Q@:@".as_ptr(),
-            );
+            let sel = sel!(applicationShouldTerminate:);
+            let imp = handle_application_should_terminate as *const c_void;
+            let types = c"Q@:@".as_ptr();
+            // 若 TaoAppDelegate 已自带同名 selector，class_addMethod 会返回 0（NO），此时通过 class_replaceMethod 强制替换
+            if class_addMethod(delegate_cls, sel, imp, types) == 0 {
+                let _prev_imp = class_replaceMethod(delegate_cls, sel, imp, types);
+            }
         }
     }
 
@@ -1040,30 +1273,13 @@ pub fn run() {
             last_cancelled_desktop_quit: Arc::new(std::sync::Mutex::new(None)),
         })
         .setup(move |app| {
-            // 系统托盘右键菜单
-            let item_open = MenuItem::with_id(app, "open", "打开主界面", true, None::<&str>)?;
-            let item_web = MenuItem::with_id(app, "workbench", "打开桌面工作台", true, None::<&str>)?;
-            let sep1 = PredefinedMenuItem::separator(app)?;
-            let item_start = MenuItem::with_id(app, "start", "启动网关", true, None::<&str>)?;
-            let item_stop = MenuItem::with_id(app, "stop", "停止网关", true, None::<&str>)?;
-            let item_restart = MenuItem::with_id(app, "restart", "重启网关", true, None::<&str>)?;
-            let sep2 = PredefinedMenuItem::separator(app)?;
-            let item_quit =
-                MenuItem::with_id(app, "quit", "退出 Multigravity Desktop", true, None::<&str>)?;
-
-            let menu = Menu::with_items(
-                app,
-                &[
-                    &item_open,
-                    &item_web,
-                    &sep1,
-                    &item_start,
-                    &item_stop,
-                    &item_restart,
-                    &sep2,
-                    &item_quit,
-                ],
-            )?;
+            // 静默启动时没有 WebView，直接读取操作系统首选语言。
+            let prefs = tray_mgr.get_preferences();
+            let locale = prefs.language.as_deref()
+                .filter(|mode| *mode != "system")
+                .or_else(|| sys_locale::get_locale().as_deref().and_then(mgy::normalize_language_mode))
+                .unwrap_or("en");
+            let menu = build_tray_menu(app.handle(), locale)?;
 
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .tooltip("Multigravity Desktop")
@@ -1198,6 +1414,7 @@ pub fn run() {
             save_app_preferences_cmd,
             stage_pending_prefs,
             set_theme_preference,
+            set_language_preference,
             get_autostart_enabled,
             set_autostart_enabled,
             check_mgy_update,

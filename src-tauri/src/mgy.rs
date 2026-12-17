@@ -57,6 +57,9 @@ pub struct AppPreferences {
     pub auto_start_gateway_on_launch: bool,
     #[serde(default)]
     pub theme_mode: Option<String>,
+    /// 界面语言按 BCP 47 存储，system 表示跟随系统。
+    #[serde(default)]
+    pub language: Option<String>,
     /// 网络代理模式："system"（系统代理，默认）| "direct"（直连）| "custom"（自定义代理）
     #[serde(default = "default_proxy_mode")]
     pub proxy_mode: String,
@@ -73,6 +76,7 @@ impl Default for AppPreferences {
             custom_data_dir: None,
             auto_start_gateway_on_launch: false,
             theme_mode: None,
+            language: None,
             proxy_mode: default_proxy_mode(),
             custom_proxy_url: None,
             github_mirror_url: None,
@@ -785,6 +789,7 @@ pub struct GatewayManager {
     updating_mgy: AtomicBool,
     desktop_upgrade_reserved: AtomicBool,
     theme_save_seq: AtomicU64,
+    language_save_seq: AtomicU64,
     env_config_rev: AtomicU64,
     managed: Mutex<ManagedSlot>,
     active_update: Mutex<Option<ActiveUpdateOp>>,
@@ -816,6 +821,7 @@ impl GatewayManager {
             updating_mgy: AtomicBool::new(false),
             desktop_upgrade_reserved: AtomicBool::new(false),
             theme_save_seq: AtomicU64::new(0),
+            language_save_seq: AtomicU64::new(0),
             env_config_rev: AtomicU64::new(0),
             managed: Mutex::new(ManagedSlot::Idle),
             active_update: Mutex::new(None),
@@ -1420,6 +1426,7 @@ impl GatewayManager {
             next.github_mirror_url = staged_p.github_mirror_url;
         }
         next.theme_mode = live_prefs.theme_mode;
+        next.language = live_prefs.language;
         // 仅预检非路径字段合法性；mgy_path 即将被新下载的官方程序替换
         let _ = installed_path;
         next.mgy_path = None;
@@ -1452,13 +1459,14 @@ impl GatewayManager {
             next.github_mirror_url = staged_p.github_mirror_url;
         }
         next.theme_mode = live_prefs.theme_mode;
+        next.language = live_prefs.language;
         next.mgy_path = if auto_hit {
             None
         } else {
             Some(installed_path.to_string_lossy().to_string())
         };
         let normalized = normalize_preferences(next)?;
-        save_app_preferences(&normalized)?;
+        self.save_preferences(&normalized)?;
         *self.prefs.lock().unwrap() = normalized.clone();
         let active_ws = self.current_window_session();
         let (write_gen, stage_gen) = {
@@ -1510,10 +1518,58 @@ impl GatewayManager {
         let mut next = self.prefs.lock().unwrap().clone();
         next.theme_mode = Some(normalized_mode.to_string());
         let normalized = normalize_preferences(next)?;
-        save_app_preferences(&normalized)?;
+        self.save_preferences(&normalized)?;
         *self.prefs.lock().unwrap() = normalized;
         if let Some(staged_prefs) = self.staged.lock().unwrap().prefs.as_mut() {
             staged_prefs.theme_mode = Some(normalized_mode.to_string());
+        }
+        Ok(normalized_mode.to_string())
+    }
+
+    /// 分配单调语言写入序号（确保连续切换界面语言时最终落盘严格按用户操作顺序收敛）
+    pub fn next_language_save_seq(&self) -> u64 {
+        self.language_save_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn current_language_save_seq(&self) -> u64 {
+        self.language_save_seq.load(Ordering::SeqCst)
+    }
+
+    /// 独立持久化界面语言偏好到配置文件，供异步命令在后台线程执行
+    pub fn set_language_mode_sequenced(
+        &self,
+        mode: &str,
+        seq: u64,
+        interactive: bool,
+    ) -> Result<String, String> {
+        let normalized_mode = normalize_language_mode(mode)
+            .ok_or_else(|| format!("不支持的语言模式：{mode}"))?;
+        let _io = self.settings_io_lock.lock().unwrap();
+        if seq < self.language_save_seq.load(Ordering::SeqCst) {
+            return Ok(self
+                .prefs
+                .lock()
+                .unwrap()
+                .language
+                .clone()
+                .unwrap_or_else(|| normalized_mode.to_string()));
+        }
+        let mut next = self.prefs.lock().unwrap().clone();
+        // 自动同步只在全新安装时建立偏好。已有配置可能来自旧版或暂时无法读取。
+        if next.language.as_deref() == Some(normalized_mode)
+            || (!interactive && app_prefs_path().try_exists().unwrap_or(true))
+        {
+            return Ok(normalized_mode.to_string());
+        }
+        if self.staged.lock().unwrap().frozen_for_quit {
+            return Err("退出期间无法保存语言设置".to_string());
+        }
+        next.language = Some(normalized_mode.to_string());
+        let normalized = normalize_preferences(next)?;
+        self.save_preferences(&normalized)?;
+        *self.prefs.lock().unwrap() = normalized;
+        if let Some(staged_prefs) = self.staged.lock().unwrap().prefs.as_mut() {
+            staged_prefs.language = Some(normalized_mode.to_string());
         }
         Ok(normalized_mode.to_string())
     }
@@ -1523,6 +1579,12 @@ impl GatewayManager {
             return Err("应用正在退出，已取消当前网关操作。".to_string());
         }
         Ok(())
+    }
+
+    // 调用方持有 settings_io_lock，内存中仍是本次修改之前的偏好。
+    fn save_preferences(&self, next: &AppPreferences) -> Result<(), String> {
+        let previous = self.get_preferences();
+        save_preferences_at(&app_prefs_path(), &previous, next)
     }
 
     pub fn get_preferences(&self) -> AppPreferences {
@@ -1539,10 +1601,14 @@ impl GatewayManager {
     }
 
     pub fn update_preferences(&self, mut next: AppPreferences) -> Result<AppPreferences, String> {
-        // 主题模式统一由 `set_theme_mode` 权威写入，普通设置保存与退出落盘一律保留当前实时主题
-        next.theme_mode = self.prefs.lock().unwrap().theme_mode.clone();
+        // 主题与界面语言统一由各自专用命令权威写入，普通设置保存与退出落盘一律保留当前实时值
+        {
+            let cur = self.prefs.lock().unwrap();
+            next.theme_mode = cur.theme_mode.clone();
+            next.language = cur.language.clone();
+        }
         let normalized = normalize_preferences(next)?;
-        save_app_preferences(&normalized)?;
+        self.save_preferences(&normalized)?;
         let mgy_path_changed = {
             let mut guard = self.prefs.lock().unwrap();
             let changed = guard.mgy_path != normalized.mgy_path;
@@ -5785,6 +5851,11 @@ fn normalize_preferences(mut prefs: AppPreferences) -> Result<AppPreferences, St
         },
         None => None,
     };
+    prefs.language = prefs
+        .language
+        .as_deref()
+        .and_then(normalize_language_mode)
+        .map(str::to_string);
     let mode_norm = prefs.proxy_mode.trim().to_ascii_lowercase();
     prefs.proxy_mode = match mode_norm.as_str() {
         "" | "system" => "system".to_string(),
@@ -5798,7 +5869,8 @@ fn normalize_preferences(mut prefs: AppPreferences) -> Result<AppPreferences, St
             if trimmed.is_empty() {
                 None
             } else {
-                Some(crate::updater::validate_custom_proxy_url(trimmed)?)
+                Some(crate::updater::validate_custom_proxy_url(trimmed)
+                    .map_err(|err| format!("[desktop:invalid_proxy] {err}"))?)
             }
         }
         None => None,
@@ -5815,6 +5887,39 @@ fn normalize_preferences(mut prefs: AppPreferences) -> Result<AppPreferences, St
         None => None,
     };
     Ok(prefs)
+}
+
+pub(crate) fn normalize_language_mode(raw: &str) -> Option<&'static str> {
+    let tag = raw.split(['.', '@']).next()?.trim().to_ascii_lowercase().replace('_', "-");
+    let mut parts = tag.split('-');
+    match parts.next()? {
+        "system" if tag == "system" => Some("system"),
+        "en" => Some("en"),
+        "zh" => {
+            let has_script = |choices: &[&str]| parts.clone().any(|part| choices.contains(&part));
+            let traditional = has_script(&["hant", "cht", "traditional"])
+                || (!has_script(&["hans", "chs", "simplified"]) && has_script(&["tw", "hk", "mo"]));
+            Some(if traditional { "zh-Hant" } else { "zh-CN" })
+        }
+        "ja" => Some("ja"),
+        "tr" => Some("tr"),
+        "vi" => Some("vi"),
+        "ko" => Some("ko"),
+        "pt" | "ptbr" => Some("pt-BR"),
+        "ru" => Some("ru"),
+        "es" => Some("es"),
+        "de" => Some("de"),
+        "fr" => Some("fr"),
+        "id" | "in" => Some("id"),
+        "th" => Some("th"),
+        "it" => Some("it"),
+        "pl" => Some("pl"),
+        "ar" => Some("ar"),
+        "uk" => Some("uk"),
+        "he" | "iw" => Some("he"),
+        "ms" => Some("ms"),
+        _ => None,
+    }
 }
 
 pub fn discover_mgy_binary() -> Option<PathBuf> {
@@ -5982,7 +6087,7 @@ fn load_app_preferences() -> AppPreferences {
             let normalized =
                 normalize_preferences(parsed.clone()).unwrap_or_else(|_| parsed.clone());
             if normalized != parsed {
-                let _ = save_app_preferences(&normalized);
+                let _ = save_preferences_at(&path, &parsed, &normalized);
             }
             return normalized;
         }
@@ -5990,12 +6095,34 @@ fn load_app_preferences() -> AppPreferences {
     AppPreferences::default()
 }
 
-/// 串行且原子写入桌面端偏好 JSON（同目录 0600 临时文件 + fsync + 原子替换，绝不截断损坏已有配置）
-fn save_app_preferences(prefs: &AppPreferences) -> Result<(), String> {
+/// 仅合并本次改动的键，保留磁盘中其他设置和来自新版本的扩展字段。
+fn save_preferences_at(
+    path: &Path,
+    previous: &AppPreferences,
+    next: &AppPreferences,
+) -> Result<(), String> {
     let _guard = PREFS_FILE_LOCK.lock().unwrap();
-    let path = app_prefs_path();
-    let body = serde_json::to_string_pretty(prefs).map_err(|e| e.to_string())?;
-    atomic_write_file(&path, body.as_bytes()).map_err(|e| format!("保存应用设置失败: {e}"))
+    let mut updated = serde_json::to_value(next).map_err(|err| err.to_string())?;
+    match fs::read(path) {
+        Ok(bytes) => {
+            let mut disk: serde_json::Map<String, Value> =
+                serde_json::from_slice(&bytes).map_err(|err| {
+                    format!("[desktop:invalid_preferences] 设置文件格式异常，请检查 {}：{err}", path.display())
+                })?;
+            let old = serde_json::to_value(previous).map_err(|err| err.to_string())?;
+            let patch = updated.as_object_mut().expect("AppPreferences is a JSON object");
+            patch.retain(|key, value| old.get(key) != Some(value) && disk.get(key) != Some(value));
+            if patch.is_empty() {
+                return Ok(());
+            }
+            disk.append(patch);
+            updated = Value::Object(disk);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(crate::ui_error::file_error("读取设置文件失败", &err)),
+    }
+    let body = serde_json::to_vec_pretty(&updated).map_err(|err| err.to_string())?;
+    atomic_write_file(path, &body)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -6790,6 +6917,68 @@ mod tests {
     }
 
     #[test]
+    fn settings_save_protects_invalid_files_and_accepts_old_preferences() {
+        let path = std::env::temp_dir().join(format!("mgy-prefs-{}.json", std::process::id()));
+        let original = br#"{"mgy_path":"custom","proxy_mode":"direct","#;
+        fs::write(&path, original).unwrap();
+        let previous = AppPreferences::default();
+        let mut prefs = previous.clone();
+        prefs.language = Some("ja".to_owned());
+        assert!(save_preferences_at(&path, &previous, &prefs).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::write(&path, b"[null,null,false]").unwrap();
+        assert!(save_preferences_at(&path, &previous, &prefs).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"[null,null,false]");
+        fs::write(&path, br#"{"auto_start_gateway_on_launch":false}"#).unwrap();
+        save_preferences_at(&path, &previous, &prefs).unwrap();
+        let restored: AppPreferences = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(restored, prefs);
+
+        // 用户在窗口打开后从外部修改了代理，并留有当前版本不认识的设置。
+        fs::write(&path, br#"{"auto_start_gateway_on_launch":false,"proxy_mode":"direct","future":{"keep":1}}"#).unwrap();
+        save_preferences_at(&path, &previous, &prefs).unwrap();
+        let merged: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(merged["language"], "ja");
+        assert_eq!(merged["proxy_mode"], "direct");
+        assert_eq!(merged["future"]["keep"], 1);
+        let mut cleared = prefs.clone();
+        cleared.language = None;
+        save_preferences_at(&path, &prefs, &cleared).unwrap();
+        let reset: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(reset["language"].is_null());
+        assert_eq!(reset["proxy_mode"], "direct");
+
+        // 其他版本写入的字段类型可能不同，局部编辑只依赖 JSON 对象结构。
+        fs::write(&path, br#"{"proxy_mode":{"provider":"system"}}"#).unwrap();
+        save_preferences_at(&path, &previous, &prefs).unwrap();
+        let partial: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(partial["proxy_mode"]["provider"], "system");
+        assert_eq!(partial["language"], "ja");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn language_mode_preserves_script_and_old_preferences() {
+        for (raw, expected) in [
+            ("zh", "zh-CN"),
+            ("zh_Hans_TW", "zh-CN"),
+            ("zh-Hant-HK", "zh-Hant"),
+            ("zh_TW", "zh-Hant"),
+            ("zh-MO", "zh-Hant"),
+            ("en_GB", "en"),
+            ("pt_PT.UTF-8", "pt-BR"),
+            ("iw-IL", "he"),
+            ("in-ID", "id"),
+            ("ar_SA", "ar"),
+            ("zh-Hans-HK", "zh-CN"),
+            ("system", "system"),
+        ] {
+            assert_eq!(normalize_language_mode(raw), Some(expected));
+        }
+        assert_eq!(normalize_language_mode("unsupported"), None);
+    }
+
+    #[test]
     fn verifies_runtime_bind_host_and_normalizes_relative_preferences() {
         let tmp = std::env::temp_dir().join(format!(
             "mgy-rt-test-{}",
@@ -6820,6 +7009,7 @@ mod tests {
             custom_data_dir: Some("  ".to_string()),
             auto_start_gateway_on_launch: true,
             theme_mode: Some("dark".to_string()),
+            language: Some("en".to_string()),
             proxy_mode: "custom".to_string(),
             custom_proxy_url: Some("127.0.0.1:7890".to_string()),
             github_mirror_url: Some("https://gh-proxy.com".to_string()),

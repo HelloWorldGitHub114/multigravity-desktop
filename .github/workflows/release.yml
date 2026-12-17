@@ -7,8 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and publish (e.g. v0.2.0)"
-        required: true
+        description: "Leave blank to test installers on the selected branch. Enter an existing vX.Y.Z tag to publish."
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -36,6 +37,12 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # 预演直接使用触发时的提交，产物只存入本次 Actions 运行。
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -z "$INPUT_TAG" ]; then
+            echo "tag=preview-${GITHUB_SHA:0:10}" >> "$GITHUB_OUTPUT"
+            echo "sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             TAG="$INPUT_TAG"
           else
@@ -161,10 +168,10 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build macOS DMG
-        run: pnpm tauri build --bundles dmg
+      - name: Build macOS App Bundle
+        run: pnpm tauri build --target aarch64-apple-darwin --bundles app
 
-      - name: Collect macOS asset
+      - name: Ad-hoc sign App Bundle and package DMG
         shell: bash
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -172,20 +179,163 @@ jobs:
           set -euo pipefail
           mkdir -p release-assets
           shopt -s nullglob
-          dmgs=(src-tauri/target/release/bundle/dmg/*.dmg)
-          if [ "${#dmgs[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly 1 DMG bundle, found ${#dmgs[@]}"
+          apps=(src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app)
+          if [ "${#apps[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 .app bundle, found ${#apps[@]}"
             exit 1
           fi
-          cp "${dmgs[0]}" "release-assets/multigravity-desktop-${TAG}-macos-arm64.dmg"
+          APP_PATH="${apps[0]}"
+          APP_NAME="$(basename "$APP_PATH")"
+          lipo -verify_arch arm64 "$APP_PATH/Contents/MacOS/multigravity-desktop"
+          # 清理残留扩展属性并执行 Bundle 级深度 ad-hoc 签名，确保 Info.plist 与 Sealed Resources 正确绑定
+          xattr -cr "$APP_PATH"
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+          DMG_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$DMG_STAGE"' EXIT
+          ditto "$APP_PATH" "$DMG_STAGE/$APP_NAME"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          codesign --verify --deep --strict "$DMG_STAGE/$APP_NAME"
+          hdiutil create \
+            -volname "Multigravity Desktop" \
+            -srcfolder "$DMG_STAGE" \
+            -ov -format UDZO \
+            "release-assets/multigravity-desktop-${TAG}-macos-arm64.dmg"
 
       - uses: actions/upload-artifact@v4
         with:
           name: macos-assets
           path: release-assets/*
 
+  build-linux:
+    needs: prepare
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Install Linux Tauri dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xdg-utils \
+            squashfs-tools
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Linux deb and AppImage
+        env:
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: pnpm tauri build --bundles deb,appimage
+
+      - name: Collect Linux assets
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          shopt -s nullglob
+          debs=(src-tauri/target/release/bundle/deb/*.deb)
+          appimages=(src-tauri/target/release/bundle/appimage/*.AppImage)
+          if [ "${#debs[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 .deb package, found ${#debs[@]}"
+            exit 1
+          fi
+          if [ "${#appimages[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 .AppImage package, found ${#appimages[@]}"
+            exit 1
+          fi
+          cp "${debs[0]}" "release-assets/multigravity-desktop-${TAG}-linux-amd64.deb"
+          cp "${appimages[0]}" "release-assets/multigravity-desktop-${TAG}-linux-x86_64.AppImage"
+          chmod +x "release-assets/multigravity-desktop-${TAG}-linux-x86_64.AppImage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-assets
+          path: release-assets/*
+
+  test-installers:
+    needs: [prepare, build-windows, build-macos, build-linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, asset: windows, package: setup }
+          - { os: windows-latest, asset: windows, package: portable }
+          - { os: macos-latest, asset: macos, package: dmg }
+          - { os: ubuntu-24.04, asset: linux, package: deb }
+          - { os: ubuntu-24.04, asset: linux, package: appimage }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.asset }}-assets
+          path: release-assets
+      - name: Install virtual display and screenshot tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth xdotool dbus-x11 imagemagick fonts-noto-cjk
+      - name: Launch installed app on a virtual Linux desktop
+        if: runner.os == 'Linux'
+        env:
+          GDK_BACKEND: x11
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: xvfb-run -a -s "-screen 0 1440x900x24" dbus-run-session -- python3 .github/scripts/check_install.py ${{ matrix.package }}
+      - name: Launch the packaged app
+        if: runner.os != 'Linux'
+        shell: bash
+        run: python3 .github/scripts/check_install.py ${{ matrix.package }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: startup-${{ matrix.package }}
+          path: startup/
+          if-no-files-found: ignore
+          retention-days: 7
+
   publish:
-    needs: [prepare, build-windows, build-macos]
+    if: github.event_name == 'push' || inputs.tag != ''
+    needs: [prepare, build-windows, build-macos, build-linux, test-installers]
     runs-on: ubuntu-latest
     concurrency:
       group: release-publish
@@ -205,6 +355,12 @@ jobs:
           name: macos-assets
           path: all-assets
 
+      - name: Download Linux release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-assets
+          path: all-assets
+
       - name: Verify complete release deliverable set and generate SHA-256 checksums
         shell: bash
         working-directory: all-assets
@@ -216,6 +372,8 @@ jobs:
             "multigravity-desktop-${TARGET_TAG}-windows-x64-portable.zip"
             "multigravity-desktop-${TARGET_TAG}-windows-x64-setup.exe"
             "multigravity-desktop-${TARGET_TAG}-macos-arm64.dmg"
+            "multigravity-desktop-${TARGET_TAG}-linux-amd64.deb"
+            "multigravity-desktop-${TARGET_TAG}-linux-x86_64.AppImage"
           )
           for f in "${EXPECTED[@]}"; do
             if [ ! -f "$f" ] || [ ! -s "$f" ]; then
@@ -321,6 +479,8 @@ jobs:
               f"multigravity-desktop-{target}-windows-x64-portable.zip",
               f"multigravity-desktop-{target}-windows-x64-setup.exe",
               f"multigravity-desktop-{target}-macos-arm64.dmg",
+              f"multigravity-desktop-{target}-linux-amd64.deb",
+              f"multigravity-desktop-{target}-linux-x86_64.AppImage",
               "SHA256SUMS.txt",
           ]
           asset_files = sorted(

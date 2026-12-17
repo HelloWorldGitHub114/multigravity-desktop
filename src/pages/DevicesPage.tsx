@@ -1,7 +1,9 @@
+import { NativeMessage } from "../lib/NativeMessage";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, RefreshCw, ShieldCheck, Smartphone, Trash2 } from "lucide-react";
 import { desktopApi } from "../lib/api";
-import type { GatewayOverview, PairedDeviceView } from "../lib/types";
+import { useI18n } from "../lib/i18n";
+import type { GatewayOverview, PairedDeviceView, RevokeDeviceFailure } from "../lib/types";
 
 interface Props {
   overview: GatewayOverview | null;
@@ -16,13 +18,19 @@ export function DevicesPage({
   onGoToUpdate,
   onDevicesChanged,
 }: Props) {
+  const { locale, t } = useI18n();
   const [devices, setDevices] = useState<PairedDeviceView[]>([]);
   const [listSource, setListSource] = useState<"online" | "offline" | null>(null);
   const [listWarnings, setListWarnings] = useState<string[]>([]);
   const [listStale, setListStale] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<
+    | { kind: "changed" }
+    | { kind: "partial"; revoked: number; failures: RevokeDeviceFailure[] }
+    | { kind: "native"; detail: string }
+    | null
+  >(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
@@ -117,7 +125,7 @@ export function DevicesPage({
       await load();
       onDevicesChanged();
     } catch (e) {
-      setActionError(String(e));
+      setActionError({ kind: "native", detail: String(e) });
     } finally {
       setRevokingId(null);
     }
@@ -149,7 +157,7 @@ export function DevicesPage({
         setConfirmClearAll(false);
         confirmedClearIdsRef.current = null;
         setConfirmId(null);
-        setActionError("设备列表已发生变化，已刷新最新列表并取消本次清空，请核对后再确认。");
+        setActionError({ kind: "changed" });
         return;
       }
       const res = await desktopApi.revokeDevices(expectedIds);
@@ -159,15 +167,10 @@ export function DevicesPage({
       await load();
       onDevicesChanged();
       if (res.failed.length > 0) {
-        const failedSummary = res.failed
-          .map((item) => `${item.device_id}（${item.error}）`)
-          .join("；");
-        setActionError(
-          `已吊销 ${res.revoked_count} 台设备，仍有 ${res.failed.length} 台失败：${failedSummary}`,
-        );
+        setActionError({ kind: "partial", revoked: res.revoked_count, failures: res.failed });
       }
     } catch (e) {
-      setActionError(String(e));
+      setActionError({ kind: "native", detail: String(e) });
     } finally {
       setClearingAll(false);
     }
@@ -177,7 +180,9 @@ export function DevicesPage({
     if (!iso) return "—";
     const ms = Date.parse(iso);
     if (Number.isNaN(ms)) return iso;
-    return new Date(ms).toLocaleString("zh-CN", { hour12: false });
+    return new Date(ms).toLocaleString(locale, {
+      hour12: false,
+    });
   };
 
   if (!supportsDevicesV1) {
@@ -188,13 +193,13 @@ export function DevicesPage({
             <Smartphone size={22} />
           </div>
           <div className="empty-title">
-            {overview?.mgy_found ? "当前 mgy 版本不支持设备管理" : "未找到官方 mgy"}
+            {overview?.mgy_found
+              ? t("devices.unsupported.titleOld")
+              : t("devices.unsupported.titleMissing")}
           </div>
-          <div className="empty-desc">
-            升级至最新版官方 mgy 后，无论网关在线或离线均可直接查看并吊销已配对设备。
-          </div>
+          <div className="empty-desc">{t("devices.unsupported.desc")}</div>
           <button className="btn btn-primary btn-sm" onClick={onGoToUpdate}>
-            前往更新
+            {t("common.goToUpdate")}
           </button>
         </div>
       </div>
@@ -207,15 +212,27 @@ export function DevicesPage({
         <div className="banner banner-danger">
           <div className="banner-body">
             <div>
-              <div className="banner-title">设备操作失败</div>
-              <div className="banner-desc">{actionError}</div>
+              <div className="banner-title">{t("devices.error.actionTitle")}</div>
+              <div className="banner-desc">
+                {actionError.kind === "native" && (
+                  <NativeMessage hint="native.devices" detail={actionError.detail} />
+                )}
+                {actionError.kind === "changed" && t("devices.clearAllChanged")}
+                {actionError.kind === "partial" && t("devices.revokePartialSummary", {
+                  revoked: actionError.revoked,
+                  failed: actionError.failures.length,
+                  summary: actionError.failures
+                    .map((item) => t("devices.revokePartialItem", { id: item.device_id, error: item.error }))
+                    .join(t("devices.revokePartialSep")),
+                })}
+              </div>
             </div>
           </div>
           <button
             className="btn btn-sm btn-ghost"
             onClick={() => setActionError(null)}
           >
-            关闭
+            {t("common.close")}
           </button>
         </div>
       )}
@@ -224,8 +241,8 @@ export function DevicesPage({
         <div className="banner banner-danger">
           <div className="banner-body">
             <div>
-              <div className="banner-title">加载设备列表失败</div>
-              <div className="banner-desc">{loadError}</div>
+              <div className="banner-title">{t("devices.error.loadTitle")}</div>
+              <div className="banner-desc"><NativeMessage hint="native.devices" detail={loadError} /></div>
             </div>
           </div>
         </div>
@@ -239,10 +256,8 @@ export function DevicesPage({
               style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }}
             />
             <div>
-              <div className="banner-title">当前网关控制端点不可用，设备列表处于只读状态</div>
-              <div className="banner-desc">
-                网关实例正在运行但未监听本机回环地址，为避免与内存中的会话凭据不一致，已暂时禁用吊销操作；请先停止网关或将监听地址改为全网卡/本机后再管理设备。
-              </div>
+              <div className="banner-title">{t("devices.readOnly.title")}</div>
+              <div className="banner-desc">{t("devices.readOnly.desc")}</div>
             </div>
           </div>
         </div>
@@ -250,12 +265,14 @@ export function DevicesPage({
 
       <div className="section-header">
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-          <h2 className="section-title tabular">已授权设备（{devices.length}）</h2>
+          <h2 className="section-title tabular">
+            {t("devices.section.title", { count: devices.length })}
+          </h2>
           {listSource === "offline" && (
             <span className="section-hint">
               {isReadOnlyOffline
-                ? "控制端点不可用，仅只读显示本地记录"
-                : "网关未运行，显示本地记录"}
+                ? t("devices.section.offlineReadOnly")
+                : t("devices.section.offlineHint")}
             </span>
           )}
         </div>
@@ -268,7 +285,9 @@ export function DevicesPage({
                   disabled={revokeLocked}
                   onClick={() => void handleClearAll()}
                 >
-                  {clearingAll ? "正在清空…" : "确认清空全部"}
+                  {clearingAll
+                    ? t("devices.action.clearingAll")
+                    : t("devices.action.confirmClearAll")}
                 </button>
                 <button
                   className="btn btn-sm btn-ghost"
@@ -278,7 +297,7 @@ export function DevicesPage({
                     confirmedClearIdsRef.current = null;
                   }}
                 >
-                  取消
+                  {t("common.cancel")}
                 </button>
               </>
             ) : (
@@ -286,20 +305,22 @@ export function DevicesPage({
                 className="btn btn-sm btn-ghost"
                 style={{ color: "var(--danger-text)" }}
                 disabled={revokeLocked}
-                title={isReadOnlyOffline ? "控制端点不可用时无法吊销设备" : undefined}
+                title={
+                  isReadOnlyOffline ? t("devices.action.revokeDisabledTitle") : undefined
+                }
                 onClick={() => {
                   confirmedClearIdsRef.current = devices.map((d) => d.id);
                   setConfirmClearAll(true);
                 }}
               >
                 <Trash2 size={13} />
-                清空全部
+                {t("devices.action.clearAll")}
               </button>
             ))}
           <button
             className="btn btn-sm btn-ghost btn-icon"
-            title="刷新列表"
-            aria-label="刷新列表"
+            title={t("devices.action.refresh")}
+            aria-label={t("devices.action.refresh")}
             disabled={actionLocked}
             onClick={() => void load()}
           >
@@ -314,22 +335,20 @@ export function DevicesPage({
             <div className="empty-icon">
               <Smartphone size={22} />
             </div>
-            <div className="empty-title">暂无已配对设备</div>
-            <div className="empty-desc">
-              前往「扫码配对」生成二维码，使用手机 App 扫描即可完成授权。
-            </div>
+            <div className="empty-title">{t("devices.empty.title")}</div>
+            <div className="empty-desc">{t("devices.empty.desc")}</div>
             <button className="btn btn-primary btn-sm" onClick={onGoToPair}>
-              去扫码配对
+              {t("devices.empty.goToPair")}
             </button>
           </div>
         ) : (
           <>
             <div className="dev-row dev-head">
-              <span>设备名称</span>
-              <span>平台</span>
-              <span>加密</span>
-              <span>最近活跃</span>
-              <span style={{ textAlign: "right" }}>操作</span>
+              <span>{t("devices.col.name")}</span>
+              <span>{t("devices.col.platform")}</span>
+              <span>{t("devices.col.encryption")}</span>
+              <span>{t("devices.col.lastSeen")}</span>
+              <span style={{ textAlign: "end" }}>{t("devices.col.actions")}</span>
             </div>
             {devices.map((dev) => (
               <div className="dev-row" key={dev.id}>
@@ -361,7 +380,9 @@ export function DevicesPage({
                       E2EE
                     </span>
                   ) : (
-                    <span style={{ color: "var(--text-muted)", fontSize: 12 }}>未加密</span>
+                    <span style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                      {t("devices.unencrypted")}
+                    </span>
                   )}
                 </div>
                 <div className="tabular" style={{ fontSize: 12, color: "var(--text-secondary)" }}>
@@ -372,22 +393,22 @@ export function DevicesPage({
                     </div>
                   )}
                 </div>
-                <div style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                <div className="device-actions">
                   {confirmId === dev.id ? (
-                    <div style={{ display: "inline-flex", gap: 6 }}>
+                    <div className="device-confirm">
                       <button
                         className="btn btn-sm btn-danger-solid"
                         disabled={revokeLocked}
                         onClick={() => void handleRevoke(dev.id)}
                       >
-                        确认吊销
+                        {t("devices.action.confirmRevoke")}
                       </button>
                       <button
                         className="btn btn-sm btn-ghost"
                         disabled={revokingId === dev.id}
                         onClick={() => setConfirmId(null)}
                       >
-                        取消
+                        {t("common.cancel")}
                       </button>
                     </div>
                   ) : (
@@ -395,11 +416,15 @@ export function DevicesPage({
                       className="btn btn-sm btn-ghost"
                       style={{ color: "var(--danger-text)" }}
                       disabled={revokeLocked}
-                      title={isReadOnlyOffline ? "控制端点不可用时无法吊销设备" : undefined}
+                      title={
+                        isReadOnlyOffline
+                          ? t("devices.action.revokeDisabledTitle")
+                          : undefined
+                      }
                       onClick={() => setConfirmId(dev.id)}
                     >
                       <Trash2 size={13} />
-                      吊销
+                      {t("devices.action.revoke")}
                     </button>
                   )}
                 </div>

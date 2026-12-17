@@ -1,6 +1,14 @@
+import { NativeMessage } from "../lib/NativeMessage";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Copy, Download, Loader2, RefreshCw } from "lucide-react";
+import { Check, ChevronDown, Copy, Download, Languages, Loader2, RefreshCw, X } from "lucide-react";
+import { languageNames, type Locale } from "../lib/types";
 import { desktopApi } from "../lib/api";
+import {
+  formatDownloadStatusLine,
+  formatInstallSourceLabel,
+  t,
+  useI18n,
+} from "../lib/i18n";
 import type { SettingsQueueSnapshot, SettingsSaveQueue } from "../lib/settingsQueue";
 import type {
   AppPreferences,
@@ -10,6 +18,7 @@ import type {
   EnvSettings,
   EnvSettingsPatch,
   GatewayOverview,
+  LanguageMode,
   MgyInstallView,
   ProxyMode,
   UpdateApplyView,
@@ -25,6 +34,8 @@ interface Props {
   mgyDownloadProgress: DownloadProgressPayload | null;
   desktopDownloadProgress: DownloadProgressPayload | null;
   settingsQueue: SettingsSaveQueue;
+  languageMode: LanguageMode;
+  onChangeLanguage: (mode: LanguageMode) => void;
   appVersion: string;
   desktopUpdate: DesktopUpdateCheckView | null;
   checkingDesktopUpdate: boolean;
@@ -48,11 +59,85 @@ interface Props {
 }
 
 const LOG_LEVELS = ["debug", "info", "warn", "error"] as const;
-const PROXY_MODES: ReadonlyArray<{ value: ProxyMode; label: string }> = [
-  { value: "direct", label: "直连" },
-  { value: "system", label: "系统代理" },
-  { value: "custom", label: "自定义代理" },
+const PROXY_MODES: ReadonlyArray<{
+  value: ProxyMode;
+  labelKey: "settings.proxy.direct" | "settings.proxy.system" | "settings.proxy.custom";
+}> = [
+  { value: "direct", labelKey: "settings.proxy.direct" },
+  { value: "system", labelKey: "settings.proxy.system" },
+  { value: "custom", labelKey: "settings.proxy.custom" },
 ];
+const priorityLocales: Locale[] = ["zh-CN", "en"];
+const locales = [
+  ...priorityLocales,
+  ...(Object.keys(languageNames) as Locale[])
+    .filter((locale) => !priorityLocales.includes(locale))
+    .sort((a, b) => languageNames[a].localeCompare(languageNames[b], "en")),
+];
+
+function LanguagePicker({ mode, disabled, onChange }: {
+  mode: LanguageMode;
+  disabled: boolean;
+  onChange: (mode: LanguageMode) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const { t } = useI18n();
+  const label = (lang: LanguageMode) => lang === "system" ? t("settings.language.system") : languageNames[lang];
+  return (
+    <>
+      <button
+        type="button"
+        className="btn language-trigger"
+        aria-haspopup="dialog"
+        aria-label={`${t("settings.language.aria")} · ${label(mode)}`}
+        disabled={disabled}
+        onClick={() => {
+          dialog.current?.showModal();
+          dialog.current?.querySelector<HTMLInputElement>(":checked")?.focus();
+        }}
+      >
+        <Languages size={15} />
+        <bdi>{label(mode)}</bdi>
+        <ChevronDown size={14} />
+      </button>
+      <dialog
+        ref={dialog}
+        className="language-dialog"
+        aria-labelledby="language-title"
+        onClick={(event) => {
+          if (event.target === event.currentTarget) dialog.current?.close();
+        }}
+      >
+        <div className="language-content">
+          <div className="language-header">
+            <h2 id="language-title">{t("settings.language.label")}</h2>
+            <button type="button" className="btn btn-ghost btn-icon" aria-label={t("common.close")}
+              onClick={() => dialog.current?.close()}>
+              <X size={16} />
+            </button>
+          </div>
+          <div className="language-grid">
+            {(["system", ...locales] as LanguageMode[]).map((lang) => (
+              <label key={lang} className="language-option">
+                <input
+                  type="radio"
+                  name="interface-language"
+                  value={lang}
+                  checked={lang === mode}
+                  disabled={disabled}
+                  onChange={() => onChange(lang)}
+                  onClick={() => dialog.current?.close()}
+                />
+                <bdi lang={lang === "system" ? undefined : lang}>{label(lang)}</bdi>
+                {lang === mode && <Check size={15} />}
+              </label>
+            ))}
+          </div>
+        </div>
+      </dialog>
+    </>
+  );
+}
 
 function applyEnvOverlay(
   base: EnvSettings,
@@ -80,51 +165,21 @@ function applyEnvOverlay(
   return merged;
 }
 
-function formatInstallSourceLabel(src: string): string {
-  switch (src.toLowerCase()) {
-    case "standalone":
-      return "独立安装";
-    case "winget":
-      return "Winget";
-    case "homebrew":
-      return "Homebrew";
-    default:
-      return src || "未知";
-  }
-}
-
 function formatDesktopInstallModeLabel(mode: string): string {
   switch (mode) {
     case "windows_installer":
-      return "Windows 安装版";
+      return t("settings.desktopMode.windowsInstaller");
     case "windows_portable":
-      return "Windows 便携版";
+      return t("settings.desktopMode.windowsPortable");
     case "macos_bundle":
-      return "macOS";
+      return t("settings.desktopMode.macos");
     case "linux_source":
-      return "Linux";
+      return t("settings.desktopMode.linux");
     case "dev":
-      return "开发构建";
+      return t("settings.desktopMode.dev");
     default:
-      return mode || "未知";
+      return mode || t("installSource.unknown");
   }
-}
-
-function formatDownloadStatusLine(
-  progress: DownloadProgressPayload | null,
-  subject: string,
-): string {
-  if (!progress) return `正在下载并校验${subject}…`;
-  if (progress.phase === "fetching_meta") return `正在查询${subject}最新版本信息…`;
-  if (progress.phase === "verifying") return `正在校验${subject} SHA-256…`;
-  if (progress.phase === "extracting") return `正在解压并验证${subject}…`;
-  const mb = (progress.downloaded_bytes / (1024 * 1024)).toFixed(1);
-  if (progress.total_bytes && progress.total_bytes > 0) {
-    const totalMb = (progress.total_bytes / (1024 * 1024)).toFixed(1);
-    const pct = Math.min(100, Math.round((progress.downloaded_bytes / progress.total_bytes) * 100));
-    return `正在下载${subject}（${mb} / ${totalMb} MB · ${pct}%）…`;
-  }
-  return `正在下载${subject}（${mb} MB）…`;
 }
 
 export function SettingsPage({
@@ -136,6 +191,8 @@ export function SettingsPage({
   mgyDownloadProgress,
   desktopDownloadProgress,
   settingsQueue,
+  languageMode,
+  onChangeLanguage,
   appVersion,
   desktopUpdate,
   checkingDesktopUpdate,
@@ -157,6 +214,7 @@ export function SettingsPage({
   onRegisterPrefsSync,
   onRestart,
 }: Props) {
+  const { locale, t: tr } = useI18n();
   const [env, setEnv] = useState<EnvSettings | null>(null);
   const [envLoadError, setEnvLoadError] = useState<string | null>(null);
   const [prefsLoadError, setPrefsLoadError] = useState<string | null>(null);
@@ -290,7 +348,9 @@ export function SettingsPage({
     stagedHydratedRef.current = hydratedOk;
     setStagedHydrated(hydratedOk);
     setHydrateError(
-      hydratedOk ? null : String(hydrateRes.reason ?? "无法读取未保存草稿状态"),
+      hydratedOk
+        ? null
+        : String(hydrateRes.reason ?? t("settings.hydrateErrorFallback")),
     );
 
     let needRetryEnv = false;
@@ -569,7 +629,7 @@ export function SettingsPage({
       try {
         await settingsQueue.discardFailedDrafts();
       } catch (e) {
-        setError(`放弃未保存更改失败：${String(e)}`);
+        setError(t("settings.discardFailed", { err: String(e) }));
         return;
       }
       lastDiscardSeqRef.current = settingsQueue.getSnapshot().discardCompletedSeq;
@@ -600,7 +660,7 @@ export function SettingsPage({
     return (
       <div className="list-card">
         <div className="empty-state">
-          <div className="empty-title">正在读取配置…</div>
+          <div className="empty-title">{tr("settings.loading")}</div>
         </div>
       </div>
     );
@@ -648,7 +708,7 @@ export function SettingsPage({
             }}
           >
             <Loader2 size={13} className="spin" />
-            <span>正在检测本机官方 mgy 状态…</span>
+            <span>{tr("settings.mgyUpdate.detecting")}</span>
           </div>
         </div>
       );
@@ -658,11 +718,14 @@ export function SettingsPage({
       return (
         <div className="form-row" style={{ flexWrap: "wrap" }}>
           <div className="form-row-copy">
-            <div className="form-label">官方 mgy 版本</div>
+            <div className="form-label">{tr("settings.mgyUpdate.label")}</div>
             <div className="form-desc">
               {installingMgy
-                ? formatDownloadStatusLine(mgyDownloadProgress, "官方 mgy")
-                : "未检测到本机 mgy，可直接一键下载或手动指定路径"}
+                ? formatDownloadStatusLine(
+                    mgyDownloadProgress,
+                    tr("settings.mgyUpdate.subject"),
+                  )
+                : tr("settings.mgyUpdate.missingDesc")}
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -671,7 +734,7 @@ export function SettingsPage({
               disabled={installingMgy}
               onClick={() => desktopApi.openExternalUrl(releaseUrl)}
             >
-              手动下载
+              {tr("settings.mgyUpdate.manualDownload")}
             </button>
             <button
               className="btn btn-sm btn-primary"
@@ -683,7 +746,9 @@ export function SettingsPage({
               ) : (
                 <Download size={13} />
               )}
-              {installingMgy ? "下载中…" : "一键下载官方 mgy"}
+              {installingMgy
+                ? tr("settings.mgyUpdate.downloadingBtn")
+                : tr("settings.mgyUpdate.installBtn")}
             </button>
           </div>
         </div>
@@ -694,14 +759,14 @@ export function SettingsPage({
       return (
         <div className="form-row">
           <div className="form-row-copy">
-            <div className="form-label">官方 mgy 版本</div>
-            <div className="form-desc">当前 mgy 版本不支持应用内更新</div>
+            <div className="form-label">{tr("settings.mgyUpdate.label")}</div>
+            <div className="form-desc">{tr("settings.mgyUpdate.unsupportedDesc")}</div>
           </div>
           <button
             className="btn-link"
             onClick={() => desktopApi.openExternalUrl(releaseUrl)}
           >
-            下载最新版
+            {tr("settings.mgyUpdate.downloadLatest")}
           </button>
         </div>
       );
@@ -712,7 +777,7 @@ export function SettingsPage({
         <div className="form-row">
           <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
             <Loader2 size={14} className="spin" style={{ color: "var(--accent)" }} />
-            <span>正在下载并校验更新…</span>
+            <span>{tr("settings.mgyUpdate.applying")}</span>
           </div>
         </div>
       );
@@ -722,13 +787,13 @@ export function SettingsPage({
       return (
         <div className="form-row" style={{ background: "var(--warn-soft)", flexWrap: "wrap" }}>
           <div className="form-row-copy">
-            <div className="form-label">程序正在被占用，需要先停止占用进程才能替换</div>
+            <div className="form-label">{tr("settings.mgyUpdate.lockedTitle")}</div>
             <div className="form-desc">
               {overview.ownership === "running_managed"
-                ? "点击右侧按钮将由后端自动停止受管网关、完成更新并重新启动。"
+                ? tr("settings.mgyUpdate.lockedManaged")
                 : overview.ownership === "stopped"
-                  ? "网关已停止，可点击右侧按钮重新尝试替换更新。"
-                  : "当前为外部实例占用，请先停止外部 mgy 进程后再重试。"}
+                  ? tr("settings.mgyUpdate.lockedStopped")
+                  : tr("settings.mgyUpdate.lockedExternal")}
             </div>
           </div>
           {(overview.ownership === "running_managed" || overview.ownership === "stopped") && (
@@ -737,7 +802,9 @@ export function SettingsPage({
               disabled={busy || prefsBusy}
               onClick={() => void handleRunUpdate()}
             >
-              {overview.ownership === "running_managed" ? "停止网关并更新" : "重试更新"}
+              {overview.ownership === "running_managed"
+                ? tr("settings.mgyUpdate.stopAndUpdate")
+                : tr("settings.mgyUpdate.retryUpdate")}
             </button>
           )}
         </div>
@@ -749,7 +816,15 @@ export function SettingsPage({
         <div className="form-row" style={{ background: "var(--ok-soft)" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12.5 }}>
             <Check size={14} style={{ color: "var(--ok)", flexShrink: 0 }} />
-            <span>{applyResult.message}</span>
+            <div>
+              {applyResult.restart_required ? (
+                <NativeMessage
+                  hint="native.restart"
+                  message={tr("native.restart", { version: applyResult.latest_version })}
+                  detail={applyResult.message}
+                />
+              ) : tr("native.updated", { version: applyResult.latest_version })}
+            </div>
           </div>
         </div>
       );
@@ -758,13 +833,13 @@ export function SettingsPage({
     if (applyResult?.error_code === "check_invalidated") {
       return (
         <div className="form-row" style={{ background: "var(--warn-soft)", flexWrap: "wrap" }}>
-          <span style={{ fontSize: 12.5, flex: 1 }}>{applyResult.message}</span>
+          <span style={{ fontSize: 12.5, flex: 1 }}>{tr("native.invalidated")}</span>
           <button
             className="btn btn-sm btn-primary"
             disabled={checkingUpdate || busy}
             onClick={() => triggerCheckUpdate(true)}
           >
-            重新检查更新
+            {tr("settings.mgyUpdate.recheckUpdate")}
           </button>
         </div>
       );
@@ -773,13 +848,15 @@ export function SettingsPage({
     if (applyResult && !applyResult.up_to_date && applyResult.error_code !== "package_managed") {
       return (
         <div className="form-row" style={{ background: "var(--danger-soft)", flexWrap: "wrap" }}>
-          <span style={{ fontSize: 12.5, flex: 1 }}>{applyResult.message}</span>
+          <div style={{ fontSize: 12.5, flex: 1 }}>
+            <NativeMessage hint="native.updateFailure" detail={applyResult.message} />
+          </div>
           <button
             className="btn btn-sm"
             disabled={busy || prefsBusy}
             onClick={() => void handleRunUpdate()}
           >
-            重试
+            {tr("settings.desktopUpdate.retry")}
           </button>
         </div>
       );
@@ -798,7 +875,7 @@ export function SettingsPage({
             }}
           >
             <Loader2 size={13} className="spin" />
-            <span>正在检查官方 mgy 更新…</span>
+            <span>{tr("settings.mgyUpdate.checking")}</span>
           </div>
         </div>
       );
@@ -807,9 +884,11 @@ export function SettingsPage({
     if (updateCheckError) {
       return (
         <div className="form-row" style={{ background: "var(--danger-soft)", flexWrap: "wrap" }}>
-          <span style={{ fontSize: 12.5, flex: 1 }}>检查更新失败：{updateCheckError}</span>
+          <div style={{ fontSize: 12.5, flex: 1 }}>
+            <NativeMessage hint="native.network" detail={updateCheckError} />
+          </div>
           <button className="btn btn-sm" onClick={() => triggerCheckUpdate(true)}>
-            重试
+            {tr("settings.desktopUpdate.retry")}
           </button>
         </div>
       );
@@ -821,13 +900,16 @@ export function SettingsPage({
           <div className="kv-row" style={{ display: "block" }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <span style={{ fontSize: 12.5, fontWeight: 500 }}>
-                发现新版本 v{updateCheck.latest_version}，请通过 {formatInstallSourceLabel(installSource)} 更新
+                {tr("settings.mgyUpdate.pkgManagedTitle", {
+                  version: updateCheck.latest_version,
+                  source: formatInstallSourceLabel(installSource),
+                })}
               </span>
               <button
                 className="btn-link"
                 onClick={() => desktopApi.openExternalUrl(releaseUrl)}
               >
-                更新说明
+                {tr("settings.desktopUpdate.releaseNotes")}
               </button>
             </div>
             {pkgCommand && (
@@ -835,7 +917,11 @@ export function SettingsPage({
                 <code>{pkgCommand}</code>
                 <button
                   className="btn btn-sm btn-ghost btn-icon"
-                  title={copiedCmd ? "已复制" : "复制升级命令"}
+                  title={
+                    copiedCmd
+                      ? tr("common.copied")
+                      : tr("settings.mgyUpdate.copyCmdTitle")
+                  }
                   onClick={() => void copyCommand(pkgCommand)}
                 >
                   {copiedCmd ? (
@@ -853,15 +939,23 @@ export function SettingsPage({
       return (
         <div className="form-row" style={{ flexWrap: "wrap" }}>
           <div className="form-row-copy">
-            <div className="form-label">发现 mgy 新版本 v{updateCheck.latest_version}</div>
-            <div className="form-desc">当前版本 v{updateCheck.current_version}</div>
+            <div className="form-label">
+              {tr("settings.mgyUpdate.newVersion", {
+                version: updateCheck.latest_version,
+              })}
+            </div>
+            <div className="form-desc">
+              {tr("settings.mgyUpdate.currentVersion", {
+                version: updateCheck.current_version,
+              })}
+            </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <button
               className="btn-link"
               onClick={() => desktopApi.openExternalUrl(releaseUrl)}
             >
-              更新说明
+              {tr("settings.desktopUpdate.releaseNotes")}
             </button>
             <button
               className="btn btn-sm btn-primary"
@@ -869,7 +963,9 @@ export function SettingsPage({
               onClick={() => void handleRunUpdate()}
             >
               <Download size={13} />
-              更新到 v{updateCheck.latest_version}
+              {tr("settings.mgyUpdate.updateTo", {
+                version: updateCheck.latest_version,
+              })}
             </button>
           </div>
         </div>
@@ -878,7 +974,7 @@ export function SettingsPage({
 
     if (updateCheck?.up_to_date) {
       const timeLabel = updateCheckedAt
-        ? new Date(updateCheckedAt).toLocaleTimeString("zh-CN", {
+        ? new Date(updateCheckedAt).toLocaleTimeString(locale, {
             hour: "2-digit",
             minute: "2-digit",
             hour12: false,
@@ -887,10 +983,15 @@ export function SettingsPage({
       return (
         <div className="form-row">
           <div className="form-row-copy">
-            <div className="form-label">官方 mgy 版本</div>
+            <div className="form-label">{tr("settings.mgyUpdate.label")}</div>
             <div className="form-desc">
-              已是最新版本 v{updateCheck.current_version} · {formatInstallSourceLabel(installSource)}
-              {timeLabel ? ` · ${timeLabel} 检查` : ""}
+              {tr("settings.mgyUpdate.upToDate", {
+                version: updateCheck.current_version,
+                source: formatInstallSourceLabel(installSource),
+                checked: timeLabel
+                  ? tr("settings.desktopUpdate.checkedAt", { time: timeLabel })
+                  : "",
+              })}
             </div>
           </div>
           <button
@@ -898,7 +999,7 @@ export function SettingsPage({
             disabled={checkingUpdate}
             onClick={() => triggerCheckUpdate(true)}
           >
-            重新检查
+            {tr("settings.desktopUpdate.recheck")}
           </button>
         </div>
       );
@@ -907,13 +1008,16 @@ export function SettingsPage({
     return (
       <div className="form-row">
         <div className="form-row-copy">
-          <div className="form-label">官方 mgy 版本</div>
+          <div className="form-label">{tr("settings.mgyUpdate.label")}</div>
           <div className="form-desc">
-            当前版本 v{overview.mgy_version || "未知"} · {formatInstallSourceLabel(installSource)}
+            {tr("settings.mgyUpdate.currentWithSource", {
+              version: overview.mgy_version || tr("installSource.unknown"),
+              source: formatInstallSourceLabel(installSource),
+            })}
           </div>
         </div>
         <button className="btn btn-sm" onClick={() => triggerCheckUpdate(true)}>
-          检查更新
+          {tr("settings.desktopUpdate.checkBtn")}
         </button>
       </div>
     );
@@ -939,7 +1043,12 @@ export function SettingsPage({
         <div className="form-row">
           <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
             <Loader2 size={14} className="spin" style={{ color: "var(--accent)" }} />
-            <span>{formatDownloadStatusLine(desktopDownloadProgress, "桌面端更新包")}</span>
+            <span>
+              {formatDownloadStatusLine(
+                desktopDownloadProgress,
+                tr("settings.desktopUpdate.subject"),
+              )}
+            </span>
           </div>
         </div>
       );
@@ -950,7 +1059,7 @@ export function SettingsPage({
         <div className="form-row" style={{ background: "var(--ok-soft)" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12.5 }}>
             <Check size={14} style={{ color: "var(--ok)", flexShrink: 0 }} />
-            <span>{desktopUpdateApply.message}</span>
+            <span>{tr("native.installing", { version: desktopUpdateApply.target_version })}</span>
           </div>
         </div>
       );
@@ -966,13 +1075,18 @@ export function SettingsPage({
             flexWrap: "wrap",
           }}
         >
-          <span style={{ fontSize: 12.5, flex: 1 }}>{desktopUpdateApply.message}</span>
+          <div style={{ fontSize: 12.5, flex: 1 }}>
+            {isInvalidated ? tr("native.invalidated")
+              : desktopUpdateApply.error_code === "manual_download_required" ? tr("native.manual")
+              : desktopUpdateApply.error_code === "asset_missing" ? tr("native.missing")
+              : <NativeMessage hint="native.updateFailure" detail={desktopUpdateApply.message} />}
+          </div>
           <button
             className="btn btn-sm"
             disabled={checkingDesktopUpdate || busy}
             onClick={() => onCheckDesktopUpdate(true)}
           >
-            重新检查
+            {tr("settings.desktopUpdate.recheck")}
           </button>
         </div>
       );
@@ -991,7 +1105,7 @@ export function SettingsPage({
             }}
           >
             <Loader2 size={13} className="spin" />
-            <span>正在检查桌面端更新…</span>
+            <span>{tr("settings.desktopUpdate.checking")}</span>
           </div>
         </div>
       );
@@ -1000,14 +1114,14 @@ export function SettingsPage({
     if (desktopUpdateError) {
       return (
         <div className="form-row" style={{ background: "var(--danger-soft)", flexWrap: "wrap" }}>
-          <span style={{ fontSize: 12.5, flex: 1 }}>
-            检查桌面端更新失败：{desktopUpdateError}
-          </span>
+          <div style={{ fontSize: 12.5, flex: 1 }}>
+            <NativeMessage hint="native.network" detail={desktopUpdateError} />
+          </div>
           <button
             className="btn btn-sm"
             onClick={() => onCheckDesktopUpdate(true)}
           >
-            重试
+            {tr("settings.desktopUpdate.retry")}
           </button>
         </div>
       );
@@ -1017,8 +1131,12 @@ export function SettingsPage({
       const modeLabel = formatDesktopInstallModeLabel(desktopUpdate.install_mode);
       const applyBtnText =
         desktopUpdate.install_mode === "windows_installer"
-          ? `下载并安装 v${desktopUpdate.latest_version}`
-          : `一键更新到 v${desktopUpdate.latest_version}`;
+          ? tr("settings.desktopUpdate.installBtn", {
+              version: desktopUpdate.latest_version,
+            })
+          : tr("settings.desktopUpdate.portableBtn", {
+              version: desktopUpdate.latest_version,
+            });
       return (
         <div className="kv-row" style={{ display: "block" }}>
           <div
@@ -1032,10 +1150,15 @@ export function SettingsPage({
           >
             <div className="form-row-copy">
               <div className="form-label">
-                发现桌面端新版本 v{desktopUpdate.latest_version}
+                {tr("settings.desktopUpdate.newVersion", {
+                  version: desktopUpdate.latest_version,
+                })}
               </div>
               <div className="form-desc">
-                当前版本 v{desktopUpdate.current_version} · {modeLabel}
+                {tr("settings.desktopUpdate.currentWithMode", {
+                  version: desktopUpdate.current_version,
+                  mode: modeLabel,
+                })}
               </div>
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
@@ -1043,7 +1166,7 @@ export function SettingsPage({
                 className="btn-link"
                 onClick={() => desktopApi.openExternalUrl(releaseUrl)}
               >
-                更新说明
+                {tr("settings.desktopUpdate.releaseNotes")}
               </button>
               {desktopUpdate.can_self_update ? (
                 <button
@@ -1060,7 +1183,7 @@ export function SettingsPage({
                   onClick={() => desktopApi.openExternalUrl(releaseUrl)}
                 >
                   <Download size={13} />
-                  前往下载
+                  {tr("settings.desktopUpdate.goDownload")}
                 </button>
               )}
             </div>
@@ -1085,7 +1208,7 @@ export function SettingsPage({
 
     if (desktopUpdate?.up_to_date) {
       const timeLabel = desktopUpdate.checked_at_ms
-        ? new Date(desktopUpdate.checked_at_ms).toLocaleTimeString("zh-CN", {
+        ? new Date(desktopUpdate.checked_at_ms).toLocaleTimeString(locale, {
             hour: "2-digit",
             minute: "2-digit",
             hour12: false,
@@ -1094,11 +1217,15 @@ export function SettingsPage({
       return (
         <div className="form-row">
           <div className="form-row-copy">
-            <div className="form-label">桌面端版本</div>
+            <div className="form-label">{tr("settings.desktopUpdate.label")}</div>
             <div className="form-desc">
-              已是最新版本 v{desktopUpdate.current_version} ·{" "}
-              {formatDesktopInstallModeLabel(desktopUpdate.install_mode)}
-              {timeLabel ? ` · ${timeLabel} 检查` : ""}
+              {tr("settings.desktopUpdate.upToDate", {
+                version: desktopUpdate.current_version,
+                mode: formatDesktopInstallModeLabel(desktopUpdate.install_mode),
+                checked: timeLabel
+                  ? tr("settings.desktopUpdate.checkedAt", { time: timeLabel })
+                  : "",
+              })}
             </div>
           </div>
           <button
@@ -1106,7 +1233,7 @@ export function SettingsPage({
             disabled={checkingDesktopUpdate}
             onClick={() => onCheckDesktopUpdate(true)}
           >
-            重新检查
+            {tr("settings.desktopUpdate.recheck")}
           </button>
         </div>
       );
@@ -1115,15 +1242,17 @@ export function SettingsPage({
     return (
       <div className="form-row">
         <div className="form-row-copy">
-          <div className="form-label">桌面端版本</div>
-          <div className="form-desc">当前版本 v{appVersion}</div>
+          <div className="form-label">{tr("settings.desktopUpdate.label")}</div>
+          <div className="form-desc">
+            {tr("settings.desktopUpdate.currentOnly", { version: appVersion })}
+          </div>
         </div>
         <button
           className="btn btn-sm"
           disabled={checkingDesktopUpdate}
           onClick={() => onCheckDesktopUpdate(true)}
         >
-          检查更新
+          {tr("settings.desktopUpdate.checkBtn")}
         </button>
       </div>
     );
@@ -1135,12 +1264,12 @@ export function SettingsPage({
         <div className="banner banner-warn">
           <div className="banner-body">
             <div>
-              <div className="banner-title">尚未读取未保存草稿状态，已暂时锁定设置编辑</div>
-              <div className="banner-desc">{hydrateError}</div>
+              <div className="banner-title">{tr("settings.banner.hydrateTitle")}</div>
+              <div className="banner-desc"><NativeMessage hint="native.settings" detail={hydrateError} /></div>
             </div>
           </div>
           <button className="btn btn-sm" onClick={() => void loadAllSettings()}>
-            重试读取
+            {tr("settings.banner.retryRead")}
           </button>
         </div>
       )}
@@ -1149,8 +1278,8 @@ export function SettingsPage({
         <div className="banner banner-danger">
           <div className="banner-body">
             <div>
-              <div className="banner-title">操作失败</div>
-              <div className="banner-desc">{combinedError}</div>
+              <div className="banner-title">{tr("settings.banner.opFailed")}</div>
+              <div className="banner-desc"><NativeMessage hint="native.settings" detail={combinedError} /></div>
             </div>
           </div>
           {(queueState.hasFailedEnv || queueState.hasFailedPrefs) && (
@@ -1165,7 +1294,9 @@ export function SettingsPage({
                 }
                 onClick={() => void handleDiscardFailedDrafts()}
               >
-                {discardingBusy ? "正在放弃…" : "放弃未保存更改"}
+                {discardingBusy
+                  ? tr("settings.banner.discarding")
+                  : tr("settings.banner.discardUnsaved")}
               </button>
               <button
                 className="btn btn-sm"
@@ -1184,7 +1315,7 @@ export function SettingsPage({
                   }
                 }}
               >
-                重试保存
+                {tr("settings.banner.retrySave")}
               </button>
             </div>
           )}
@@ -1196,11 +1327,13 @@ export function SettingsPage({
           <div className="banner banner-warn">
             <div className="banner-body">
               <div>
-                <div className="banner-title">有尚未生效的修改</div>
+                <div className="banner-title">
+                  {tr("settings.banner.pendingRestartTitle")}
+                </div>
                 <div className="banner-desc">
                   {overview.ownership === "running_managed"
-                    ? "重启本地网关后，新版本或新配置会立即生效。"
-                    : "当前网关由外部进程运行，请接管或手动重启外部 mgy 后生效。"}
+                    ? tr("settings.banner.pendingRestartManaged")
+                    : tr("settings.banner.pendingRestartExternal")}
                 </div>
               </div>
             </div>
@@ -1211,7 +1344,7 @@ export function SettingsPage({
                 onClick={onRestart}
               >
                 <RefreshCw size={13} />
-                重启网关
+                {tr("settings.banner.restartGateway")}
               </button>
             )}
           </div>
@@ -1219,20 +1352,20 @@ export function SettingsPage({
 
       <div className="section">
         <div className="section-header">
-          <h2 className="section-title">桌面端与 mgy 程序</h2>
+          <h2 className="section-title">{tr("settings.section.appAndMgy")}</h2>
           {queueState.prefsSaveState !== "idle" && (
             <span
               className="section-hint"
               style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
             >
               {queueState.prefsSaveState === "saving" ? (
-                "正在保存…"
+                tr("settings.saveState.saving")
               ) : queueState.prefsSaveState === "error" ? (
-                "保存失败（待重试）"
+                tr("settings.saveState.error")
               ) : (
                 <>
                   <Check size={13} style={{ color: "var(--ok)" }} />
-                  已保存
+                  {tr("settings.saveState.saved")}
                 </>
               )}
             </span>
@@ -1241,8 +1374,20 @@ export function SettingsPage({
         <div className="list-card">
           <div className="form-row">
             <div className="form-row-copy">
-              <div className="form-label">开机自动启动并隐藏到托盘</div>
-              <div className="form-desc">仅写入当前用户登录项，无需管理员权限</div>
+              <div className="form-label">{tr("settings.language.label")}</div>
+              <div className="form-desc">{tr("settings.language.desc")}</div>
+            </div>
+            <LanguagePicker
+              mode={languageMode}
+              disabled={queueState.frozenForQuit || applyingDesktopUpdate}
+              onChange={onChangeLanguage}
+            />
+          </div>
+
+          <div className="form-row">
+            <div className="form-row-copy">
+              <div className="form-label">{tr("settings.autostart.label")}</div>
+              <div className="form-desc">{tr("settings.autostart.desc")}</div>
             </div>
             <label className="toggle">
               <input
@@ -1258,11 +1403,11 @@ export function SettingsPage({
           {!prefs && prefsLoadError && (
             <div className="form-row" style={{ background: "var(--danger-soft)", flexWrap: "wrap" }}>
               <div className="form-row-copy">
-                <div className="form-label">无法读取桌面端偏好配置</div>
-                <div className="form-desc">{prefsLoadError}</div>
+                <div className="form-label">{tr("settings.prefsLoadError.title")}</div>
+                <div className="form-desc"><NativeMessage hint="native.settings" detail={prefsLoadError} /></div>
               </div>
               <button className="btn btn-sm" onClick={() => void loadAllSettings()}>
-                重新读取
+                {tr("settings.prefsLoadError.retry")}
               </button>
             </div>
           )}
@@ -1271,8 +1416,8 @@ export function SettingsPage({
             <>
               <div className="form-row">
                 <div className="form-row-copy">
-                  <div className="form-label">启动桌面端时自动拉起网关</div>
-                  <div className="form-desc">打开软件后自动在后台启动受管网关</div>
+                  <div className="form-label">{tr("settings.autoStartGateway.label")}</div>
+                  <div className="form-desc">{tr("settings.autoStartGateway.desc")}</div>
                 </div>
                 <label className="toggle">
                   <input
@@ -1292,14 +1437,14 @@ export function SettingsPage({
 
               <div className="form-row">
                 <div className="form-row-copy">
-                  <div className="form-label">mgy 程序路径</div>
-                  <div className="form-desc">留空则自动探测同目录、PATH 与常见安装路径</div>
+                  <div className="form-label">{tr("settings.mgyPath.label")}</div>
+                  <div className="form-desc">{tr("settings.mgyPath.desc")}</div>
                 </div>
                 <input
                   className="input mono"
                   style={{ width: 270 }}
                   disabled={busy || effectiveApplyingUpdate || installingMgy || editLocked}
-                  placeholder={overview?.mgy_path || "留空自动探测"}
+                  placeholder={overview?.mgy_path || tr("settings.mgyPath.placeholder")}
                   value={prefs.mgy_path ?? ""}
                   onChange={(e) =>
                     commitPrefs(
@@ -1317,12 +1462,10 @@ export function SettingsPage({
 
               <div className="form-row">
                 <div className="form-row-copy">
-                  <div className="form-label">网络代理</div>
-                  <div className="form-desc">
-                    用于桌面端更新与一键下载官方 mgy（自定义与系统代理同步透传给 mgy 更新）
-                  </div>
+                  <div className="form-label">{tr("settings.proxy.label")}</div>
+                  <div className="form-desc">{tr("settings.proxy.desc")}</div>
                 </div>
-                <div className="seg-ctrl" role="group" aria-label="网络代理">
+                <div className="seg-ctrl" role="group" aria-label={tr("settings.proxy.aria")}>
                   {PROXY_MODES.map((opt) => {
                     const activeMode = prefs.proxy_mode || "system";
                     return (
@@ -1348,7 +1491,7 @@ export function SettingsPage({
                           commitPrefs(nextPrefs);
                         }}
                       >
-                        {opt.label}
+                        {tr(opt.labelKey)}
                       </button>
                     );
                   })}
@@ -1358,14 +1501,14 @@ export function SettingsPage({
               {(prefs.proxy_mode || "system") === "custom" && (
                 <div className="form-row">
                   <div className="form-row-copy">
-                    <div className="form-label">自定义代理地址</div>
+                    <div className="form-label">{tr("settings.customProxy.label")}</div>
                     <div
                       className="form-desc"
                       style={customProxyMissing ? { color: "var(--warn)" } : undefined}
                     >
                       {customProxyMissing
-                        ? "请填写 HTTP 代理地址（例如 http://127.0.0.1:7890），留空时无法检查或下载更新"
-                        : "支持 HTTP 代理（自动转发 HTTPS 流量），例如 http://127.0.0.1:7890"}
+                        ? tr("settings.customProxy.missingDesc")
+                        : tr("settings.customProxy.desc")}
                     </div>
                   </div>
                   <input
@@ -1394,16 +1537,14 @@ export function SettingsPage({
 
               <div className="form-row">
                 <div className="form-row-copy">
-                  <div className="form-label">GitHub 镜像加速源</div>
-                  <div className="form-desc">
-                    可选，加速下载官方 mgy 与桌面端更新（仍强制校验 SHA-256）
-                  </div>
+                  <div className="form-label">{tr("settings.mirror.label")}</div>
+                  <div className="form-desc">{tr("settings.mirror.desc")}</div>
                 </div>
                 <input
                   className="input mono"
                   style={{ width: 270 }}
                   disabled={busy || effectiveApplyingUpdate || installingMgy || editLocked}
-                  placeholder="留空直连，如 https://gh-proxy.com/"
+                  placeholder={tr("settings.mirror.placeholder")}
                   value={prefs.github_mirror_url ?? ""}
                   onChange={(e) =>
                     commitPrefs(
@@ -1431,20 +1572,20 @@ export function SettingsPage({
 
       <div className="section">
         <div className="section-header">
-          <h2 className="section-title">网关常用配置（.env）</h2>
+          <h2 className="section-title">{tr("settings.section.env")}</h2>
           {queueState.envSaveState !== "idle" && (
             <span
               className="section-hint"
               style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
             >
               {queueState.envSaveState === "saving" ? (
-                "正在保存…"
+                tr("settings.saveState.saving")
               ) : queueState.envSaveState === "error" ? (
-                "保存失败（待重试）"
+                tr("settings.saveState.error")
               ) : (
                 <>
                   <Check size={13} style={{ color: "var(--ok)" }} />
-                  已保存
+                  {tr("settings.saveState.saved")}
                 </>
               )}
             </span>
@@ -1454,24 +1595,24 @@ export function SettingsPage({
           {!env ? (
             <div className="form-row" style={{ background: "var(--danger-soft)", flexWrap: "wrap" }}>
               <div className="form-row-copy">
-                <div className="form-label">无法读取 .env 配置文件</div>
+                <div className="form-label">{tr("settings.env.loadFailedTitle")}</div>
                 <div className="form-desc">
-                  {envLoadError || "配置文件编码或读取异常，为防止覆盖原有内容，已阻止编辑保存。"}
+                  {envLoadError ? <NativeMessage hint="native.settings" detail={envLoadError} /> : tr("settings.env.loadFailedFallback")}
                 </div>
               </div>
               <button className="btn btn-sm" onClick={() => void reloadEnv()}>
-                重新读取
+                {tr("settings.prefsLoadError.retry")}
               </button>
             </div>
           ) : (
             <>
               <div className="form-row">
-                <div className="form-row-copy" title="环境变量：MULTIGRAVITY_PORT">
-                  <div className="form-label">监听端口</div>
+                <div className="form-row-copy" title={tr("settings.env.portTitle")}>
+                  <div className="form-label">{tr("settings.env.portLabel")}</div>
                   <div className="form-desc">
                     {env.port_is_explicit
-                      ? `已显式配置（默认 ${env.default_port}）`
-                      : `当前使用默认端口 ${env.default_port}（未显式覆盖）`}
+                      ? tr("settings.env.portExplicit", { port: env.default_port })
+                      : tr("settings.env.portDefault", { port: env.default_port })}
                   </div>
                 </div>
                 <input
@@ -1491,15 +1632,15 @@ export function SettingsPage({
               </div>
 
               <div className="form-row">
-                <div className="form-row-copy" title="环境变量：MULTIGRAVITY_HOST">
-                  <div className="form-label">监听地址</div>
-                  <div className="form-desc">留空监听全网卡，127.0.0.1 仅允许本机访问</div>
+                <div className="form-row-copy" title={tr("settings.env.hostTitle")}>
+                  <div className="form-label">{tr("settings.env.hostLabel")}</div>
+                  <div className="form-desc">{tr("settings.env.hostDesc")}</div>
                 </div>
                 <input
                   className="input mono"
                   style={{ width: 200 }}
                   disabled={editLocked}
-                  placeholder="留空为全网卡"
+                  placeholder={tr("settings.env.hostPlaceholder")}
                   value={env.host}
                   onChange={(e) => commitEnvPatch({ host: e.target.value }, 450)}
                   onBlur={() => {
@@ -1511,9 +1652,9 @@ export function SettingsPage({
               </div>
 
               <div className="form-row">
-                <div className="form-row-copy" title="环境变量：MULTIGRAVITY_ENABLE_IPV6">
-                  <div className="form-label">启用 IPv4 / IPv6 双栈监听</div>
-                  <div className="form-desc">同时接受 IPv4 与 IPv6 局域网连接</div>
+                <div className="form-row-copy" title={tr("settings.env.ipv6Title")}>
+                  <div className="form-label">{tr("settings.env.ipv6Label")}</div>
+                  <div className="form-desc">{tr("settings.env.ipv6Desc")}</div>
                 </div>
                 <label className="toggle">
                   <input
@@ -1527,9 +1668,9 @@ export function SettingsPage({
               </div>
 
               <div className="form-row">
-                <div className="form-row-copy" title="环境变量：MULTIGRAVITY_TRUST_LAN">
-                  <div className="form-label">信任局域网免配对访问</div>
-                  <div className="form-desc">建议保持关闭以确保连接安全</div>
+                <div className="form-row-copy" title={tr("settings.env.trustLanTitle")}>
+                  <div className="form-label">{tr("settings.env.trustLanLabel")}</div>
+                  <div className="form-desc">{tr("settings.env.trustLanDesc")}</div>
                 </div>
                 <label className="toggle">
                   <input
@@ -1543,11 +1684,11 @@ export function SettingsPage({
               </div>
 
               <div className="form-row">
-                <div className="form-row-copy" title="环境变量：MULTIGRAVITY_LOG_LEVEL">
-                  <div className="form-label">日志级别</div>
-                  <div className="form-desc">控制网关输出日志的详细程度</div>
+                <div className="form-row-copy" title={tr("settings.env.logLevelTitle")}>
+                  <div className="form-label">{tr("settings.env.logLevelLabel")}</div>
+                  <div className="form-desc">{tr("settings.env.logLevelDesc")}</div>
                 </div>
-                <div className="seg-ctrl" role="group" aria-label="日志级别">
+                <div className="seg-ctrl" role="group" aria-label={tr("settings.env.logLevelAria")}>
                   {LOG_LEVELS.map((lv) => (
                     <button
                       key={lv}
@@ -1563,9 +1704,9 @@ export function SettingsPage({
               </div>
 
               <div className="form-row">
-                <div className="form-row-copy" title="环境变量：QUOTA_ALERT_ENABLED">
-                  <div className="form-label">后台配额告警轮询</div>
-                  <div className="form-desc">配额将耗尽时向已配对设备推送提醒</div>
+                <div className="form-row-copy" title={tr("settings.env.quotaTitle")}>
+                  <div className="form-label">{tr("settings.env.quotaLabel")}</div>
+                  <div className="form-desc">{tr("settings.env.quotaDesc")}</div>
                 </div>
                 <label className="toggle">
                   <input
@@ -1581,9 +1722,9 @@ export function SettingsPage({
               </div>
 
               <div className="form-row">
-                <div className="form-row-copy" title="环境变量：APNS_ENABLED / LIVE_ACTIVITY_PUSH_ENABLED">
-                  <div className="form-label">iOS 推送与灵动岛</div>
-                  <div className="form-desc">开启远程通知及锁屏实时进度更新</div>
+                <div className="form-row-copy" title={tr("settings.env.apnsTitle")}>
+                  <div className="form-label">{tr("settings.env.apnsLabel")}</div>
+                  <div className="form-desc">{tr("settings.env.apnsDesc")}</div>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 18 }}>
                   <label style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
@@ -1607,7 +1748,11 @@ export function SettingsPage({
                       gap: 8,
                       opacity: env.apns_enabled ? 1 : 0.5,
                     }}
-                    title={env.apns_enabled ? undefined : "需先开启 APNs 推送后才可启用灵动岛"}
+                    title={
+                      env.apns_enabled
+                        ? undefined
+                        : tr("settings.env.liveActivityRequiresApns")
+                    }
                   >
                     <span className="toggle">
                       <input
@@ -1622,7 +1767,9 @@ export function SettingsPage({
                       />
                       <span className="toggle-track" />
                     </span>
-                    <span style={{ fontSize: 12.5 }}>灵动岛</span>
+                    <span style={{ fontSize: 12.5 }}>
+                      {tr("settings.env.liveActivityLabel")}
+                    </span>
                   </label>
                 </div>
               </div>

@@ -1,4 +1,5 @@
 import { getVersion } from "@tauri-apps/api/app";
+import { version as packageVersion } from "../../package.json";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -13,6 +14,8 @@ import type {
   EnvSettings,
   EnvSettingsPatch,
   GatewayOverview,
+  LanguageMode,
+  Locale,
   LogEntry,
   MgyInstallView,
   PairingSessionInfo,
@@ -26,7 +29,7 @@ import type {
 } from "./types";
 
 export const desktopApi = {
-  getAppVersion: () => getVersion().catch(() => "0.1.0"),
+  getAppVersion: () => getVersion().catch(() => packageVersion),
   initDocumentSession: () => invoke<number>("init_document_session"),
   ackQuitPrepare: (reqId: number) => invoke<void>("ack_quit_prepare", { reqId }),
   getOverview: (checkService = false) =>
@@ -113,6 +116,16 @@ export const desktopApi = {
   ) => invoke<void>("stage_pending_prefs", { windowSession, stageGen, prefs }),
   setThemePreference: (themeMode: "system" | "light" | "dark") =>
     invoke<string>("set_theme_preference", { themeMode }),
+  setLanguagePreference: (
+    languageMode: LanguageMode,
+    resolvedLang: Locale,
+    interactive: boolean,
+  ) =>
+    invoke<{ language: LanguageMode; tray_error: string | null }>("set_language_preference", {
+      languageMode,
+      resolvedLang,
+      interactive,
+    }),
   getAutostartEnabled: () => invoke<boolean>("get_autostart_enabled"),
   setAutostartEnabled: (enabled: boolean) =>
     invoke<boolean>("set_autostart_enabled", { enabled }),

@@ -1,6 +1,6 @@
 [package]
 name = "multigravity-desktop"
-version = "0.3.0"
+version = "0.4.0"
 description = "Lightweight companion desktop client for Multigravity (mgy)"
 authors = ["HelloWorldGitHub114"]
 license = "MIT"
@@ -25,6 +25,7 @@ chrono = { version = "0.4", features = ["clock"] }
 if-addrs = "0.13"
 sha2 = "0.10"
 semver = "1"
+sys-locale = "0.3"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tar = "0.4"

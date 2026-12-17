@@ -669,7 +669,7 @@ fn validate_env_value(key: &str, value: &str) -> Result<(), String> {
 /// 同目录独占 0600 临时文件 + fsync + 原子替换（拒绝覆盖符号链接，失败时自动清理临时文件）
 pub fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = target_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| crate::ui_error::file_error("创建配置目录失败", &e))?;
     }
 
     let existing_perms = match fs::symlink_metadata(target_path) {
@@ -683,7 +683,7 @@ pub fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), String>
             Some(meta.permissions())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("读取目标文件状态失败: {e}")),
+        Err(e) => return Err(crate::ui_error::file_error("读取目标文件状态失败", &e)),
     };
 
     let parent_dir = target_path.parent().unwrap_or_else(|| Path::new("."));
@@ -705,26 +705,26 @@ pub fn atomic_write_file(target_path: &Path, bytes: &[u8]) -> Result<(), String>
 
     let mut tmp_file = open_opts
         .open(&tmp_path)
-        .map_err(|e| format!("创建临时配置文件失败: {e}"))?;
+        .map_err(|e| crate::ui_error::file_error("创建临时配置文件失败", &e))?;
 
     if let Err(e) = tmp_file.write_all(bytes).and_then(|_| tmp_file.sync_all()) {
         drop(tmp_file);
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("写入临时配置文件失败: {e}"));
+        return Err(crate::ui_error::file_error("写入临时配置文件失败", &e));
     }
     drop(tmp_file);
 
     if let Some(perms) = existing_perms {
         if let Err(e) = fs::set_permissions(&tmp_path, perms) {
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!("恢复配置文件权限失败: {e}"));
+            return Err(crate::ui_error::file_error("恢复配置文件权限失败", &e));
         }
     }
 
     // 直接覆盖式原子重命名（Rust 标准库在 Windows 与 Unix 上均支持目标文件替换，避免先删原文件造成丢失窗口）
     fs::rename(&tmp_path, target_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
-        format!("替换配置文件失败: {e}")
+        crate::ui_error::file_error("替换配置文件失败", &e)
     })
 }
 
@@ -737,7 +737,7 @@ pub fn save_env_settings_at_with_default_port(
     let mut updates: Vec<(&str, String)> = Vec::new();
     if let Some(port) = patch.port {
         if port == 0 {
-            return Err("监听端口必须在 1 到 65535 之间".to_string());
+            return Err("[desktop:invalid_port] 监听端口必须在 1 到 65535 之间".to_string());
         }
         updates.push(("MULTIGRAVITY_PORT", port.to_string()));
     }

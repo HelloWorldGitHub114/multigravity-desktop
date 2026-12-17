@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, Check, Copy, Loader2, Play, Search, Trash2 } from "lucide-react";
 import { desktopApi } from "../lib/api";
+import { useI18n } from "../lib/i18n";
 import type { LogEntry } from "../lib/types";
 
 interface Props {
@@ -22,6 +23,7 @@ export function LogsPage({
   onStartGateway,
   onClear,
 }: Props) {
+  const { t } = useI18n();
   const [levelFilter, setLevelFilter] = useState<"all" | "warn" | "error">("all");
   const [query, setQuery] = useState("");
   const [stickToBottom, setStickToBottom] = useState(true);
@@ -77,40 +79,40 @@ export function LogsPage({
           <Search size={13} />
           <input
             className="input input-search"
-            placeholder="筛选关键词…"
+            placeholder={t("logs.searchPlaceholder")}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
         </div>
 
-        <div className="seg-ctrl" role="group" aria-label="日志级别筛选">
+        <div className="seg-ctrl" role="group" aria-label={t("logs.levelFilterAria")}>
           <button
             type="button"
             className={`seg-opt ${levelFilter === "all" ? "active" : ""}`}
             onClick={() => setLevelFilter("all")}
           >
-            全部
+            {t("logs.filter.all")}
           </button>
           <button
             type="button"
             className={`seg-opt ${levelFilter === "warn" ? "active" : ""}`}
             onClick={() => setLevelFilter("warn")}
           >
-            警告+
+            {t("logs.filter.warn")}
           </button>
           <button
             type="button"
             className={`seg-opt ${levelFilter === "error" ? "active" : ""}`}
             onClick={() => setLevelFilter("error")}
           >
-            仅错误
+            {t("logs.filter.error")}
           </button>
         </div>
 
-        <div style={{ marginLeft: "auto", display: "flex", gap: 4 }}>
+        <div style={{ marginInlineStart: "auto", display: "flex", gap: 4 }}>
           <button
             className="btn btn-sm btn-ghost"
-            title="复制脱敏日志"
+            title={t("logs.action.copySanitized")}
             onClick={() => void handleCopySanitized()}
           >
             {copied ? (
@@ -118,11 +120,11 @@ export function LogsPage({
             ) : (
               <Copy size={13} />
             )}
-            {copied ? "已复制" : "复制脱敏日志"}
+            {copied ? t("common.copied") : t("logs.action.copySanitized")}
           </button>
           <button className="btn btn-sm btn-ghost" onClick={onClear}>
             <Trash2 size={13} />
-            清空
+            {t("logs.action.clear")}
           </button>
         </div>
       </div>
@@ -142,8 +144,8 @@ export function LogsPage({
             >
               <span>
                 {gatewayOnline
-                  ? "当前没有匹配的受管网关日志。"
-                  : "本地网关未运行，启动后实时日志将在此显示。"}
+                  ? t("logs.empty.online")
+                  : t("logs.empty.offline")}
               </span>
               {!gatewayOnline && canStartGateway && (
                 <button
@@ -156,13 +158,15 @@ export function LogsPage({
                   ) : (
                     <Play size={10} className="btn-start-icon" />
                   )}
-                  {startingGateway ? "正在启动…" : "启动网关"}
+                  {startingGateway
+                    ? t("gateway.action.starting")
+                    : t("gateway.action.start")}
                 </button>
               )}
             </div>
           ) : (
             filtered.map((entry) => (
-              <div className="log-line" key={entry.seq}>
+              <div className="log-line" dir="ltr" key={entry.seq}>
                 <span className="log-ts">{entry.timestamp}</span>
                 <span className={`log-lvl-${entry.level}`}>
                   {entry.level.toUpperCase()}
@@ -179,7 +183,7 @@ export function LogsPage({
             onClick={jumpToLatest}
           >
             <ArrowDown size={12} />
-            回到最新
+            {t("logs.action.jumpLatest")}
           </button>
         )}
       </div>

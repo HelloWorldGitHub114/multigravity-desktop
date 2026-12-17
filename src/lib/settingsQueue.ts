@@ -1,4 +1,5 @@
 import { desktopApi } from "./api";
+import { t } from "./i18n";
 import type {
   AppPreferences,
   EnvSettings,
@@ -390,9 +391,7 @@ export class SettingsSaveQueue {
     if (this.activeQuitReqId !== reqId) {
       return;
     }
-    this.promoteFrozenDebouncedToFailed(
-      "退出前同步设置草稿失败，请重试保存或放弃更改。",
-    );
+    this.promoteFrozenDebouncedToFailed(t("queue.quitSyncFailed"));
     this.activeQuitReqId = null;
     this.handedOffQuitReqId = null;
     this.frozenForQuit = false;
@@ -478,9 +477,7 @@ export class SettingsSaveQueue {
 
   /** 退出准备阶段交接失败被取消后解冻前端编辑，并将冻结中的防抖缓冲转为显式可重试/可放弃的失败草稿 */
   unfreezeAfterQuitCancelled() {
-    this.promoteFrozenDebouncedToFailed(
-      "退出前同步设置草稿失败，请重试保存或放弃更改。",
-    );
+    this.promoteFrozenDebouncedToFailed(t("queue.quitSyncFailed"));
     this.activeQuitReqId = null;
     this.handedOffQuitReqId = null;
     this.frozenForQuit = false;
@@ -536,7 +533,7 @@ export class SettingsSaveQueue {
       }
       if (this.frozenForQuit) {
         this.promoteFrozenDebouncedToFailed(
-          payload.reason || "前台设置草稿交接超时，已保留当前修改，请重试保存。",
+          payload.reason || t("queue.quitHandoffTimeout"),
         );
         this.activeQuitReqId = null;
         this.handedOffQuitReqId = null;
@@ -669,9 +666,7 @@ export class SettingsSaveQueue {
       return staged;
     } catch {
       if (canAuthoritativeReconcile && this.activeQuitReqId === reqId) {
-        this.promoteFrozenDebouncedToFailed(
-          "退出时部分设置未保存，且读取原生暂存状态失败，请重试保存或放弃更改。",
-        );
+        this.promoteFrozenDebouncedToFailed(t("queue.quitReadStagedFailed"));
       }
       return EMPTY_STAGED;
     } finally {
@@ -744,7 +739,7 @@ export class SettingsSaveQueue {
         this.envError = staged.env_error;
         this.envSaveState = "error";
       } else if (authoritativeReconcile || this.envSaveState === "idle") {
-        this.envError = "上次有尚未保存的 .env 配置草稿，请重试保存。";
+        this.envError = t("queue.unsavedEnvDraft");
         this.envSaveState = "error";
       }
       changed = true;
@@ -774,7 +769,7 @@ export class SettingsSaveQueue {
           this.prefsError = staged.prefs_error;
           this.prefsSaveState = "error";
         } else if (authoritativeReconcile || this.prefsSaveState === "idle") {
-          this.prefsError = "上次有尚未保存的桌面端偏好草稿，请重试保存。";
+          this.prefsError = t("queue.unsavedPrefsDraft");
           this.prefsSaveState = "error";
         }
         changed = true;

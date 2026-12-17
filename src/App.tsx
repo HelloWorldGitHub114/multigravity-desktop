@@ -1,5 +1,7 @@
+import { NativeMessage } from "./lib/NativeMessage";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { version as packageVersion } from "../package.json";
 import {
   Activity,
   Copy as RestoreIcon,
@@ -19,6 +21,14 @@ import {
 } from "lucide-react";
 import multigravityLogo from "./assets/multigravity.svg";
 import { desktopApi } from "./lib/api";
+import {
+  getLanguageMode,
+  isLanguageMode,
+  setLanguageModeState,
+  t,
+  useI18n,
+  type MessageKey,
+} from "./lib/i18n";
 import { SettingsSaveQueue } from "./lib/settingsQueue";
 import type {
   ActiveOpsView,
@@ -27,6 +37,7 @@ import type {
   DesktopUpdateCheckView,
   DownloadProgressPayload,
   GatewayOverview,
+  LanguageMode,
   LogEntry,
   MgyInstallView,
   QuitBlockedPayload,
@@ -52,12 +63,12 @@ type ActiveOp =
   | "update_desktop"
   | null;
 
-const TAB_TITLES: Record<TabId, string> = {
-  overview: "运行总览",
-  pair: "扫码配对",
-  devices: "已配对设备",
-  logs: "实时日志",
-  settings: "设置",
+const TAB_TITLE_KEYS: Record<TabId, MessageKey> = {
+  overview: "tab.overview",
+  pair: "tab.pair",
+  devices: "tab.devices",
+  logs: "tab.logs",
+  settings: "tab.settings",
 };
 
 const UPDATE_CACHE_TTL_MS = 10 * 60 * 1000;
@@ -71,14 +82,16 @@ function mergeLogsBySeq(existing: LogEntry[], incoming: LogEntry[]): LogEntry[] 
 }
 
 export function formatGatewayStatusLabel(overview: GatewayOverview | null): string {
-  if (!overview) return "已停止";
+  if (!overview) return t("gateway.status.stopped");
   if (overview.control_endpoint_unavailable) {
     return overview.ownership === "running_managed"
-      ? "托管运行中（控制端点不可用）"
-      : "外部实例运行中（控制端点不可用）";
+      ? t("gateway.status.managedControlUnavailable")
+      : t("gateway.status.externalControlUnavailable");
   }
-  if (!overview.gateway_online) return "已停止";
-  return overview.ownership === "running_managed" ? "托管运行中" : "外部实例运行中";
+  if (!overview.gateway_online) return t("gateway.status.stopped");
+  return overview.ownership === "running_managed"
+    ? t("gateway.status.managed")
+    : t("gateway.status.external");
 }
 
 function isTauriRuntime(): boolean {
@@ -117,12 +130,16 @@ function sameBinaryPath(a: string, b: string): boolean {
 }
 
 export function App() {
+  const { languageMode, t: tr } = useI18n();
   const [tab, setTab] = useState<TabId>("overview");
   const [overview, setOverview] = useState<GatewayOverview | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [activeOp, setActiveOp] = useState<ActiveOp>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [appVersion, setAppVersion] = useState<string>("0.1.0");
+  const [actionError, setActionError] = useState<string | {
+    hint: "native.gateway" | "native.network" | "native.updateFailure" | "native.settings" | "native.tray";
+    detail: string;
+  } | null>(null);
+  const [appVersion, setAppVersion] = useState<string>(packageVersion);
   const [externalPendingRestart, setExternalPendingRestart] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
 
@@ -146,7 +163,6 @@ export function App() {
   const [mgyInstallNotice, setMgyInstallNotice] = useState<{
     targetPath: string;
     installedVersion: string;
-    message: string;
   } | null>(null);
   // 镜像 Rust 侧权威安装/更新状态，确保窗口关闭重开期间仍保持编辑锁定与状态同步
   const [remoteOps, setRemoteOps] = useState<ActiveOpsView>({
@@ -189,7 +205,7 @@ export function App() {
             if (windowSessionPromiseRef.current === req) {
               windowSessionPromiseRef.current = null;
             }
-            throw new Error("无效的文档会话 ID");
+            throw new Error(t("app.error.invalidWindowSession"));
           }
           return id;
         },
@@ -239,6 +255,21 @@ export function App() {
   const hasPersistedThemeSuccessRef = useRef(false);
   const themeSaveSeqRef = useRef(0);
   const confirmedThemeRef = useRef<ThemeMode>(themeMode);
+  const userChangedLanguageRef = useRef(false);
+  const hasPersistedLanguageSuccessRef = useRef(false);
+  const pendingLanguageRef = useRef<Promise<boolean> | null>(null);
+  const requestedLanguageRef = useRef<LanguageMode>(languageMode);
+  const languageIntentRef = useRef(0);
+
+  // 切换包含异步加载词典和写入偏好，退出前需要等两步都结束。
+  const flushLanguage = useCallback(async () => {
+    while (pendingLanguageRef.current) {
+      const pending = pendingLanguageRef.current;
+      if (!(await pending) && !pendingLanguageRef.current) return false;
+    }
+    return true;
+  }, []);
+  const confirmedLanguageRef = useRef<LanguageMode>(languageMode);
   const opsSyncSeqRef = useRef(0);
   const lastAppliedAdoptKeyRef = useRef<string>("");
   const lastHandledCancelledQuitRef = useRef<number>(0);
@@ -370,7 +401,7 @@ export function App() {
             let handedOff = false;
             try {
               await settingsQueue.ensureHydrated();
-              handedOff = await settingsQueue.syncStagedNow();
+              handedOff = (await settingsQueue.syncStagedNow()) && (await flushLanguage());
             } catch {
               handedOff = false;
             }
@@ -417,6 +448,7 @@ export function App() {
     settingsQueue,
     applyAdoptedSnapshotIdempotent,
     reconcileCancelledDesktopQuitIfNeeded,
+    flushLanguage,
   ]);
 
   // 同步无框窗口最大化状态，切换最大化/还原图标
@@ -450,7 +482,7 @@ export function App() {
           event.preventDefault();
           return;
         }
-        if (!settingsQueue.hasPendingWork()) {
+        if (!settingsQueue.hasPendingWork() && !pendingLanguageRef.current) {
           return;
         }
         event.preventDefault();
@@ -460,16 +492,16 @@ export function App() {
             new Promise<boolean>((resolve) => window.setTimeout(() => resolve(false), 1500)),
           ]);
           const handedOff = await Promise.race([
-            settingsQueue.syncStagedNow().catch(() => false),
+            Promise.all([settingsQueue.syncStagedNow(), flushLanguage()])
+              .then(([settings, language]) => settings && language)
+              .catch(() => false),
             new Promise<boolean>((resolve) => window.setTimeout(() => resolve(false), 2000)),
           ]);
-          if (handedOff) {
+          if (handedOff && !pendingLanguageRef.current) {
             await win.destroy().catch(() => {});
           } else {
             setTab("settings");
-            setActionError(
-              "有尚未交给后台确认的设置更改，为防数据丢失已取消关闭窗口，请稍候或点击重试保存后再关闭。",
-            );
+            setActionError(t("app.error.closeBlockedUnsaved"));
           }
         })();
         closingPromiseRef.current = closeFlow;
@@ -490,7 +522,7 @@ export function App() {
       if (unlistenResize) unlistenResize();
       if (unlistenClose) unlistenClose();
     };
-  }, [settingsQueue]);
+  }, [settingsQueue, flushLanguage]);
 
   // 三档主题：跟随系统 / 浅色 / 深色
   useEffect(() => {
@@ -561,7 +593,7 @@ export function App() {
           if (themeSaveSeqRef.current !== reqSeq) return;
           // 连续失败时始终回滚到最后一次真正落盘确认的主题，而非前一次未保存的乐观值
           setThemeMode(confirmedThemeRef.current);
-          setActionError(`保存外观主题失败：${String(err)}`);
+          setActionError({ hint: "native.settings", detail: String(err) });
         });
     } else {
       hasPersistedThemeSuccessRef.current = true;
@@ -569,12 +601,62 @@ export function App() {
     }
   };
 
-  const themeTitle =
-    themeMode === "system"
-      ? "外观：跟随系统（点击切换浅色）"
-      : themeMode === "light"
-        ? "外观：浅色（点击切换深色）"
-        : "外观：深色（点击切换跟随系统）";
+  const changeLanguage = useCallback((next: LanguageMode, interactive: boolean) => {
+    if (closingPromiseRef.current || settingsQueue.isFrozenForQuit()) return;
+    const intent = ++languageIntentRef.current;
+    requestedLanguageRef.current = next;
+    if (interactive) userChangedLanguageRef.current = true;
+
+    // 只串行化落盘，词典允许并行加载。旧请求成功后仍要更新回滚基线。
+    const previous = pendingLanguageRef.current;
+    const apply = async () => {
+      let loaded = false;
+      try {
+        const locale = await setLanguageModeState(next);
+        loaded = true;
+        await previous;
+        if (!locale || !isTauriRuntime()) return true;
+        const saved = await desktopApi.setLanguagePreference(next, locale, interactive);
+        confirmedLanguageRef.current = saved.language;
+        if (interactive) hasPersistedLanguageSuccessRef.current = true;
+        if (saved.tray_error && intent === languageIntentRef.current) {
+          setActionError({ hint: "native.tray", detail: saved.tray_error });
+        }
+        return true;
+      } catch (error) {
+        await previous;
+        if (intent !== languageIntentRef.current) return true;
+        const confirmed = confirmedLanguageRef.current;
+        requestedLanguageRef.current = confirmed;
+        if (getLanguageMode() !== confirmed) {
+          await setLanguageModeState(confirmed);
+        }
+        if (intent === languageIntentRef.current) {
+          setActionError(loaded
+            ? { hint: "native.settings", detail: String(error) }
+            : t("native.languageFailed"));
+        }
+        return false;
+      } finally {
+        if (intent === languageIntentRef.current) pendingLanguageRef.current = null;
+      }
+    };
+    pendingLanguageRef.current = apply().catch(() => {
+      // 启动时保存的词典也可能损坏，保证后续切换仍可继续。
+      setActionError(t("native.languageFailed"));
+      return false;
+    });
+  }, [settingsQueue]);
+
+  useEffect(() => {
+    const syncSystemLanguage = () => {
+      if (requestedLanguageRef.current === "system") changeLanguage("system", false);
+    };
+    window.addEventListener("languagechange", syncSystemLanguage);
+    return () => window.removeEventListener("languagechange", syncSystemLanguage);
+  }, [changeLanguage]);
+
+  const themeTitle = tr(`app.theme.${themeMode}`);
 
   const handleMinimize = () => {
     if (!isTauriRuntime()) return;
@@ -610,7 +692,7 @@ export function App() {
         return null;
       } catch (e) {
         if (!isPoll && overviewSeqRef.current === mySeq) {
-          setActionError(String(e));
+          setActionError({ hint: "native.gateway", detail: String(e) });
         }
         return null;
       } finally {
@@ -780,7 +862,7 @@ export function App() {
         setExternalPendingRestart(false);
       }
     } catch (e) {
-      setActionError(String(e));
+      setActionError({ hint: "native.gateway", detail: String(e) });
       await refreshOverview(false, false);
     } finally {
       actionBusyRef.current = false;
@@ -799,7 +881,7 @@ export function App() {
       await desktopApi.uninstallOsService();
       await refreshOverview(true, false);
     } catch (e) {
-      setActionError(String(e));
+      setActionError({ hint: "native.gateway", detail: String(e) });
       await refreshOverview(true, false);
     } finally {
       actionBusyRef.current = false;
@@ -809,7 +891,7 @@ export function App() {
 
   const runUpdateFlow = async (): Promise<UpdateApplyView> => {
     if (actionBusyRef.current) {
-      throw new Error("当前有其他操作正在执行，请稍候。");
+      throw new Error(t("native.busy"));
     }
     actionBusyRef.current = true;
     setActiveOp("update");
@@ -952,6 +1034,13 @@ export function App() {
               .catch(() => {});
           }
         }
+        const savedLang = prefs.language;
+        if (isLanguageMode(savedLang) && !hasPersistedLanguageSuccessRef.current) {
+          confirmedLanguageRef.current = savedLang;
+        }
+        if (!userChangedLanguageRef.current) {
+          changeLanguage(isLanguageMode(savedLang) ? savedLang : getLanguageMode(), false);
+        }
       })
       .catch(() => {});
     void desktopApi
@@ -970,7 +1059,7 @@ export function App() {
     return () => {
       disposed = true;
     };
-  }, [checkForDesktopUpdate]);
+  }, [checkForDesktopUpdate, changeLanguage]);
 
   // 当探测到的 mgy 丢失、路径变化或版本探针不再匹配时，立即清除安装就绪提示
   useEffect(() => {
@@ -992,7 +1081,7 @@ export function App() {
       remoteOps.updating_mgy ||
       remoteOps.updating_desktop
     ) {
-      throw new Error("当前已有操作正在执行，请稍候");
+      throw new Error(t("native.busy"));
     }
     actionBusyRef.current = true;
     setActiveOp("install_mgy");
@@ -1002,7 +1091,7 @@ export function App() {
     try {
       const synced = await settingsQueue.drainPrefsForAdopt();
       if (!synced) {
-        const msg = "未完成桌面端偏好草稿同步，为防覆盖已有设置已取消下载，请重试。";
+        const msg = t("app.error.installMgySyncFailed");
         setActionError(msg);
         throw new Error(msg);
       }
@@ -1024,12 +1113,11 @@ export function App() {
         setMgyInstallNotice({
           targetPath: res.target_path,
           installedVersion: res.installed_version,
-          message: res.message,
         });
       }
       return res;
     } catch (err) {
-      setActionError(String(err));
+      setActionError({ hint: "native.network", detail: String(err) });
       throw err;
     } finally {
       actionBusyRef.current = false;
@@ -1041,7 +1129,7 @@ export function App() {
   const runDesktopUpdateFlow = async (): Promise<DesktopUpdateApplyView> => {
     const snap = desktopUpdateRef.current;
     if (!snap || !snap.update_available || snap.check_id <= 0) {
-      throw new Error("尚未发现可用的桌面端更新，请先检查更新");
+      throw new Error(t("app.error.desktopUpdateNotFound"));
     }
     if (
       actionBusyRef.current ||
@@ -1049,7 +1137,7 @@ export function App() {
       remoteOps.updating_mgy ||
       remoteOps.updating_desktop
     ) {
-      throw new Error("当前已有操作正在执行，请稍候");
+      throw new Error(t("native.busy"));
     }
     actionBusyRef.current = true;
     setActiveOp("update_desktop");
@@ -1059,10 +1147,9 @@ export function App() {
     let keepLockedForExit = false;
     let invokedBackendApply = false;
     try {
-      const readyForUpgrade = await settingsQueue.drainAllForUpgrade();
+      const readyForUpgrade = (await flushLanguage()) && (await settingsQueue.drainAllForUpgrade());
       if (!readyForUpgrade) {
-        const msg =
-          "当前存在保存失败或尚未落盘的设置草稿，为防配置丢失已取消本次更新，请先修复或放弃失败设置后再试。";
+        const msg = t("app.error.desktopUpdateBlockedUnsaved");
         setActionError(msg);
         throw new Error(msg);
       }
@@ -1086,7 +1173,7 @@ export function App() {
         reconcileCancelledDesktopQuitIfNeeded(ops?.last_cancelled_desktop_quit);
         await settingsQueue.reconcileAfterExternalFlush().catch(() => {});
       }
-      setActionError(String(err));
+      setActionError({ hint: "native.updateFailure", detail: String(err) });
       throw err;
     } finally {
       if (!keepLockedForExit) {
@@ -1135,10 +1222,10 @@ export function App() {
   );
   const updateDotTitle =
     updateCheck?.update_available && desktopUpdate?.update_available
-      ? "发现桌面端与 mgy 新版本"
+      ? tr("app.updateDot.both")
       : desktopUpdate?.update_available
-        ? "发现桌面端新版本"
-        : "发现 mgy 新版本";
+        ? tr("app.updateDot.desktop")
+        : tr("app.updateDot.mgy");
   const effectivePendingRestart = Boolean(
     overview?.config_pending_restart || externalPendingRestart,
   );
@@ -1171,41 +1258,41 @@ export function App() {
           <img className="rail-brand-mark" src={multigravityLogo} alt="Multigravity" />
         </div>
 
-        <nav className="rail-nav" aria-label="主导航">
+        <nav className="rail-nav" aria-label={tr("nav.ariaLabel")}>
           <button
             className={`rail-nav-btn ${tab === "overview" ? "active" : ""}`}
             onClick={() => switchTab("overview")}
           >
             <Activity size={16} />
-            <span>总览</span>
+            <span>{tr("nav.overview")}</span>
           </button>
           <button
             className={`rail-nav-btn ${tab === "pair" ? "active" : ""}`}
             onClick={() => switchTab("pair")}
           >
             <QrCode size={16} />
-            <span>配对</span>
+            <span>{tr("nav.pair")}</span>
           </button>
           <button
             className={`rail-nav-btn ${tab === "devices" ? "active" : ""}`}
             onClick={() => switchTab("devices")}
           >
             <Smartphone size={16} />
-            <span>设备</span>
+            <span>{tr("nav.devices")}</span>
           </button>
           <button
             className={`rail-nav-btn ${tab === "logs" ? "active" : ""}`}
             onClick={() => switchTab("logs")}
           >
             <Terminal size={16} />
-            <span>日志</span>
+            <span>{tr("nav.logs")}</span>
           </button>
           <button
             className={`rail-nav-btn ${tab === "settings" ? "active" : ""}`}
             onClick={() => switchTab("settings")}
           >
             <Settings size={16} />
-            <span>设置</span>
+            <span>{tr("nav.settings")}</span>
             {hasUpdateDot && <span className="rail-update-dot" title={updateDotTitle} />}
           </button>
         </nav>
@@ -1232,27 +1319,27 @@ export function App() {
       <main className="main-pane">
         <div className="window-dragbar" data-tauri-drag-region>
           {!isMac && (
-            <div className="win-ctrls" aria-label="窗口控制">
+            <div className="win-ctrls" aria-label={tr("app.win.controlsAria")}>
               <button
                 className="win-ctrl"
-                title="最小化"
-                aria-label="最小化"
+                title={tr("app.win.minimize")}
+                aria-label={tr("app.win.minimize")}
                 onClick={handleMinimize}
               >
                 <Minus size={13} />
               </button>
               <button
                 className="win-ctrl"
-                title={isMaximized ? "还原窗口" : "最大化"}
-                aria-label={isMaximized ? "还原窗口" : "最大化"}
+                title={isMaximized ? tr("app.win.restore") : tr("app.win.maximize")}
+                aria-label={isMaximized ? tr("app.win.restore") : tr("app.win.maximize")}
                 onClick={handleToggleMaximize}
               >
                 {isMaximized ? <RestoreIcon size={11} /> : <Square size={11} />}
               </button>
               <button
                 className="win-ctrl win-ctrl-close"
-                title="关闭窗口并驻留托盘"
-                aria-label="关闭窗口并驻留托盘"
+                title={tr("app.win.closeToTray")}
+                aria-label={tr("app.win.closeToTray")}
                 onClick={handleCloseToTray}
               >
                 <X size={13} />
@@ -1263,7 +1350,7 @@ export function App() {
 
         <header className="page-header">
           <div style={{ minWidth: 0 }}>
-            <h1 className="page-title">{TAB_TITLES[tab]}</h1>
+            <h1 className="page-title">{tr(TAB_TITLE_KEYS[tab])}</h1>
             {tab === "overview" && (
               <div className="page-subtitle">
                 <span className={statusDotClass} />
@@ -1294,7 +1381,7 @@ export function App() {
                     ) : (
                       <RotateCw size={13} />
                     )}
-                    {activeOp === "restart" ? "正在重启…" : "重启"}
+                    {activeOp === "restart" ? tr("gateway.action.restarting") : tr("gateway.action.restart")}
                   </button>
                   <button
                     className="btn btn-danger"
@@ -1306,7 +1393,7 @@ export function App() {
                     ) : (
                       <Square size={11} />
                     )}
-                    {activeOp === "stop" ? "正在停止…" : "停止"}
+                    {activeOp === "stop" ? tr("gateway.action.stopping") : tr("gateway.action.stop")}
                   </button>
                 </>
               ) : (
@@ -1320,7 +1407,7 @@ export function App() {
                   ) : (
                     <Play size={11} className="btn-start-icon" />
                   )}
-                  {activeOp === "start" ? "正在启动…" : "启动网关"}
+                  {activeOp === "start" ? tr("gateway.action.starting") : tr("gateway.action.start")}
                 </button>
               )}
             </div>
@@ -1332,15 +1419,15 @@ export function App() {
             <div className="banner banner-danger">
               <div className="banner-body">
                 <div>
-                  <div className="banner-title">更新中断且原 mgy 程序自动恢复失败</div>
-                  <div className="banner-desc">{updateRecoveryError.message}</div>
+                  <div className="banner-title">{tr("app.banner.recoveryFailed")}</div>
+                  <div className="banner-desc"><NativeMessage hint="native.recovery" detail={updateRecoveryError.message} /></div>
                 </div>
               </div>
               <button
                 className="btn btn-sm btn-ghost"
                 onClick={() => setUpdateRecoveryError(null)}
               >
-                关闭
+                {tr("common.close")}
               </button>
             </div>
           )}
@@ -1349,15 +1436,15 @@ export function App() {
             <div className="banner banner-ok">
               <div className="banner-body">
                 <div>
-                  <div className="banner-title">官方 mgy 已就绪</div>
-                  <div className="banner-desc">{mgyInstallNotice.message}</div>
+                  <div className="banner-title">{tr("app.banner.mgyReady")}</div>
+                  <div className="banner-desc">{tr("native.installed", { version: mgyInstallNotice.installedVersion, path: mgyInstallNotice.targetPath })}</div>
                 </div>
               </div>
               <button
                 className="btn btn-sm btn-ghost"
                 onClick={() => setMgyInstallNotice(null)}
               >
-                关闭
+                {tr("common.close")}
               </button>
             </div>
           )}
@@ -1366,15 +1453,17 @@ export function App() {
             <div className="banner banner-danger">
               <div className="banner-body">
                 <div>
-                  <div className="banner-title">操作未能完成</div>
-                  <div className="banner-desc">{actionError}</div>
+                  <div className="banner-title">{tr("app.banner.actionFailed")}</div>
+                  <div className="banner-desc">
+                    {typeof actionError === "string" ? actionError : <NativeMessage {...actionError} />}
+                  </div>
                 </div>
               </div>
               <button
                 className="btn btn-sm btn-ghost"
                 onClick={() => setActionError(null)}
               >
-                关闭
+                {tr("common.close")}
               </button>
             </div>
           )}
@@ -1449,6 +1538,8 @@ export function App() {
                   effectiveUpdatingDesktop ? desktopDownloadProgress : null
                 }
                 settingsQueue={settingsQueue}
+                languageMode={languageMode}
+                onChangeLanguage={(mode) => changeLanguage(mode, true)}
                 appVersion={appVersion}
                 desktopUpdate={desktopUpdate}
                 checkingDesktopUpdate={checkingDesktopUpdate}

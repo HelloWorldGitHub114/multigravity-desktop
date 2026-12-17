@@ -140,12 +140,37 @@ export interface EnvSettings {
 export type EnvSettingsPatch = Partial<Omit<EnvSettings, "env_path">>;
 
 export type ProxyMode = "system" | "direct" | "custom";
+export const languageNames = {
+  "zh-CN": "简体中文",
+  "zh-Hant": "繁體中文",
+  "en": "English",
+  "ja": "日本語",
+  "tr": "Türkçe",
+  "vi": "Tiếng Việt",
+  "ko": "한국어",
+  "pt-BR": "Português (Brasil)",
+  "ru": "Русский",
+  "es": "Español",
+  "de": "Deutsch",
+  "fr": "Français",
+  "id": "Bahasa Indonesia",
+  "th": "ไทย",
+  "it": "Italiano",
+  "pl": "Polski",
+  "ar": "العربية",
+  "uk": "Українська",
+  "he": "עברית",
+  "ms": "Bahasa Melayu",
+} as const;
+export type Locale = keyof typeof languageNames;
+export type LanguageMode = "system" | Locale;
 
 export interface AppPreferences {
   mgy_path: string | null;
   custom_data_dir: string | null;
   auto_start_gateway_on_launch: boolean;
   theme_mode?: "system" | "light" | "dark" | null;
+  language?: LanguageMode | null;
   proxy_mode: ProxyMode;
   custom_proxy_url: string | null;
   github_mirror_url: string | null;

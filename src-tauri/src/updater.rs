@@ -460,7 +460,10 @@ pub fn install_official_mgy(
             .parent()
             .ok_or_else(|| "无法确定官方 mgy 安装目录。".to_string())?;
         fs::create_dir_all(target_dir)
-            .map_err(|e| format!("无法创建 mgy 安装目录 {}: {e}", target_dir.display()))?;
+            .map_err(|e| crate::ui_error::file_error(
+                    format_args!("无法创建 mgy 安装目录 {}", target_dir.display()),
+                    &e,
+                ))?;
 
         let net_cfg = mgr.network_config();
         validate_network_config_for_request(&net_cfg)?;
@@ -857,7 +860,10 @@ fn apply_windows_installer_update(
         .open(&installer_path)
         .map_err(|e| {
             cleanup_work_dir(&work_dir);
-            format!("无法创建安装程序文件 {}: {e}", installer_path.display())
+            crate::ui_error::file_error(
+                    format_args!("无法创建安装程序文件 {}", installer_path.display()),
+                    &e,
+                )
         })?;
 
     if let Err(err) = download_and_verify_sha256_into_file(
@@ -887,7 +893,7 @@ fn apply_windows_installer_update(
         .spawn()
         .map_err(|e| {
             cleanup_work_dir(&work_dir);
-            format!("无法启动新版安装程序 {}: {e}", installer_path.display())
+            crate::ui_error::file_error(format_args!("无法启动新版安装程序 {}", installer_path.display()), &e)
         })?;
 
     Ok(DesktopUpdateApplyView {
@@ -947,7 +953,7 @@ fn apply_windows_portable_update(
     flush_and_stop()?;
 
     fs::rename(&current_exe, &old_exe)
-        .map_err(|e| format!("备份旧版便携程序失败: {e}"))?;
+        .map_err(|e| crate::ui_error::file_error("备份旧版便携程序失败", &e))?;
     if let Err(err) = fs::rename(&staged_exe, &current_exe) {
         return match fs::rename(&old_exe, &current_exe) {
             Ok(()) => Err(format!("替换新版便携程序失败（已自动回滚旧版）: {err}")),
@@ -1308,10 +1314,10 @@ pub(crate) fn validate_network_config_for_request(net_cfg: &NetworkConfig) -> Re
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    "已选择自定义代理，请先在「设置 → 网络代理」填写有效的代理地址（例如 http://127.0.0.1:7890）。"
+                    "[desktop:invalid_proxy] 已选择自定义代理，请先在「设置 → 网络代理」填写有效的代理地址（例如 http://127.0.0.1:7890）。"
                         .to_string()
                 })?;
-            validate_custom_proxy_url(raw)?;
+            validate_custom_proxy_url(raw).map_err(|err| format!("[desktop:invalid_proxy] {err}"))?;
         }
         other => return Err(format!("不支持的代理模式：{other}")),
     }
@@ -1707,10 +1713,10 @@ pub(crate) fn apply_proxy_env_to_command(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    "已选择自定义代理，请先在「设置 → 网络代理」填写有效的代理地址（例如 http://127.0.0.1:7890）。"
+                    "[desktop:invalid_proxy] 已选择自定义代理，请先在「设置 → 网络代理」填写有效的代理地址（例如 http://127.0.0.1:7890）。"
                         .to_string()
                 })?;
-            let valid = validate_custom_proxy_url(raw)?;
+            let valid = validate_custom_proxy_url(raw).map_err(|err| format!("[desktop:invalid_proxy] {err}"))?;
             cmd.env("HTTPS_PROXY", &valid);
             cmd.env("https_proxy", &valid);
             cmd.env("HTTP_PROXY", &valid);
@@ -1762,10 +1768,10 @@ fn resolve_proxy_for_url(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    "已选择自定义代理，请先在「设置 → 网络代理」填写有效的代理地址（例如 http://127.0.0.1:7890）。"
+                    "[desktop:invalid_proxy] 已选择自定义代理，请先在「设置 → 网络代理」填写有效的代理地址（例如 http://127.0.0.1:7890）。"
                         .to_string()
                 })?;
-            let valid = validate_custom_proxy_url(raw)?;
+            let valid = validate_custom_proxy_url(raw).map_err(|err| format!("[desktop:invalid_proxy] {err}"))?;
             if !host.is_empty() && is_loopback_host(&host) {
                 return Ok(None);
             }
@@ -2300,14 +2306,14 @@ pub(crate) fn lookup_sha256_for_asset(
             let lower = hash_raw.to_ascii_lowercase();
             if let Some(prev) = &matched {
                 if prev != &lower {
-                    return Err(format!("校验文件中存在互相冲突的 {} 摘要。", asset_name));
+                    return Err(format!("[desktop:integrity] 校验文件中存在互相冲突的 {} 摘要。", asset_name));
                 }
             } else {
                 matched = Some(lower);
             }
         }
     }
-    matched.ok_or_else(|| format!("校验文件中未找到 {asset_name} 对应的 SHA-256 摘要。"))
+    matched.ok_or_else(|| format!("[desktop:integrity] 校验文件中未找到 {asset_name} 对应的 SHA-256 摘要。"))
 }
 
 fn download_and_verify_sha256_into_file(
@@ -2355,7 +2361,7 @@ fn download_and_verify_sha256_into_file(
             }
             hasher.update(&buf[..n]);
             file.write_all(&buf[..n])
-                .map_err(|e| format!("写入下载文件失败：{e}"))?;
+                .map_err(|e| crate::ui_error::file_error("写入下载文件失败", &e))?;
             if let Some((app, kind)) = progress {
                 if last_emit.elapsed() >= Duration::from_millis(120) {
                     emit_download_progress(app, kind, "downloading", total, total_bytes);
@@ -2367,7 +2373,7 @@ fn download_and_verify_sha256_into_file(
             emit_download_progress(app, kind, "verifying", total, total_bytes.or(Some(total)));
         }
         file.sync_all()
-            .map_err(|e| format!("同步下载文件到磁盘失败：{e}"))?;
+            .map_err(|e| crate::ui_error::file_error("同步下载文件到磁盘失败", &e))?;
         Ok(())
     })();
 
@@ -2381,7 +2387,7 @@ fn download_and_verify_sha256_into_file(
     if actual_hex != expected_sha256.to_ascii_lowercase() {
         let _ = fs::remove_file(dest_path);
         return Err(format!(
-            "SHA-256 校验失败（期望 {}，实际 {}），已丢弃下载文件。",
+            "[desktop:integrity] SHA-256 校验失败（期望 {}，实际 {}），已丢弃下载文件。",
             &expected_sha256[..12.min(expected_sha256.len())],
             &actual_hex[..12.min(actual_hex.len())]
         ));
@@ -2438,7 +2444,7 @@ pub(crate) fn extract_single_binary_from_zip(
     out_file: File,
     dest_path: &Path,
 ) -> Result<(), String> {
-    let file = File::open(zip_path).map_err(|e| format!("无法打开 ZIP 归档：{e}"))?;
+    let file = File::open(zip_path).map_err(|e| crate::ui_error::file_error("无法打开 ZIP 归档", &e))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("解析 ZIP 归档失败：{e}"))?;
 
     let mut matched_idx: Option<usize> = None;
@@ -2476,7 +2482,7 @@ pub(crate) fn extract_single_binary_from_targz(
     out_file: File,
     dest_path: &Path,
 ) -> Result<(), String> {
-    let file = File::open(targz_path).map_err(|e| format!("无法打开 tar.gz 归档：{e}"))?;
+    let file = File::open(targz_path).map_err(|e| crate::ui_error::file_error("无法打开 tar.gz 归档", &e))?;
     let gz = GzDecoder::new(file);
     let mut archive = Archive::new(gz);
     let entries = archive
@@ -2529,7 +2535,7 @@ fn write_bounded_stream_into_file<R: Read>(
     let mut limited = reader.take(max_bytes + 1);
     let res: Result<u64, String> = (|| {
         let copied = io::copy(&mut limited, &mut out)
-            .map_err(|e| format!("解压写入失败：{e}"))?;
+            .map_err(|e| crate::ui_error::file_error("解压写入失败", &e))?;
         if copied == 0 {
             return Err("解压出的可执行文件为空。".to_string());
         }
@@ -2540,7 +2546,7 @@ fn write_bounded_stream_into_file<R: Read>(
             ));
         }
         out.sync_all()
-            .map_err(|e| format!("同步解压文件到磁盘失败：{e}"))?;
+            .map_err(|e| crate::ui_error::file_error("同步解压文件到磁盘失败", &e))?;
         Ok(copied)
     })();
     drop(out);
@@ -2575,7 +2581,7 @@ pub(crate) fn verify_executable_magic(path: &Path) -> Result<(), String> {
     let valid = magic == [0x7F, b'E', b'L', b'F'];
 
     if !valid {
-        return Err("校验失败：下载产物不是当前平台有效的可执行文件。".to_string());
+        return Err("[desktop:integrity] 校验失败：下载产物不是当前平台有效的可执行文件。".to_string());
     }
     Ok(())
 }
@@ -2620,16 +2626,19 @@ impl ExclusiveBinaryPublish {
                         return Err(occupied_msg());
                     }
                     Err(e) => {
-                        return Err(format!("独占创建目标文件 {} 失败：{e}", target.display()));
+                        return Err(crate::ui_error::file_error(
+                    format_args!("独占创建目标文件 {}", target.display()),
+                    &e,
+                ));
                     }
                 };
                 let copy_res: Result<(), String> = (|| {
                     let mut src = File::open(staged)
-                        .map_err(|e| format!("读取暂存二进制失败：{e}"))?;
+                        .map_err(|e| crate::ui_error::file_error("读取暂存二进制失败", &e))?;
                     io::copy(&mut src, &mut dst)
-                        .map_err(|e| format!("写入目标二进制失败：{e}"))?;
+                        .map_err(|e| crate::ui_error::file_error("写入目标二进制失败", &e))?;
                     dst.sync_all()
-                        .map_err(|e| format!("同步目标二进制到磁盘失败：{e}"))?;
+                        .map_err(|e| crate::ui_error::file_error("同步目标二进制到磁盘失败", &e))?;
                     Ok(())
                 })();
                 drop(dst);
@@ -2691,7 +2700,10 @@ fn create_exclusive_temp_file(
             Ok(file) => return Ok((file, candidate)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
-                return Err(format!("无法创建临时文件 {}: {err}", candidate.display()));
+                return Err(crate::ui_error::file_error(
+                    format_args!("无法创建临时文件 {}", candidate.display()),
+                    &err,
+                ));
             }
         }
     }
@@ -2708,7 +2720,10 @@ fn create_exclusive_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf, Str
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
-                return Err(format!("无法创建临时更新目录 {}: {err}", candidate.display()));
+                return Err(crate::ui_error::file_error(
+                    format_args!("无法创建临时更新目录 {}", candidate.display()),
+                    &err,
+                ));
             }
         }
     }

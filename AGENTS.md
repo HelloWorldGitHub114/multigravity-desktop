@@ -15,13 +15,14 @@
 src/
   App.tsx                  # 应用壳层、导航、主题切换与全局状态
   lib/api.ts               # Tauri invoke 封装
+  lib/i18n.ts              # 语言解析、切换与 useI18n Hook，词典位于 lib/locales/
   lib/types.ts             # 前后端共享类型定义
   pages/
     OverviewPage.tsx       # 运行总览、启停/接管控制、多端点直达与更新入口
     PairPage.tsx           # 内存高清二维码与 pair --wait 实时回执
     DevicesPage.tsx        # 在线/离线已配对设备查看与吊销
     LogsPage.tsx           # 受管网关实时脱敏日志流（级别筛选、搜索、自动暂停）
-    SettingsPage.tsx       # 路径、网络代理与镜像、开机自启、主题与 .env 白名单即时保存
+    SettingsPage.tsx       # 界面语言、路径、网络代理与镜像、开机自启、主题与 .env 白名单即时保存
   styles/app.css           # 浅色/深色主题变量与组件样式
 
 src-tauri/
@@ -48,7 +49,7 @@ src-tauri/
    - 点击窗口关闭按钮时真正销毁 WebView 释放内存，在 `RunEvent::ExitRequested` 中拦截非显式退出以维持托盘常驻；托盘退出、macOS 原生退出及桌面端自更新交接时会先落盘草稿、干净停止受管网关后再退出进程。
 
 3. **配置持久化、绿色缓存与 `.env` 原子写回**
-   - 应用自身偏好（含主题模式、代理模式与 GitHub 镜像源）统一写入当前用户 `~/.multigravity/multigravity-desktop.json`，与官方 `mgy` 的按用户隔离体系保持一致；托管下载的 `mgy` 可执行文件在 Windows 可写安装/便携目录优先落盘于同级 `mgy.exe`，在只读目录及 macOS / Linux 落盘于 `~/.multigravity/bin/`。
+   - 应用自身偏好（含主题模式、界面语言、代理模式与 GitHub 镜像源）统一写入当前用户 `~/.multigravity/multigravity-desktop.json`，与官方 `mgy` 的按用户隔离体系保持一致；切换界面语言时同步热更新系统托盘右键菜单；托管下载的 `mgy` 可执行文件在 Windows 可写安装/便携目录优先落盘于同级 `mgy.exe`，在只读目录及 macOS / Linux 落盘于 `~/.multigravity/bin/`。
    - Windows 正式发行版在可写安装/便携目录将 WebView2 数据目录收拢至同级 `webview-data`，只读安装目录回退至 `~/.multigravity/desktop-webview`；开发构建或上述候选目录均不可写时交由 WebView2 默认策略处理。
    - `.env` 编辑采用白名单字段原子写回，完整保留原文件注释、排版与未知自定义环境变量；设置页保持即时自动保存交互。
 

@@ -1,3 +1,4 @@
+import { NativeMessage } from "../lib/NativeMessage";
 import { useCallback, useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import {
@@ -13,6 +14,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { desktopApi } from "../lib/api";
+import { useI18n } from "../lib/i18n";
 import type {
   GatewayOverview,
   PairingSessionInfo,
@@ -42,10 +44,11 @@ export function PairPage({
   onStartGateway,
   onPaired,
 }: Props) {
+  const { t } = useI18n();
   const [session, setSession] = useState<PairingSessionInfo | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<"interrupted" | { detail: string } | null>(null);
   const [remainingSec, setRemainingSec] = useState<number>(0);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [waitStatus, setWaitStatus] = useState<"idle" | "waiting" | PairWaitStatus>("idle");
@@ -127,7 +130,7 @@ export function PairPage({
             setRemainingSec(0);
             setWaitStatus("idle");
             setWaitResult(null);
-            setError("配对等待已中断（网关可能已重启），请重新生成二维码。");
+            setError("interrupted");
             return;
           }
           setWaitResult(res);
@@ -197,7 +200,7 @@ export function PairPage({
       }
     } catch (e) {
       if (mountedRef.current && waitSeqRef.current === mySeq) {
-        setError(String(e));
+        setError({ detail: String(e) });
       }
     } finally {
       if (mountedRef.current && waitSeqRef.current === mySeq) {
@@ -250,12 +253,14 @@ export function PairPage({
             <QrCode size={22} />
           </div>
           <div className="empty-title">
-            {isControlUnavailable ? "本机控制端点不可用" : "本地网关未运行"}
+            {isControlUnavailable
+              ? t("pair.offline.controlUnavailableTitle")
+              : t("pair.offline.stoppedTitle")}
           </div>
           <div className="empty-desc">
             {isControlUnavailable
-              ? "当前运行中的网关仅监听非本机地址，无法通过回环控制接口签发配对码；请将监听地址留空或改回本机地址后重启。"
-              : "启动网关后即可在内存中生成一次性高清配对二维码，并在手机扫码后自动回执。"}
+              ? t("pair.offline.controlUnavailableDesc")
+              : t("pair.offline.stoppedDesc")}
           </div>
           {!isControlUnavailable && (
             <button
@@ -268,7 +273,7 @@ export function PairPage({
               ) : (
                 <Play size={11} className="btn-start-icon" />
               )}
-              {startingGateway ? "正在启动…" : "启动网关"}
+              {startingGateway ? t("gateway.action.starting") : t("gateway.action.start")}
             </button>
           )}
         </div>
@@ -279,12 +284,12 @@ export function PairPage({
   const isExpiredOrDone =
     waitStatus === "paired" || waitStatus === "expired" || remainingSec === 0;
   const primaryActionLabel = loading
-    ? "正在生成…"
+    ? t("pair.action.generating")
     : waitStatus === "paired"
-      ? "配对下一台"
+      ? t("pair.action.pairNext")
       : isExpiredOrDone
-        ? "重新生成"
-        : "刷新配对码";
+        ? t("pair.action.regenerate")
+        : t("pair.action.refresh");
   const promoteAction = waitStatus === "paired" || isExpiredOrDone;
 
   return (
@@ -293,8 +298,12 @@ export function PairPage({
         <div className="banner banner-danger">
           <div className="banner-body">
             <div>
-              <div className="banner-title">生成配对码失败</div>
-              <div className="banner-desc">{error}</div>
+              <div className="banner-title">{t("pair.error.title")}</div>
+              <div className="banner-desc">
+                {error === "interrupted" ? t("pair.waitInterrupted") : (
+                  <NativeMessage hint="native.pair" detail={error.detail} />
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -310,8 +319,14 @@ export function PairPage({
                 style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
               >
                 <span>
-                  配对成功：{waitResult.device?.device_name || "新设备"}
-                  {waitResult.device?.platform ? `（${waitResult.device.platform}）` : ""}
+                  {waitResult.device?.platform
+                    ? t("pair.paired.titleWithPlatform", {
+                        name: waitResult.device?.device_name || t("pair.paired.defaultDevice"),
+                        platform: waitResult.device.platform,
+                      })
+                    : t("pair.paired.title", {
+                        name: waitResult.device?.device_name || t("pair.paired.defaultDevice"),
+                      })}
                 </span>
                 {waitResult.device?.e2ee_ready && (
                   <span className="chip chip-ok">
@@ -321,7 +336,7 @@ export function PairPage({
                 )}
               </div>
               <div className="banner-desc">
-                {waitResult.message}，设备列表与数量已自动同步。
+                {t("pair.paired.desc")}
               </div>
             </div>
           </div>
@@ -333,8 +348,8 @@ export function PairPage({
           <div className="banner-body">
             <AlertTriangle size={16} style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }} />
             <div>
-              <div className="banner-title">当前配对码已过期</div>
-              <div className="banner-desc">{waitResult.message}</div>
+              <div className="banner-title">{t("pair.expired.title")}</div>
+              <div className="banner-desc">{t("native.pairExpired")}</div>
             </div>
           </div>
         </div>
@@ -346,14 +361,16 @@ export function PairPage({
             <Clock size={16} style={{ color: "var(--warn)", flexShrink: 0, marginTop: 1 }} />
             <div>
               <div className="banner-title">
-                {remainingSec > 0 ? "等待回执超时，配对码仍在有效期内" : "当前配对码已过期"}
+                {remainingSec > 0
+                  ? t("pair.timeout.stillValidTitle")
+                  : t("pair.expired.title")}
               </div>
-              <div className="banner-desc">{waitResult.message}</div>
+              <div className="banner-desc">{t(remainingSec > 0 ? "native.pairTimeout" : "native.pairExpired")}</div>
             </div>
           </div>
           {remainingSec > 0 && session?.session_id && (
             <button className="btn btn-sm" disabled={loading} onClick={handleResumeWait}>
-              继续等待扫码
+              {t("pair.timeout.resumeBtn")}
             </button>
           )}
         </div>
@@ -364,8 +381,10 @@ export function PairPage({
           <div className="banner-body">
             <AlertTriangle size={16} style={{ color: "var(--danger)", flexShrink: 0, marginTop: 1 }} />
             <div>
-              <div className="banner-title">等待配对中断</div>
-              <div className="banner-desc">{waitResult.message}</div>
+              <div className="banner-title">{t("pair.failed.title")}</div>
+              <div className="banner-desc">{waitStatus === "gateway_offline"
+                ? t("pair.offline.stoppedTitle")
+                : <NativeMessage hint="native.pair" detail={waitResult.message} />}</div>
             </div>
           </div>
         </div>
@@ -377,13 +396,11 @@ export function PairPage({
             <div className="empty-icon">
               <QrCode size={22} />
             </div>
-            <div className="empty-title">生成一次性高清配对二维码</div>
-            <div className="empty-desc">
-              使用 Multigravity 手机 App 扫码即可自动完成配对与端到端加密握手。配对码默认有效 5 分钟，仅驻留内存。
-            </div>
+            <div className="empty-title">{t("pair.ready.title")}</div>
+            <div className="empty-desc">{t("pair.ready.desc")}</div>
             <button className="btn btn-primary" disabled={loading} onClick={() => void issueCode()}>
               {loading ? <Loader2 size={13} className="spin" /> : <QrCode size={13} />}
-              {loading ? "正在生成…" : "立即生成配对二维码"}
+              {loading ? t("pair.action.generating") : t("pair.ready.generateBtn")}
             </button>
           </div>
         </div>
@@ -394,7 +411,7 @@ export function PairPage({
               <img
                 className="qr-img"
                 src={qrDataUrl}
-                alt="Multigravity 配对二维码"
+                alt={t("pair.qrAlt")}
                 style={{ opacity: isExpiredOrDone ? 0.24 : 1 }}
               />
             ) : null}
@@ -417,19 +434,19 @@ export function PairPage({
               {waitStatus === "paired" ? (
                 <>
                   <CheckCircle2 size={13} />
-                  手机已确认配对
+                  {t("pair.status.confirmed")}
                 </>
               ) : waitStatus === "waiting" && remainingSec > 0 ? (
                 <>
                   <span className="dot dot-ok dot-live" />
-                  等待扫码 · {formatCountdown(remainingSec)}
+                  {t("pair.status.waiting", { time: formatCountdown(remainingSec) })}
                 </>
               ) : (
                 <>
                   <Clock size={13} />
                   {remainingSec > 0
-                    ? `剩余 ${formatCountdown(remainingSec)}`
-                    : "当前配对码已过期"}
+                    ? t("pair.status.remaining", { time: formatCountdown(remainingSec) })
+                    : t("pair.expired.title")}
                 </>
               )}
             </div>
@@ -447,8 +464,8 @@ export function PairPage({
           <div style={{ minWidth: 0 }}>
             <div className="section">
               <div className="section-header">
-                <h2 className="section-title">一次性配对码</h2>
-                <span className="section-hint">默认 5 分钟有效</span>
+                <h2 className="section-title">{t("pair.code.title")}</h2>
+                <span className="section-hint">{t("pair.code.hint")}</span>
               </div>
               <div className="pair-code-box mono">
                 <span>{session.code}</span>
@@ -461,7 +478,7 @@ export function PairPage({
                   ) : (
                     <Copy size={13} />
                   )}
-                  {copiedKey === "code" ? "已复制" : "复制"}
+                  {copiedKey === "code" ? t("common.copied") : t("common.copy")}
                 </button>
               </div>
               <div className="pair-actions">
@@ -474,21 +491,21 @@ export function PairPage({
                   ) : (
                     <Copy size={13} />
                   )}
-                  {copiedKey === "uri" ? "已复制配对链接" : "复制完整配对链接"}
+                  {copiedKey === "uri" ? t("pair.uri.copied") : t("pair.uri.copy")}
                 </button>
               </div>
             </div>
 
             <div className="section">
               <div className="section-header">
-                <h2 className="section-title">配对说明</h2>
+                <h2 className="section-title">{t("pair.guide.title")}</h2>
               </div>
               <div className="list-card">
                 <div className="kv-row" style={{ color: "var(--text-secondary)", fontSize: 12.5 }}>
-                  1. 打开手机端 Multigravity App，扫描左侧二维码或手动输入上方配对码。
+                  {t("pair.guide.step1")}
                 </div>
                 <div className="kv-row" style={{ color: "var(--text-secondary)", fontSize: 12.5 }}>
-                  2. 扫码后自动协商端到端加密密钥（E2EE），配对完成自动回执并同步设备列表。
+                  {t("pair.guide.step2")}
                 </div>
               </div>
             </div>
